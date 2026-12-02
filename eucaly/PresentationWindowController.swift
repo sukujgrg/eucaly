@@ -102,7 +102,16 @@ final class PresentationSession: NSObject, ObservableObject {
     @Published private(set) var currentLyricsSourceURL: URL?
     @Published private(set) var pdfSlideSource: PDFSlideSource? { didSet { scheduleOutputChange() } }
     @Published var currentSlideID: Slide.ID? { didSet { scheduleOutputChange() } }
-    @Published var isPresenting = false { didSet { scheduleOutputChange() } }
+    private var isPresentingStorage = false
+    var isPresenting: Bool {
+        get { isPresentingStorage }
+        set {
+            guard isPresentingStorage != newValue else { return }
+            objectWillChange.send()
+            isPresentingStorage = newValue
+            scheduleOutputChange()
+        }
+    }
     @Published var videoMuted = false { didSet { outputCoordinator.refreshMedia() } }
     @Published var videoPaused = false { didSet { outputCoordinator.refreshMedia() } }
     @Published var videoLoop = false { didSet { outputCoordinator.refreshMedia() } }
@@ -116,7 +125,16 @@ final class PresentationSession: NSObject, ObservableObject {
     @Published private(set) var backgroundAudioPlaybackState = BackgroundAudioPlaybackState.stopped
     @Published private(set) var backgroundAudioLoop = true
     @Published private(set) var backgroundAudioVolume: Double = 1.0
-    @Published var areSlidesVisible = true { didSet { scheduleOutputChange() } }
+    private var areSlidesVisibleStorage = true
+    var areSlidesVisible: Bool {
+        get { areSlidesVisibleStorage }
+        set {
+            guard areSlidesVisibleStorage != newValue else { return }
+            objectWillChange.send()
+            areSlidesVisibleStorage = newValue
+            scheduleOutputChange()
+        }
+    }
 
     private var currentResourceScope: URL?
     private var audioResourceScope: URL?
@@ -172,21 +190,23 @@ final class PresentationSession: NSObject, ObservableObject {
     private var currentDocumentRevision: UInt64 = 0
     var documentRevision: UInt64 { currentDocumentRevision }
     let pdfDocumentCache = AcceptedPDFSourceCache()
-    private var pendingNavigationCount = 0
-    private var navigationActionOrder: UInt64?
-    private var navigationGeneration = UUID()
+    private enum PendingSlideNavigation {
+        case idle
+        case queued(count: Int, generation: UUID, actionOrder: UInt64?)
+    }
+    private var pendingSlideNavigation: PendingSlideNavigation = .idle
 
     let outputSourceID: UUID
     let outputActionClock: OutputActionClock
     func cancelPendingProjection() {
-        navigationGeneration = UUID()
-        pendingNavigationCount = 0
-        navigationActionOrder = nil
+        pendingSlideNavigation = .idle
     }
 
     func applyOutputState(running: Bool, visible: Bool) {
-        if isPresenting != running { isPresenting = running }
-        if areSlidesVisible != visible { areSlidesVisible = visible }
+        guard isPresentingStorage != running || areSlidesVisibleStorage != visible else { return }
+        objectWillChange.send()
+        isPresentingStorage = running
+        areSlidesVisibleStorage = visible
     }
 
     private var outputChangeScheduled = false
@@ -438,19 +458,39 @@ final class PresentationSession: NSObject, ObservableObject {
 
     private func enqueueSelectionMove(_ targetIndex: @escaping (Int, Int, Int) -> Int) {
         let revision = currentDocumentRevision
-        let generation = navigationGeneration
-        if pendingNavigationCount == 0 { navigationActionOrder = nil }
-        pendingNavigationCount += 1
-        if (isPresenting && areSlidesVisible) { navigationActionOrder = outputActionClock.next() }
+        let generation: UUID
+        let nextCount: Int
+        let nextActionOrder: UInt64?
+        switch pendingSlideNavigation {
+        case .idle:
+            generation = UUID()
+            nextCount = 1
+            nextActionOrder = (isPresenting && areSlidesVisible) ? outputActionClock.next() : nil
+        case .queued(let count, let existingGeneration, let existingOrder):
+            generation = existingGeneration
+            nextCount = count + 1
+            nextActionOrder = (isPresenting && areSlidesVisible) ? outputActionClock.next() : existingOrder
+        }
+        pendingSlideNavigation = .queued(count: nextCount, generation: generation, actionOrder: nextActionOrder)
         // SwiftUI can invoke onKeyPress during its update pass. Resolve each
         // queued move in order, after that pass, against the same Current document.
         DispatchQueue.main.async { [weak self, weak coordinator = outputCoordinator] in
             guard let self, let coordinator,
                   coordinator.preparedSession(workspace: self.outputSourceID) === self else { return }
-            guard self.navigationGeneration == generation else { return }
-            self.pendingNavigationCount = max(0, self.pendingNavigationCount - 1)
+            guard case .queued(let count, let activeGeneration, let actionOrder) = self.pendingSlideNavigation,
+                  activeGeneration == generation else { return }
+            let remainingCount = count - 1
+            if remainingCount > 0 {
+                self.pendingSlideNavigation = .queued(
+                    count: remainingCount,
+                    generation: activeGeneration,
+                    actionOrder: actionOrder
+                )
+            } else {
+                self.pendingSlideNavigation = .idle
+            }
             guard self.currentDocumentRevision == revision, !self.isEmpty else { return }
-            if let order = self.navigationActionOrder, order != self.outputActionClock.current { return }
+            if let order = actionOrder, order != self.outputActionClock.current { return }
             let nextID: Slide.ID?
             if let currentID = self.currentSlideID, let index = self.slideIndex(for: currentID) {
                 let nextIndex = targetIndex(index, self.slideCount, self.currentThumbnailColumnCount)
@@ -458,12 +498,10 @@ final class PresentationSession: NSObject, ObservableObject {
             } else {
                 nextID = self.firstSlideID
             }
-            if self.currentSlideID != nextID {
-                if let nextID {
-                    if self.pendingNavigationCount == 0 { self.navigationActionOrder = nil; self.selectCurrentSlide(nextID) }
-                    else { self.currentSlideID = nextID }
-                }
-            } else if self.pendingNavigationCount == 0 { self.navigationActionOrder = nil }
+            if self.currentSlideID != nextID, let nextID {
+                if remainingCount == 0 { self.selectCurrentSlide(nextID) }
+                else { self.currentSlideID = nextID }
+            }
         }
     }
 
@@ -486,7 +524,8 @@ final class PresentationSession: NSObject, ObservableObject {
             videoSeekTarget = 0
             playbackProgress.seekVideo(to: 0)
             videoSeekRevision += 1
-            videoPaused = false
+            if videoPaused { videoPaused = false }
+            else { outputCoordinator.refreshMedia() }
         } else {
             videoPaused.toggle()
         }
@@ -823,8 +862,6 @@ final class PDFSlideNSView: PDFView {
 @MainActor
 final class AcceptedPDFSourceCache {
     private var sources: [URL: AcceptedPDFSource] = [:]
-    /// URLs owned by the live Current document; never LRU-evicted while current.
-    private var documentURLs: Set<URL> = []
 
     init() {}
 
@@ -845,7 +882,6 @@ final class AcceptedPDFSourceCache {
             prepared.append(source)
         }
         sources = preparedSources
-        documentURLs = Set(keys)
         return prepared
     }
 
@@ -869,7 +905,6 @@ final class AcceptedPDFSourceCache {
 
     func clear() {
         sources.removeAll()
-        documentURLs.removeAll()
     }
 }
 

@@ -550,6 +550,59 @@ final class SidebarControlLayoutTests: XCTestCase {
         XCTAssertTrue(fixture.session.slides.isEmpty)
     }
 
+    func testLocalOptimisticMutationsReconcileWhenUpstreamReappliesOriginalConfiguration() async throws {
+        let fixture = try SidebarControlsFixture()
+        defer { fixture.close() }
+        fixture.session.setBackgroundAudio(url: fixture.configuration.selectedAudioURL, autoplay: false)
+        defer { fixture.session.clearBackgroundAudio() }
+        fixture.controller.update(fixture.configuration)
+        try await settle(fixture.window)
+
+        // 1. Frame rate menu optimistic mutation followed by original upstream configuration.
+        let popup = fixture.controller.windowSettingsButton
+        let menu = try XCTUnwrap(popup.menu)
+        menu.performActionForItem(at: menu.indexOfItem(withTag: 24))
+        XCTAssertEqual(popup.sidebarAccessibilityElement.accessibilityValueDescription(), "24 frames per second")
+        fixture.controller.update(fixture.configuration)
+        XCTAssertEqual(menu.items.filter { [24, 30, 60].contains($0.tag) && $0.state == .on }.map(\.tag), [30],
+            "Reapplying unchanged upstream configuration must reconcile frame rate after a local optimistic mutation")
+        XCTAssertEqual(popup.sidebarAccessibilityElement.accessibilityValueDescription(), "30 frames per second")
+
+        // 2. Volume slider optimistic mutation followed by original upstream configuration.
+        let slider = fixture.controller.volumeSlider
+        XCTAssertTrue(slider.isEnabled)
+        slider.doubleValue = 0.85
+        XCTAssertTrue(slider.sendAction(slider.action, to: slider.target))
+        XCTAssertEqual(slider.sidebarAccessibilityElement.accessibilityValueDescription(), "85%")
+        fixture.controller.update(fixture.configuration)
+        XCTAssertEqual(slider.doubleValue, fixture.configuration.backgroundAudioVolumeDraft, accuracy: 0.0001,
+            "Reapplying unchanged upstream configuration must reconcile volume after a local optimistic mutation")
+        XCTAssertEqual(slider.sidebarAccessibilityElement.accessibilityValueDescription(), "37%")
+
+        // 3. Loop toggle optimistic mutation followed by original upstream configuration.
+        let loop = try XCTUnwrap(nativeViews(NSButton.self, in: fixture.controller.view).first {
+            $0.identifier?.rawValue == "sidebar.audio.loop"
+        })
+        XCTAssertTrue(loop.isEnabled)
+        XCTAssertEqual(loop.state, .off)
+        loop.performClick(nil)
+        XCTAssertEqual(loop.state, .on)
+        fixture.controller.update(fixture.configuration)
+        XCTAssertEqual(loop.state, .off,
+            "Reapplying unchanged upstream configuration must reconcile loop toggle after a local optimistic mutation")
+
+        // 4. Audio selection optimistic mutation followed by original upstream configuration.
+        let audioOutline = try XCTUnwrap(nativeViews(NSOutlineView.self, in: fixture.controller.view).first {
+            $0.accessibilityIdentifier() == "sidebar.audio.outline"
+        })
+        XCTAssertEqual(audioOutline.selectedRow, 0)
+        audioOutline.deselectAll(nil)
+        XCTAssertEqual(audioOutline.selectedRow, -1)
+        fixture.controller.update(fixture.configuration)
+        XCTAssertEqual(audioOutline.selectedRow, 0,
+            "Reapplying unchanged upstream configuration must reconcile audio selection after a local optimistic mutation")
+    }
+
     func testPassiveUpdatesAndRetainedControlsAreSilentAfterDetach() async throws {
         let fixture = try SidebarControlsFixture()
         defer { fixture.close() }

@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import XCTest
 @testable import eucaly
 
@@ -283,7 +284,7 @@ final class WorkspaceFileRemovalTests: XCTestCase {
         let candidate = try await LibraryFileActionService().prepareMoveToTrash(url: target, under: f.root,
             knownFileURLs: requester.commands.referencedFileURLs, cancellation: LibraryFileActionCancellation())
         var removedPaths: [URL] = []
-        view.didRemoveFile = { prepared in
+        view.didRemoveFile = { prepared, _ in
             XCTAssertTrue(prepared === candidate)
             XCTAssertTrue(prepared.matches(target))
             removedPaths.append(prepared.url)
@@ -306,6 +307,145 @@ final class WorkspaceFileRemovalTests: XCTestCase {
         XCTAssertNil(f.outputs.fileAdmissionProblem(for: target))
         XCTAssertFalse(requester.commands.finishFileRemoval(reservation, candidate: candidate, removed: true))
         XCTAssertEqual(removedPaths.count, 1)
+    }
+
+    func testPendingMultiFilePreviewRemovalRestartsRemainingFilesAndSettles() async throws {
+        let f = try RealContentFixture(); defer { f.close() }
+        let fileA = f.url("song-a.txt"), fileB = f.url("song-b.txt")
+        try "Verse\nSong A".write(to: fileA, atomically: true, encoding: .utf8)
+        try "Verse\nSong B".write(to: fileB, atomically: true, encoding: .utf8)
+
+        let host = try await f.openWorkspace(OutputWorkspaceRecord.primaryID)
+        let flow = f.outputs.program(OutputWorkspaceRecord.primaryID).flow
+        let staleToken = flow.beginPreviewLoad(to: .files([fileA, fileB]))
+        XCTAssertTrue(flow.isPreviewLoading)
+        XCTAssertFalse(flow.canLoadPreview)
+
+        let candidate = try await LibraryFileActionService().prepareMoveToTrash(
+            url: fileA,
+            under: f.root,
+            knownFileURLs: host.commands.referencedFileURLs,
+            cancellation: LibraryFileActionCancellation()
+        )
+        let reservation: OutputCoordinator.FileRemovalReservation
+        switch host.commands.beginFileRemoval(at: fileA, matchingFile: candidate.matches) {
+        case .admitted(let token): reservation = token
+        case .blocked(let message): XCTFail(message); return
+        }
+        try FileManager.default.removeItem(at: fileA)
+
+        XCTAssertTrue(f.windows.finishFileRemoval(reservation, candidate: candidate, removed: true))
+        XCTAssertFalse(flow.completePreviewLoad(token: staleToken, source: .files([fileA, fileB])))
+        XCTAssertNotEqual(
+            flow.previewLoadToken,
+            staleToken,
+            "Removing A while pending [A, B] must cancel the stale token and restart load for [B]."
+        )
+        guard flow.previewLoadToken != staleToken else {
+            XCTAssertFalse(flow.isPreviewLoading, "Pending [A, B] removal must not wedge isPreviewLoading == true.")
+            return
+        }
+
+        try await until("restarted preview load settles on B") { !flow.isPreviewLoading }
+        XCTAssertFalse(flow.isPreviewLoading)
+        XCTAssertTrue(flow.canLoadPreview)
+        XCTAssertEqual(flow.previewSource, .file(fileB))
+        XCTAssertEqual(flow.previewSlides.first?.lines.first?.text, "Song B")
+    }
+
+    func testPendingMultiFilePreviewRemovalRestartsOnlyAffectedWorkspaceAndLeavesPeersUntouched() async throws {
+        let f = try RealContentFixture(); defer { f.close() }
+        let imageA = f.url("image-a.png"), songB = f.url("song-b.txt")
+        let imageC = f.url("image-c.png"), songD = f.url("song-d.txt")
+        try f.writePNG(to: imageA)
+        try "Verse\nSong B".write(to: songB, atomically: true, encoding: .utf8)
+        try f.writePNG(to: imageC)
+        try "Verse\nSong D".write(to: songD, atomically: true, encoding: .utf8)
+
+        let workspace1 = OutputWorkspaceRecord.primaryID
+        let workspace2 = try XCTUnwrap(f.store.addWorkspace(name: "Filtered peer"))
+        let workspace3 = try XCTUnwrap(f.store.addWorkspace(name: "Unrelated peer"))
+        let host1 = try await f.openWorkspace(workspace1)
+        _ = try await f.openWorkspace(workspace2)
+        _ = try await f.openWorkspace(workspace3)
+
+        let flow1 = f.outputs.program(workspace1).flow
+        let flow2 = f.outputs.program(workspace2).flow
+        let flow3 = f.outputs.program(workspace3).flow
+
+        // Workspace 1: in-flight pending multi-file load [A, B].
+        let staleToken1 = flow1.beginPreviewLoad(to: .files([imageA, songB]))
+        // Workspace 2: already-loaded multi-file preview [A, C] (uses existing content filter).
+        flow2.setPreviewSlides([slide(image: imageA), slide(image: imageC)])
+        flow2.setPreviewSource(.files([imageA, imageC]))
+        let token2Before = flow2.previewLoadToken
+        // Workspace 3: unrelated already-loaded preview [D].
+        flow3.setPreviewSlides(LyricsParser.parseDocument("Verse\nSong D").slides)
+        flow3.setPreviewSource(.file(songD))
+        let token3Before = flow3.previewLoadToken
+
+        let candidate = try await LibraryFileActionService().prepareMoveToTrash(
+            url: imageA,
+            under: f.root,
+            knownFileURLs: host1.commands.referencedFileURLs,
+            cancellation: LibraryFileActionCancellation()
+        )
+        let reservation: OutputCoordinator.FileRemovalReservation
+        switch host1.commands.beginFileRemoval(at: imageA, matchingFile: candidate.matches) {
+        case .admitted(let token): reservation = token
+        case .blocked(let message): XCTFail(message); return
+        }
+        try FileManager.default.removeItem(at: imageA)
+
+        XCTAssertTrue(f.windows.finishFileRemoval(reservation, candidate: candidate, removed: true))
+
+        // Peer workspaces must NOT receive workspace 1's remaining pending URLs [B].
+        XCTAssertEqual(flow2.previewLoadToken, token2Before)
+        XCTAssertFalse(flow2.isPreviewLoading)
+        XCTAssertEqual(flow2.previewSource, .file(imageC))
+        XCTAssertEqual(flow2.previewSlides.map(\.imageURL), [imageC])
+
+        XCTAssertEqual(flow3.previewLoadToken, token3Before)
+        XCTAssertFalse(flow3.isPreviewLoading)
+        XCTAssertEqual(flow3.previewSource, .file(songD))
+        XCTAssertEqual(flow3.previewSlides.first?.lines.first?.text, "Song D")
+
+        // Workspace 1 must cancel stale [A, B], restart [B], and settle cleanly on B.
+        XCTAssertFalse(flow1.completePreviewLoad(token: staleToken1, source: .files([imageA, songB])))
+        XCTAssertNotEqual(
+            flow1.previewLoadToken,
+            staleToken1,
+            "Workspace 1 must cancel stale [A, B] and restart preview load for [B]."
+        )
+        guard flow1.previewLoadToken != staleToken1 else {
+            XCTAssertFalse(flow1.isPreviewLoading, "Workspace 1 must not wedge isPreviewLoading == true.")
+            return
+        }
+
+        try await until("workspace 1 settles on B") { !flow1.isPreviewLoading }
+        XCTAssertFalse(flow1.isPreviewLoading)
+        XCTAssertTrue(flow1.canLoadPreview)
+        XCTAssertEqual(flow1.previewSource, .file(songB))
+        XCTAssertEqual(flow1.previewSlides.first?.lines.first?.text, "Song B")
+
+        // Peers remain untouched after workspace 1 settles.
+        XCTAssertEqual(flow2.previewLoadToken, token2Before)
+        XCTAssertFalse(flow2.isPreviewLoading)
+        XCTAssertEqual(flow2.previewSource, .file(imageC))
+        XCTAssertEqual(flow2.previewSlides.map(\.imageURL), [imageC])
+        XCTAssertEqual(flow3.previewLoadToken, token3Before)
+        XCTAssertFalse(flow3.isPreviewLoading)
+        XCTAssertEqual(flow3.previewSource, .file(songD))
+        XCTAssertEqual(flow3.previewSlides.first?.lines.first?.text, "Song D")
+    }
+
+    private func until(_ description: String, _ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        guard condition() else {
+            XCTFail("Timed out waiting for: \(description)")
+            throw NSError(domain: "WorkspaceFileRemovalTests", code: 1)
+        }
     }
 
     private func reserve(_ f: Fixture, at url: URL) throws -> OutputCoordinator.FileRemovalReservation {
@@ -355,6 +495,123 @@ final class WorkspaceFileRemovalTests: XCTestCase {
             outputs.stopAllOutputs()
             store.flush(); defaults.removePersistentDomain(forName: suite)
             try? FileManager.default.removeItem(at: root)
+        }
+    }
+
+    @MainActor private final class RealContentFixture {
+        let suite = "WorkspaceFileRemovalContent.\(UUID())"
+        let defaults: UserDefaults
+        let root: URL
+        let dbRoot: URL
+        let index: LibraryTextSearchIndex
+        let inventory: LibraryInventoryStore
+        let store: OutputProfileStore
+        let outputs: OutputCoordinator
+        let updates = AppUpdateViewModel(driver: WorkspaceUpdateDriver())
+        let windows: OutputWorkspaceWindows
+        private let searchModelsBox = SearchModelsBox()
+
+        init() throws {
+            defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("workspace-file-removal-content-\(UUID())", isDirectory: true)
+            dbRoot = FileManager.default.temporaryDirectory
+                .appendingPathComponent("workspace-file-removal-db-\(UUID())", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: dbRoot, withIntermediateDirectories: true)
+            defaults.set(root.path, forKey: "libraryRootPath")
+            index = LibraryTextSearchIndex(databaseURL: dbRoot.appendingPathComponent("index.sqlite"))
+            inventory = LibraryInventoryStore(index: index)
+            store = OutputProfileStore(defaults: defaults)
+            store.edit { $0.destinations = []; $0.profileTargets = [:] }
+            outputs = OutputCoordinator(
+                profiles: store,
+                displays: ProjectionDisplayManager(displays: { [] }),
+                retainsPreparedSessions: true,
+                network: RecordingNetworkOutput()
+            )
+            let defaultsRef = defaults
+            let indexRef = index
+            let inventoryRef = inventory
+            let updatesRef = updates
+            let box = searchModelsBox
+            windows = OutputWorkspaceWindows(
+                outputs: outputs,
+                updates: updatesRef,
+                defaults: defaultsRef,
+                autosavesWindowFrames: false,
+                contentFactory: { session, commands in
+                    let menu = OutputWorkspaceMenuController(
+                        workspaces: commands.workspaceWindows!,
+                        workspaceID: session.outputSourceID
+                    )
+                    let model = LibrarySearchModel(index: indexRef)
+                    box.models.append(model)
+                    return OutputWorkspaceWindowController.hostingController(
+                        rootView: ContentView(
+                            session: session,
+                            commands: commands,
+                            workspaceMenu: menu,
+                            librarySearch: model,
+                            playlistStore: PlaylistStore(),
+                            libraryInventory: inventoryRef,
+                            controlPreferences: defaultsRef
+                        )
+                        .environmentObject(updatesRef)
+                        .defaultAppStorage(defaultsRef)
+                    )
+                }
+            )
+        }
+
+        func url(_ name: String) -> URL { root.appendingPathComponent(name).standardizedFileURL }
+
+        func writePNG(to url: URL) throws {
+            let rep = try XCTUnwrap(NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: 2,
+                pixelsHigh: 2,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0
+            ))
+            let data = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+            try data.write(to: url, options: .atomic)
+        }
+
+        func openWorkspace(_ id: UUID) async throws -> OutputWorkspaceWindowController {
+            let host = try XCTUnwrap(windows.openInNewWindow(id))
+            let window = try XCTUnwrap(host.window)
+            window.layoutIfNeeded()
+            window.contentView?.layoutSubtreeIfNeeded()
+            let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+            while (host.commands.closeConfirmation == nil || inventory.snapshot(root: root)?.isLoading != false),
+                  ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            guard host.commands.closeConfirmation != nil else {
+                XCTFail("Controls closeConfirmation did not mount for workspace \(id)")
+                throw NSError(domain: "WorkspaceFileRemovalTests", code: 2)
+            }
+            return host
+        }
+
+        func close() {
+            for model in searchModelsBox.models { model.cancelDebounce() }
+            for window in windows.windows.values { window.close() }
+            outputs.stopAllOutputs()
+            store.flush()
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: dbRoot)
+        }
+
+        @MainActor private final class SearchModelsBox {
+            var models: [LibrarySearchModel] = []
         }
     }
 }

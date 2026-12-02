@@ -881,8 +881,11 @@ public struct ContentView: View {
                                     isCurrent: isCurrent, reportError: { newFileWarning = $0 })
     }
 
-    private func handleRemovedLibraryFile(_ candidate: LibraryFileActionService.Candidate) {
-        guard libraryRootURL?.standardizedFileURL == candidate.rootURL.standardizedFileURL
+    private func handleRemovedLibraryFile(_ candidate: LibraryFileActionService.Candidate,
+                                          remainingPendingPreviewURLs: [URL]) {
+        let shouldRestartPendingPreview = !remainingPendingPreviewURLs.isEmpty
+        guard shouldRestartPendingPreview
+                || libraryRootURL?.standardizedFileURL == candidate.rootURL.standardizedFileURL
                 || markdownFiles.contains(where: candidate.matches) else { return }
         importSelectionGeneration = UUID()
         if case .library(let url) = sidebarSelection, candidate.matches(url) {
@@ -891,6 +894,9 @@ public struct ContentView: View {
         if let selectedAudioURL, candidate.matches(selectedAudioURL) { self.selectedAudioURL = nil }
         // Current and active editors were checked before admission. The core
         // has already retired only this source's accepted/pending Preview.
+        if shouldRestartPendingPreview {
+            loadSelectedFiles(remainingPendingPreviewURLs)
+        }
         refreshLibrary()
     }
 

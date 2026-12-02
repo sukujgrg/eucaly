@@ -366,6 +366,106 @@ final class WorkspaceWindowLifecycleTests: XCTestCase {
         XCTAssertEqual(defaults.string(forKey: "lastControlsWorkspaceID"), second.uuidString)
     }
 
+    func testReentrantApplicationShouldTerminateDuringConfirmationCancelsWithoutReconfirming() {
+        let app = AppDelegate()
+        let owner = NSObject()
+        var checks = 0
+        var reentrantReply: NSApplication.TerminateReply?
+        ApplicationTerminationCoordinator.shared.register(owner: owner) {
+            checks += 1
+            if checks == 1 {
+                reentrantReply = app.applicationShouldTerminate(NSApplication.shared)
+            }
+            return false
+        }
+        let reply = withExtendedLifetime(owner) {
+            app.applicationShouldTerminate(NSApplication.shared)
+        }
+        XCTAssertEqual(reply, .terminateCancel)
+        XCTAssertEqual(reentrantReply, .terminateCancel)
+        XCTAssertEqual(checks, 1, "Re-entrant termination during confirmation must cancel immediately without re-running confirmation")
+    }
+
+    func testReentrantApplicationShouldTerminateDuringCleanupReturnsTerminateLaterWithoutDuplicateWork() async {
+        let probe = TerminationCleanupProbe()
+        let app = AppDelegate(
+            performTerminationCleanup: { _, _ in
+                await probe.runCleanup()
+            },
+            replyToTermination: { _, shouldTerminate in
+                probe.recordReply(shouldTerminate)
+            }
+        )
+        let owner = NSObject()
+        ApplicationTerminationCoordinator.shared.register(owner: owner) {
+            probe.confirmationChecks += 1
+            return true
+        }
+
+        let firstReply = withExtendedLifetime(owner) {
+            app.applicationShouldTerminate(NSApplication.shared)
+        }
+        XCTAssertEqual(firstReply, .terminateLater)
+        XCTAssertEqual(probe.confirmationChecks, 1)
+
+        await probe.waitUntilCleanupStarts()
+        XCTAssertEqual(probe.cleanupStarts, 1)
+        XCTAssertTrue(probe.replies.isEmpty)
+
+        // Second Quit / Sparkle relaunch while cleanup is in progress must
+        // return .terminateLater without re-running confirmation or cleanup.
+        let secondReply = withExtendedLifetime(owner) {
+            app.applicationShouldTerminate(NSApplication.shared)
+        }
+        XCTAssertEqual(secondReply, .terminateLater)
+        XCTAssertEqual(probe.confirmationChecks, 1, "Re-entrant termination during cleanup must not re-run confirmation")
+        XCTAssertEqual(probe.cleanupStarts, 1, "Re-entrant termination during cleanup must not spawn a duplicate cleanup task")
+        XCTAssertTrue(probe.replies.isEmpty)
+
+        // Finish cleanup and wait for the single termination reply.
+        probe.finishCleanup()
+        await probe.waitForReply()
+        XCTAssertEqual(probe.replies, [true], "Cleanup completion must send exactly one termination reply")
+        XCTAssertEqual(probe.cleanupStarts, 1)
+        XCTAssertEqual(probe.confirmationChecks, 1)
+
+        // Once readyToTerminate, a follow-up check returns .terminateNow immediately.
+        let thirdReply = withExtendedLifetime(owner) {
+            app.applicationShouldTerminate(NSApplication.shared)
+        }
+        XCTAssertEqual(thirdReply, .terminateNow)
+        XCTAssertEqual(probe.confirmationChecks, 1)
+        XCTAssertEqual(probe.replies, [true])
+    }
+
+    func testWindowRestorationDuringCancelledQuitStillOpensInitialWorkspace() {
+        let hub = LocalOutputHarness()
+        let app = AppDelegate()
+        app.workspaceWindows = makeWorkspaceWindows(outputs: hub.outputs)
+        defer { for window in app.workspaceWindows.windows.values { window.close() } }
+
+        app.beginLaunchBarrierForTests(launched: true)
+        XCTAssertTrue(app.workspaceWindows.windows.isEmpty, "Initial workspace must wait until window restoration completes")
+
+        let owner = NSObject()
+        var postedDuringConfirmation = false
+        ApplicationTerminationCoordinator.shared.register(owner: owner) {
+            NotificationCenter.default.post(name: NSApplication.didFinishRestoringWindowsNotification, object: NSApp)
+            postedDuringConfirmation = true
+            XCTAssertTrue(app.workspaceWindows.windows.isEmpty,
+                "Window restoration finishing during Quit confirmation must wait until confirmation resolves")
+            return false
+        }
+
+        let reply = withExtendedLifetime(owner) {
+            app.applicationShouldTerminate(NSApplication.shared)
+        }
+        XCTAssertEqual(reply, .terminateCancel)
+        XCTAssertTrue(postedDuringConfirmation)
+        XCTAssertFalse(app.workspaceWindows.windows.isEmpty,
+            "Cancelling Quit after restoration completed during confirmation must open the initial workspace")
+    }
+
     private func setFittingFrame(_ window: NSWindow, contentSize: NSSize, topLeftOffset: NSPoint) throws {
         let visible = try XCTUnwrap(window.screen).visibleFrame
         let minimum = window.frameRect(forContentRect: .init(origin: .zero, size: window.contentMinSize)).size
@@ -391,3 +491,47 @@ private final class RecordingCloseDecision: OutputWorkspaceCloseConfirming {
 }
 
 @MainActor private final class LifecycleFocus { var window: NSWindow? }
+
+@MainActor
+private final class TerminationCleanupProbe {
+    var confirmationChecks = 0
+    var cleanupStarts = 0
+    var replies: [Bool] = []
+    private var cleanupStarted: CheckedContinuation<Void, Never>?
+    private var releaseCleanup: CheckedContinuation<Void, Never>?
+    private var replied: CheckedContinuation<Void, Never>?
+
+    func runCleanup() async {
+        cleanupStarts += 1
+        cleanupStarted?.resume()
+        cleanupStarted = nil
+        await withCheckedContinuation { continuation in
+            releaseCleanup = continuation
+        }
+    }
+
+    func waitUntilCleanupStarts() async {
+        guard cleanupStarts == 0 else { return }
+        await withCheckedContinuation { continuation in
+            cleanupStarted = continuation
+        }
+    }
+
+    func finishCleanup() {
+        releaseCleanup?.resume()
+        releaseCleanup = nil
+    }
+
+    func recordReply(_ shouldTerminate: Bool) {
+        replies.append(shouldTerminate)
+        replied?.resume()
+        replied = nil
+    }
+
+    func waitForReply() async {
+        guard replies.isEmpty else { return }
+        await withCheckedContinuation { continuation in
+            replied = continuation
+        }
+    }
+}

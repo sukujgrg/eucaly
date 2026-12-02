@@ -7,6 +7,44 @@ final class LyricsCleanupController {
     typealias Generate = @Sendable (String, LyricsCleanupOptions) async -> LyricsCleanupResult
     typealias BeginSheet = @MainActor (NSWindow, NSWindow, @escaping (NSApplication.ModalResponse) -> Void) -> Void
 
+    private enum Phase {
+        case generating(generation: UUID, task: Task<Void, Never>)
+        case ready(result: LyricsCleanupResult, proposal: String)
+        case mismatchError
+        case stale
+
+        var task: Task<Void, Never>? {
+            guard case .generating(_, let task) = self else { return nil }
+            return task
+        }
+
+        var hasManualEdits: Bool {
+            guard case .ready(let result, let proposal) = self else { return false }
+            return proposal != result.proposed
+        }
+
+        func viewState(source: String) -> LyricsCleanupReviewViewController.ReviewViewState {
+            switch self {
+            case .generating:
+                return .init(isBusy: true, isStale: false, hasResult: false, hasManualEdits: false, canApply: false)
+            case .ready(let result, let proposal):
+                let canApply = proposal != source
+                    && !proposal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                return .init(
+                    isBusy: false,
+                    isStale: false,
+                    hasResult: true,
+                    hasManualEdits: proposal != result.proposed,
+                    canApply: canApply
+                )
+            case .mismatchError:
+                return .init(isBusy: false, isStale: false, hasResult: false, hasManualEdits: false, canApply: false)
+            case .stale:
+                return .init(isBusy: false, isStale: true, hasResult: false, hasManualEdits: false, canApply: false)
+            }
+        }
+    }
+
     private final class Request {
         let documentID: UUID
         let source: String
@@ -16,17 +54,12 @@ final class LyricsCleanupController {
         let isCurrent: () -> Bool
         let apply: (String) -> Bool
         var options = LyricsCleanupOptions()
-        var generation = UUID()
-        var task: Task<Void, Never>?
-        var result: LyricsCleanupResult?
-        var proposal: String
-        var isBusy = false
-        var isStale = false
+        var phase: Phase?
         var panel: LyricsCleanupPanel?
         var review: LyricsCleanupReviewViewController?
         var closeObserver: NSObjectProtocol?
 
-        var hasManualEdits: Bool { result.map { proposal != $0.proposed } ?? false }
+        var hasManualEdits: Bool { phase?.hasManualEdits ?? false }
 
         init(source: String, documentID: UUID, sourceFileName: String?, parent: NSWindow,
              isCurrent: @escaping () -> Bool, apply: @escaping (String) -> Bool) {
@@ -36,7 +69,6 @@ final class LyricsCleanupController {
             self.parent = parent
             self.isCurrent = isCurrent
             self.apply = apply
-            proposal = source
             previousResponder = parent.firstResponder
             previousSelection = (parent.firstResponder as? NSTextView)?.selectedRange()
         }
@@ -48,7 +80,7 @@ final class LyricsCleanupController {
 
     var reviewViewController: LyricsCleanupReviewViewController? { active?.review }
     var isPresented: Bool { active != nil }
-    var pendingTask: Task<Void, Never>? { active?.task }
+    var pendingTask: Task<Void, Never>? { active?.phase?.task }
 
     init(generate: @escaping Generate = { source, options in
         let work = Task.detached(priority: .userInitiated) {
@@ -110,8 +142,9 @@ final class LyricsCleanupController {
             self.generatePreview(request)
         }
         review.onProposalEdited = { [weak self, weak request] text in
-            guard let self, let request, self.active === request else { return }
-            request.proposal = text
+            guard let self, let request, self.active === request,
+                  case .ready(let result, _) = request.phase else { return }
+            request.phase = .ready(result: result, proposal: text)
             self.updateControls(request)
         }
         request.closeObserver = NotificationCenter.default.addObserver(
@@ -149,46 +182,43 @@ final class LyricsCleanupController {
     private func generatePreview(_ request: Request) {
         guard active === request else { return }
         guard isValid(request) else { markStale(request); return }
-        request.task?.cancel()
+        request.phase?.task?.cancel()
         let generation = UUID()
-        request.generation = generation
-        request.isBusy = true
-        request.isStale = false
-        request.review?.setStatus("Preparing suggestions…")
-        updateControls(request)
         let source = request.source
         let options = request.options
         let generate = generate
-        request.task = Task { [weak self, weak request] in
+        let task = Task { [weak self, weak request] in
             guard !Task.isCancelled else { return }
             let result = await generate(source, options)
             guard !Task.isCancelled, let self, let request, self.active === request,
-                  request.generation == generation else { return }
+                  case .generating(let currentGeneration, _) = request.phase,
+                  currentGeneration == generation else { return }
             guard self.isValid(request) else { self.markStale(request); return }
             self.accept(result, for: request)
         }
+        request.phase = .generating(generation: generation, task: task)
+        request.review?.setStatus("Preparing suggestions…")
+        updateControls(request)
     }
 
     private func accept(_ result: LyricsCleanupResult, for request: Request) {
         guard result.original == request.source else {
-            request.isBusy = false
+            request.phase = .mismatchError
             request.review?.setStatus("The suggestions didn’t match this draft. Reset Preview to try again.", isError: true)
             updateControls(request)
             return
         }
-        request.result = result
-        request.proposal = result.proposed
-        request.isBusy = false
+        request.phase = .ready(result: result, proposal: result.proposed)
         request.review?.show(result)
         updateControls(request)
     }
 
     private func apply(_ request: Request) {
-        guard active === request, !request.isBusy, request.result != nil else { return }
+        guard active === request, case .ready(let result, let proposal) = request.phase else { return }
         guard isValid(request) else { markStale(request); return }
         request.review?.proposedTextView.unmarkText()
-        let text = request.review?.proposedTextView.string ?? request.proposal
-        request.proposal = text
+        let text = request.review?.proposedTextView.string ?? proposal
+        request.phase = .ready(result: result, proposal: text)
         guard text != request.source, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         guard request.apply(text) else {
             request.review?.setStatus("The editor couldn’t accept these changes. Your draft is unchanged; close this review and try again.", isError: true)
@@ -199,32 +229,23 @@ final class LyricsCleanupController {
 
     private func markStale(_ request: Request) {
         guard active === request else { return }
-        request.task?.cancel()
-        request.generation = UUID()
-        request.isBusy = false
-        request.isStale = true
+        request.phase?.task?.cancel()
+        request.phase = .stale
         request.review?.setStatus("The lyrics draft changed or its workspace closed. Close this review and run Clean Up Lyrics again.", isError: true)
         updateControls(request)
     }
 
     private func updateControls(_ request: Request) {
-        request.review?.updateControls(
-            isBusy: request.isBusy,
-            isStale: request.isStale,
-            hasResult: request.result != nil,
-            hasManualEdits: request.hasManualEdits,
-            canApply: !request.isBusy && !request.isStale && request.result != nil
-                && request.proposal != request.source
-                && !request.proposal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        )
+        let state = request.phase?.viewState(source: request.source)
+            ?? .init(isBusy: false, isStale: false, hasResult: false, hasManualEdits: false, canApply: false)
+        request.review?.applyViewState(state)
     }
 
     private func finish(_ request: Request, restoreFocus: Bool = true) {
         guard active === request else { return }
         active = nil
-        request.task?.cancel()
-        request.task = nil
-        request.generation = UUID()
+        request.phase?.task?.cancel()
+        request.phase = nil
         if let observer = request.closeObserver { NotificationCenter.default.removeObserver(observer) }
         request.closeObserver = nil
         if let panel = request.panel {

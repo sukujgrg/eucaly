@@ -480,8 +480,22 @@ final class SidebarOutlineController {
         private var lastScrollRequestID: UUID?
         private var lastExpansionCommandID: UUID?
         private var lastReportedExpansionState: SidebarOutlineExpansionState?
-        private var isSynchronizingSelection = false
-        private var isProcessingExpansion = false
+        private var selectionSyncDepth = 0
+        private var expansionMutationDepth = 0
+        private var isSynchronizingSelection: Bool { selectionSyncDepth > 0 }
+        private var isProcessingExpansion: Bool { expansionMutationDepth > 0 }
+
+        private func withSelectionSync<T>(_ body: () -> T) -> T {
+            selectionSyncDepth += 1
+            defer { selectionSyncDepth -= 1 }
+            return body()
+        }
+
+        private func withExpansionMutation<T>(_ body: () -> T) -> T {
+            expansionMutationDepth += 1
+            defer { expansionMutationDepth -= 1 }
+            return body()
+        }
 
         private var onSelectionChange: (Set<SidebarOutlineItemID>, SidebarOutlineItemID?) -> Bool = { _, _ in true }
         private var onDefaultAction: ((SidebarOutlineItemID) -> Void)?
@@ -503,10 +517,10 @@ final class SidebarOutlineController {
             itemStatuses = view.itemStatuses
             navigationCoordinator = view.navigationCoordinator
             navigationSection = view.navigationSection
-            isSynchronizingSelection = true
-            outlineView?.allowsMultipleSelection = view.allowsMultipleSelection
-            outlineView?.allowsEmptySelection = view.allowsEmptySelection
-            isSynchronizingSelection = false
+            withSelectionSync {
+                outlineView?.allowsMultipleSelection = view.allowsMultipleSelection
+                outlineView?.allowsEmptySelection = view.allowsEmptySelection
+            }
 
             let needsReload = forceReload
                 || loadedContentRevision != view.contentRevision
@@ -516,12 +530,12 @@ final class SidebarOutlineController {
                 model = view.modelBuilder()
                 loadedContentRevision = view.contentRevision
                 expansionKey = view.expansionKey
-                isSynchronizingSelection = true
-                isProcessingExpansion = true
-                outlineView?.reloadData()
-                restoreExpansionState()
-                isProcessingExpansion = false
-                isSynchronizingSelection = false
+                withSelectionSync {
+                    withExpansionMutation {
+                        outlineView?.reloadData()
+                        restoreExpansionState()
+                    }
+                }
                 reportExpansionState()
             } else if itemStatusesChanged {
                 updateVisibleItemStatuses()
@@ -644,25 +658,24 @@ final class SidebarOutlineController {
         private func focusContainer(_ item: SidebarOutlineItem) {
             guard let outlineView else { return }
             focusedContainerID = item.id
-            let wasSynchronizing = isSynchronizingSelection
-            isSynchronizingSelection = true
-            defer { isSynchronizingSelection = wasSynchronizing }
-            let row = outlineView.row(forItem: item)
-            if row >= 0 {
-                outlineView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-                outlineView.scrollRowToVisible(row)
+            withSelectionSync {
+                let row = outlineView.row(forItem: item)
+                if row >= 0 {
+                    outlineView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                    outlineView.scrollRowToVisible(row)
+                }
             }
         }
 
         fileprivate func toggleGroup(_ item: SidebarOutlineItem) {
             guard let outlineView, item.groupID != nil else { return }
-            isProcessingExpansion = true
-            if outlineView.isItemExpanded(item) {
-                outlineView.collapseItem(item)
-            } else {
-                outlineView.expandItem(item)
+            withExpansionMutation {
+                if outlineView.isItemExpanded(item) {
+                    outlineView.collapseItem(item)
+                } else {
+                    outlineView.expandItem(item)
+                }
             }
-            isProcessingExpansion = false
             reportExpansionState()
         }
 
@@ -690,12 +703,28 @@ final class SidebarOutlineController {
         }
 
         private func handleRowClick(_ sender: ReusableSidebarNSOutlineView, activatesDefaultAction: Bool) {
+            let initialPhase = sender.pointerClickPhase
+            defer {
+                if let phaseEvent = sender.pointerClickPhase.event {
+                    let phaseMatchesInitial = initialPhase.event?.eventNumber == phaseEvent.eventNumber
+                    if !phaseMatchesInitial || activatesDefaultAction || phaseEvent.clickCount != 2 {
+                        sender.pointerClickPhase = .idle
+                    }
+                }
+            }
             guard sender === outlineView, sender.window != nil, !sender.isHiddenOrHasHiddenAncestor,
                   !isSynchronizingSelection, !isProcessingExpansion, sender.clickedRow >= 0,
                   sender.clickedRow < sender.numberOfRows,
                   let item = sender.item(atRow: sender.clickedRow) as? SidebarOutlineItem else { return }
             if clickIsInsideEmbeddedAccessory(in: sender) { return }
-            let event = sender.pointerInteraction?.event
+            if let phaseEvent = sender.pointerClickPhase.event,
+               let currentEvent = NSApp.currentEvent,
+               currentEvent.window === sender.window,
+               currentEvent.type == .leftMouseDown,
+               currentEvent.eventNumber != phaseEvent.eventNumber {
+                sender.pointerClickPhase = .idle
+            }
+            let event = sender.pointerClickPhase.event
                 ?? NSApp.currentEvent.flatMap { $0.window === sender.window ? $0 : nil }
             let ordinaryClick = event?.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty ?? false
             if item.groupID != nil {
@@ -710,10 +739,13 @@ final class SidebarOutlineController {
                 toggleGroup(item)
                 return
             }
-            if ordinaryClick, let interaction = sender.pointerInteraction {
-                if let accepted = interaction.selectionResult {
+            if ordinaryClick {
+                switch sender.pointerClickPhase {
+                case .idle:
+                    break
+                case .selectionEvaluated(_, let accepted):
                     guard accepted else { return }
-                } else {
+                case .began:
                     // AppKit can skip selection notifications for an unchanged
                     // row or a double click after a veto. Ask for the clicked
                     // source once, then update native selection only on approval.
@@ -968,10 +1000,14 @@ final class SidebarOutlineController {
         }
 
         private func requestSelection(_ proposedIDs: Set<SidebarOutlineItemID>, primary: SidebarOutlineItemID?) -> Bool {
-            let interaction = outlineView?.pointerInteraction
-            interaction?.selectionResult = false
+            let pointerEvent = outlineView?.pointerClickPhase.event
+            if let pointerEvent {
+                outlineView?.pointerClickPhase = .selectionEvaluated(pointerEvent, accepted: false)
+            }
             let accepted = onSelectionChange(proposedIDs, primary)
-            interaction?.selectionResult = accepted
+            if let pointerEvent, outlineView?.pointerClickPhase.event?.eventNumber == pointerEvent.eventNumber {
+                outlineView?.pointerClickPhase = .selectionEvaluated(pointerEvent, accepted: accepted)
+            }
             if accepted {
                 focusedContainerID = nil
                 externalSelectedItemIDs = proposedIDs
@@ -1010,10 +1046,10 @@ final class SidebarOutlineController {
             let targetRow = direction == .down ? 0 : outlineView.numberOfRows - 1
 
             outlineView.window?.makeFirstResponder(outlineView)
-            isSynchronizingSelection = true
-            outlineView.selectRowIndexes(IndexSet(integer: targetRow), byExtendingSelection: false)
-            outlineView.scrollRowToVisible(targetRow)
-            isSynchronizingSelection = false
+            withSelectionSync {
+                outlineView.selectRowIndexes(IndexSet(integer: targetRow), byExtendingSelection: false)
+                outlineView.scrollRowToVisible(targetRow)
+            }
             return submitCurrentSelection()
         }
 
@@ -1069,25 +1105,25 @@ final class SidebarOutlineController {
                 return row >= 0 ? row : nil
             })
 
-            isSynchronizingSelection = true
-            var primaryRow: Int?
-            if let primary,
-               let item = model.itemsByID[primary] {
-                let row = outlineView.row(forItem: item)
-                if row >= 0 { primaryRow = row }
+            withSelectionSync {
+                var primaryRow: Int?
+                if let primary,
+                   let item = model.itemsByID[primary] {
+                    let row = outlineView.row(forItem: item)
+                    if row >= 0 { primaryRow = row }
+                }
+                if let primaryRow, selectedRows.contains(primaryRow) {
+                    // AppKit makes the last added row primary. Restore the other
+                    // highlights first so reloads and vetoes retain that native lead.
+                    var otherRows = selectedRows
+                    otherRows.remove(primaryRow)
+                    outlineView.selectRowIndexes(otherRows, byExtendingSelection: false)
+                    outlineView.selectRowIndexes(IndexSet(integer: primaryRow), byExtendingSelection: true)
+                } else {
+                    outlineView.selectRowIndexes(selectedRows, byExtendingSelection: false)
+                }
+                if let primaryRow { outlineView.scrollRowToVisible(primaryRow) }
             }
-            if let primaryRow, selectedRows.contains(primaryRow) {
-                // AppKit makes the last added row primary. Restore the other
-                // highlights first so reloads and vetoes retain that native lead.
-                var otherRows = selectedRows
-                otherRows.remove(primaryRow)
-                outlineView.selectRowIndexes(otherRows, byExtendingSelection: false)
-                outlineView.selectRowIndexes(IndexSet(integer: primaryRow), byExtendingSelection: true)
-            } else {
-                outlineView.selectRowIndexes(selectedRows, byExtendingSelection: false)
-            }
-            if let primaryRow { outlineView.scrollRowToVisible(primaryRow) }
-            isSynchronizingSelection = false
         }
 
         private func applyScrollRequestIfNeeded(_ request: SidebarOutlineScrollRequest?) {
@@ -1122,20 +1158,20 @@ final class SidebarOutlineController {
             guard let command, command.id != lastExpansionCommandID, let outlineView else { return }
             lastExpansionCommandID = command.id
 
-            isProcessingExpansion = true
-            switch command.action {
-            case .expandAll:
-                expansionStore.expandedGroupIDs[expansionKey] = Set(model.groupItemsByID.keys)
-                for item in model.roots where item.groupID != nil {
-                    outlineView.expandItem(item, expandChildren: true)
-                }
-            case .collapseAll:
-                expansionStore.expandedGroupIDs[expansionKey] = []
-                for item in model.roots where item.groupID != nil {
-                    outlineView.collapseItem(item, collapseChildren: true)
+            withExpansionMutation {
+                switch command.action {
+                case .expandAll:
+                    expansionStore.expandedGroupIDs[expansionKey] = Set(model.groupItemsByID.keys)
+                    for item in model.roots where item.groupID != nil {
+                        outlineView.expandItem(item, expandChildren: true)
+                    }
+                case .collapseAll:
+                    expansionStore.expandedGroupIDs[expansionKey] = []
+                    for item in model.roots where item.groupID != nil {
+                        outlineView.collapseItem(item, collapseChildren: true)
+                    }
                 }
             }
-            isProcessingExpansion = false
             reportExpansionState()
         }
 
@@ -1247,7 +1283,7 @@ private final class ReusableSidebarNSOutlineView: NSOutlineView, NSGestureRecogn
     var verticalMoveHandler: ((SidebarOutlineNavigationDirection) -> Bool)?
     var containerMoveHandler: (() -> Bool)?
     var childMoveHandler: (() -> Bool)?
-    private(set) var pointerInteraction: SidebarPointerInteraction?
+    var pointerClickPhase: PointerClickPhase = .idle
     private let pointerObserver = NSClickGestureRecognizer(target: nil, action: nil)
 
     private var acceptsSidebarInput: Bool {
@@ -1263,14 +1299,35 @@ private final class ReusableSidebarNSOutlineView: NSOutlineView, NSGestureRecogn
     func retirePointerObservation() {
         pointerObserver.delegate = nil
         removeGestureRecognizer(pointerObserver)
-        pointerInteraction = nil
+        pointerClickPhase = .idle
     }
 
     func gestureRecognizer(_ gestureRecognizer: NSGestureRecognizer, shouldAttemptToRecognizeWith event: NSEvent) -> Bool {
         guard gestureRecognizer === pointerObserver, acceptsSidebarInput, event.type == .leftMouseDown else { return false }
-        pointerInteraction = SidebarPointerInteraction(event: event)
+        guard !isInsideInteractiveButton(for: event) else { return false }
+        pointerClickPhase = .began(event)
         // Observe the new primary-click stream before native table gestures,
         // then opt out without recognizing, delaying or preventing their input.
+        return false
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        defer { pointerClickPhase = .idle }
+        super.mouseDown(with: event)
+    }
+
+    private func isInsideInteractiveButton(for event: NSEvent) -> Bool {
+        let location = convert(event.locationInWindow, from: nil)
+        let hitRow = row(at: location)
+        if hitRow >= 0, frameOfOutlineCell(atRow: hitRow).contains(location) {
+            return true
+        }
+        let hitPoint = superview?.convert(event.locationInWindow, from: nil) ?? location
+        var candidate = hitTest(hitPoint)
+        while let view = candidate, view !== self {
+            if view is NSButton { return true }
+            candidate = view.superview
+        }
         return false
     }
 
@@ -1308,7 +1365,7 @@ private final class ReusableSidebarNSOutlineView: NSOutlineView, NSGestureRecogn
 
     override func keyDown(with event: NSEvent) {
         guard acceptsSidebarInput else { return }
-        pointerInteraction = nil
+        pointerClickPhase = .idle
         let disallowedModifiers: NSEvent.ModifierFlags = [.command, .control, .option, .shift]
         if event.modifierFlags.intersection(disallowedModifiers).isEmpty {
             if event.isARepeat && [UInt16(49), 36, 76].contains(event.keyCode) {
@@ -1351,11 +1408,17 @@ private final class ReusableSidebarNSOutlineView: NSOutlineView, NSGestureRecogn
     }
 }
 
-private final class SidebarPointerInteraction {
-    let event: NSEvent
-    var selectionResult: Bool?
+private enum PointerClickPhase {
+    case idle
+    case began(NSEvent)
+    case selectionEvaluated(NSEvent, accepted: Bool)
 
-    init(event: NSEvent) { self.event = event }
+    var event: NSEvent? {
+        switch self {
+        case .idle: return nil
+        case .began(let event), .selectionEvaluated(let event, _): return event
+        }
+    }
 }
 
 private final class SidebarOutlineMenuAction: NSObject {

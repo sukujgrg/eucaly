@@ -3,8 +3,15 @@ import Combine
 
 @MainActor
 final class SidebarViewController: NSViewController {
-    private var configuration: SidebarConfiguration?
-    private var appliedContentIdentity: SidebarConfigurationContentIdentity?
+    private enum Lifecycle {
+        case attached(configuration: SidebarConfiguration, appliedIdentity: SidebarConfigurationContentIdentity?)
+        case detached
+    }
+    private var lifecycle: Lifecycle
+    private var configuration: SidebarConfiguration? {
+        if case .attached(let configuration, _) = lifecycle { return configuration }
+        return nil
+    }
     private let defaults: UserDefaults
     private let expansionStore = SidebarOutlineExpansionStore()
     private let navigation = SidebarOutlineNavigationCoordinator()
@@ -17,7 +24,10 @@ final class SidebarViewController: NSViewController {
     private var subscriptions: Set<AnyCancellable> = []
     private var preferenceSubscription: AnyCancellable?
     private var isApplyingSnapshot = false
-    private var isDetached: Bool { configuration == nil }
+    private var isDetached: Bool {
+        if case .detached = lifecycle { return true }
+        return false
+    }
     private var sessionRefreshScheduled = false
     private var progressRefreshScheduled = false
     private var grouping: LibraryGrouping
@@ -64,7 +74,7 @@ final class SidebarViewController: NSViewController {
     private let duration = NSTextField(labelWithString: "")
 
     init(configuration: SidebarConfiguration, defaults: UserDefaults = .standard) {
-        self.configuration = configuration
+        self.lifecycle = .attached(configuration: configuration, appliedIdentity: nil)
         self.defaults = defaults
         grouping = defaults.string(forKey: "sidebar.libraryGrouping").flatMap(LibraryGrouping.init(rawValue:)) ?? .kind
         super.init(nibName: nil, bundle: nil)
@@ -147,16 +157,16 @@ final class SidebarViewController: NSViewController {
     }
 
     func update(_ configuration: SidebarConfiguration) {
-        guard let previousSession = self.configuration?.session else { return }
-        let sessionChanged = previousSession !== configuration.session
+        guard case .attached(let previousConfiguration, let appliedIdentity) = lifecycle else { return }
+        let sessionChanged = previousConfiguration.session !== configuration.session
         let nextIdentity = SidebarConfigurationContentIdentity(configuration)
-        let contentUnchanged = appliedContentIdentity == nextIdentity
+        let contentUnchanged = appliedIdentity == nextIdentity
         // Install commands and values together before AppKit applies selection.
-        self.configuration = configuration
+        lifecycle = .attached(configuration: configuration, appliedIdentity: appliedIdentity)
         if sessionChanged { observeSession() }
         // Identical data: keep closures/session wiring, skip redundant AppKit apply.
         if contentUnchanged, !sessionChanged { return }
-        appliedContentIdentity = nextIdentity
+        lifecycle = .attached(configuration: configuration, appliedIdentity: nextIdentity)
         isApplyingSnapshot = true
         defer { isApplyingSnapshot = false }
         if let request = configuration.libraryScrollRequest, request.id != lastScrollRequestID {
@@ -246,8 +256,7 @@ final class SidebarViewController: NSViewController {
         // AppKit can retain a dismantled split during a fullscreen transition.
         // Retire the callbacks here rather than retaining its ContentView state
         // until the cached native controller itself is eventually released.
-        configuration = nil
-        appliedContentIdentity = nil
+        lifecycle = .detached
         libraryTask?.cancel()
         libraryTask = nil
         subscriptions.removeAll()
@@ -553,11 +562,20 @@ final class SidebarViewController: NSViewController {
         prepareLibraryIfNeeded()
     }
 
+    /// Applies a local optimistic edit to the attached configuration and
+    /// invalidates `appliedIdentity` so a subsequent `update(_:)` with the
+    /// unchanged/reverted upstream configuration still reconciles AppKit controls.
+    private func mutateLocalConfiguration(_ change: (inout SidebarConfiguration) -> Void) {
+        guard case .attached(var configuration, _) = lifecycle else { return }
+        change(&configuration)
+        lifecycle = .attached(configuration: configuration, appliedIdentity: nil)
+    }
+
     @objc private func changeFrameRate(_ sender: NSMenuItem) {
         let rate = sender.tag
         guard let configuration, acceptsAction(from: windowSettingsButton), windowSettingsButton.isEnabled,
               sender.menu === windowSettingsButton.menu, [24, 30, 60].contains(rate) else { return }
-        self.configuration?.windowCaptureFrameRate = rate
+        mutateLocalConfiguration { $0.windowCaptureFrameRate = rate }
         updateWindowSettings()
         configuration.setWindowCaptureFrameRate(rate)
     }
@@ -565,7 +583,7 @@ final class SidebarViewController: NSViewController {
     @objc private func changeVolume(_ sender: NSSlider) {
         guard let configuration, acceptsAction(from: sender), sender.isEnabled else { return }
         let value = min(1, max(0, sender.doubleValue))
-        self.configuration?.backgroundAudioVolumeDraft = value
+        mutateLocalConfiguration { $0.backgroundAudioVolumeDraft = value }
         configuration.setBackgroundAudioVolumeDraft(value)
         guard let current = self.configuration else { return }
         current.onApplyBackgroundAudioVolume(value)
@@ -594,13 +612,13 @@ final class SidebarViewController: NSViewController {
         case "sidebar.audio.stop": configuration.onStopBackgroundAudio()
         case "sidebar.audio.clear":
             if configuration.onClearBackgroundAudio() {
-                self.configuration?.selectedAudioURL = nil
+                mutateLocalConfiguration { $0.selectedAudioURL = nil }
                 self.configuration?.setSelectedAudioURL(nil)
             }
         case "sidebar.audio.loop":
             let requestedLoop = sender.state == .on
             if configuration.setBackgroundAudioLoop(requestedLoop) {
-                self.configuration?.backgroundAudioLoop = requestedLoop
+                mutateLocalConfiguration { $0.backgroundAudioLoop = requestedLoop }
             }
             guard let current = self.configuration else { return }
             sender.state = current.backgroundAudioLoop ? .on : .off
@@ -944,21 +962,21 @@ final class SidebarViewController: NSViewController {
             onSelectionChange: { [weak self] _, primary in
                 guard let self, let configuration = self.configuration, !isApplyingSnapshot else { return false }
                 let url: URL? = if case .audio(let url) = primary { url.standardizedFileURL } else { nil }
-                self.configuration?.selectedAudioURL = url
+                mutateLocalConfiguration { $0.selectedAudioURL = url }
                 configuration.setSelectedAudioURL(url)
                 guard !isDetached else { return false }
                 refreshAudioState()
                 return true
             }, onDefaultAction: { [weak self] item in
                 guard let self, let configuration = self.configuration, !isApplyingSnapshot, case .audio(let url) = item else { return }
-                self.configuration?.selectedAudioURL = url
+                mutateLocalConfiguration { $0.selectedAudioURL = url }
                 configuration.setSelectedAudioURL(url)
                 guard let current = self.configuration else { return }
                 performAudio(AudioSidebarInteraction.defaultAction(targetURL: url, activeURL: activeAudioURL, isPlaying: current.session.isBackgroundAudioPlaying))
             }, onSpaceAction: { [weak self] item in
                 guard let self, let configuration = self.configuration, !isApplyingSnapshot else { return }
                 if case .audio(let url) = item {
-                    self.configuration?.selectedAudioURL = url
+                    mutateLocalConfiguration { $0.selectedAudioURL = url }
                     configuration.setSelectedAudioURL(url)
                 }
                 guard let current = self.configuration else { return }

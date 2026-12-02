@@ -26,14 +26,67 @@ final class PresentationFlowController: ObservableObject {
         }
     }
 
-    @Published private(set) var previewDocument: PresentationDocument?
-    @Published var previewSource: PreviewSource = .none
-    @Published private(set) var pendingPreviewSource: PreviewSource?
-    @Published private(set) var previewLoadError: String?
-    @Published private(set) var previewLoadNotice: String?
+    struct PendingPreviewLoad: Equatable {
+        let token: UUID
+        let source: PreviewSource
+    }
+
+    enum PreviewContentState: Equatable {
+        case empty(source: PreviewSource = .none)
+        case loaded(document: PresentationDocument, source: PreviewSource, notice: String? = nil)
+        case unavailable(message: String)
+    }
+
+    struct PreviewState: Equatable {
+        var content: PreviewContentState = .empty()
+        var pendingLoad: PendingPreviewLoad? = nil
+    }
+
+    @Published private(set) var previewState = PreviewState()
     private(set) var previewLoadToken = UUID()
     @Published var isCurrentCollapsed: Bool = true
     let previewSelection = PreviewSelectionState()
+
+    var previewDocument: PresentationDocument? {
+        if case .loaded(let document, _, _) = previewState.content { return document }
+        return nil
+    }
+
+    var previewSource: PreviewSource {
+        get {
+            switch previewState.content {
+            case .empty(let source): source
+            case .loaded(_, let source, _): source
+            case .unavailable: .none
+            }
+        }
+        set {
+            switch previewState.content {
+            case .loaded(let document, _, let notice):
+                previewState.content = .loaded(document: document, source: newValue, notice: notice)
+            case .empty:
+                previewState.content = .empty(source: newValue)
+            case .unavailable:
+                if newValue != .none {
+                    previewState.content = .empty(source: newValue)
+                }
+            }
+        }
+    }
+
+    var pendingPreviewSource: PreviewSource? {
+        previewState.pendingLoad?.source
+    }
+
+    var previewLoadError: String? {
+        if case .unavailable(let message) = previewState.content { return message }
+        return nil
+    }
+
+    var previewLoadNotice: String? {
+        if case .loaded(_, _, let notice) = previewState.content { return notice }
+        return nil
+    }
 
     var previewPDFSource: PDFSlideSource? {
         previewDocument?.soleVirtualPDFSource
@@ -112,9 +165,8 @@ final class PresentationFlowController: ObservableObject {
         let selectedByIndex = preferredSelectionIndex.flatMap { index in
             (0..<document.slideCount).contains(index) ? document.slide(at: index).id : nil
         }
-        previewDocument = document
+        previewState.content = .loaded(document: document, source: previewSource, notice: previewLoadNotice)
         previewSelection.selectedSlideID = selectedByID ?? selectedByIndex ?? document.firstSlideID
-        previewLoadError = nil
     }
 
     func setPreviewSlides(
@@ -140,15 +192,13 @@ final class PresentationFlowController: ObservableObject {
     }
 
     func clearPreviewDocument() {
-        cancelPreviewLoad()
-        previewLoadError = nil
-        previewLoadNotice = nil
-        clearPreviewContent()
+        previewLoadToken = UUID()
+        previewState = PreviewState(content: .empty(source: .none), pendingLoad: nil)
+        previewSelection.selectedSlideID = nil
     }
 
     private func clearPreviewContent() {
-        previewDocument = nil
-        previewSource = .none
+        previewState.content = .empty(source: .none)
         previewSelection.selectedSlideID = nil
     }
 
@@ -156,20 +206,30 @@ final class PresentationFlowController: ObservableObject {
     /// without inventing a substitute primary. A newer unrelated load keeps its token.
     @discardableResult
     func removePreviewFile(matching matches: (URL) -> Bool) -> Bool {
+        removePreviewFileResult(matching: matches).didChange
+    }
+
+    /// Removes matching files from pending/accepted Preview state, cancelling any
+    /// affected in-flight load and returning its remaining URLs so only the owning
+    /// workspace restarts composition for surviving selections.
+    func removePreviewFileReturningRemainingPendingURLs(matching matches: (URL) -> Bool) -> [URL] {
+        removePreviewFileResult(matching: matches).remainingPendingURLs
+    }
+
+    private func removePreviewFileResult(matching matches: (URL) -> Bool) -> (didChange: Bool, remainingPendingURLs: [URL]) {
         let pendingURLs = pendingPreviewSource?.fileURLs ?? []
         let pendingMatches = pendingURLs.contains(where: matches)
         let sourceURLs = previewSource.fileURLs
         let sourceMatches = sourceURLs.contains(where: matches)
         let contentMatches = previewDocument?.sourceURLs.contains(where: matches) == true
-        guard pendingMatches || sourceMatches || contentMatches else { return false }
+        guard pendingMatches || sourceMatches || contentMatches else { return (false, []) }
 
+        var remainingPendingURLs: [URL] = []
         if pendingMatches {
-            let remainingPending = pendingURLs.filter { !matches($0) }
-            if remainingPending.isEmpty {
-                cancelPreviewLoad()
-            } else {
-                pendingPreviewSource = .files(remainingPending)
-            }
+            remainingPendingURLs = pendingURLs.filter { !matches($0) }
+            // Cancel the stale in-flight load instead of mutating pending source in place;
+            // otherwise the superseded load fails source matching and permanently wedges loading.
+            cancelPreviewLoad()
         }
 
         if contentMatches || sourceMatches {
@@ -184,64 +244,104 @@ final class PresentationFlowController: ObservableObject {
                     clearPreviewContent()
                 } else {
                     let previousSelection = previewSelection.selectedSlideID
-                    previewDocument = remaining
+                    let nextSource: PreviewSource = remainingSourceURLs.isEmpty ? .none : .files(remainingSourceURLs)
+                    previewState.content = .loaded(document: remaining, source: nextSource, notice: nil)
                     if let previousSelection, remaining.containsSlide(id: previousSelection) {
                         previewSelection.selectedSlideID = previousSelection
                     } else {
                         previewSelection.selectedSlideID = remaining.firstSlideID
                     }
-                    previewSource = remainingSourceURLs.isEmpty ? .none : .files(remainingSourceURLs)
                 }
             } else if remainingSourceURLs.isEmpty {
                 clearPreviewContent()
             } else if sourceMatches {
-                previewSource = .files(remainingSourceURLs)
+                if let document = previewDocument, !document.isEmpty {
+                    previewState.content = .loaded(document: document, source: .files(remainingSourceURLs), notice: nil)
+                } else {
+                    previewState.content = .empty(source: .files(remainingSourceURLs))
+                }
+            }
+        } else {
+            switch previewState.content {
+            case .loaded(let document, let source, _):
+                previewState.content = .loaded(document: document, source: source, notice: nil)
+            case .unavailable:
+                previewState.content = .empty(source: .none)
+            case .empty:
+                break
             }
         }
-        previewLoadError = nil
-        previewLoadNotice = nil
-        return true
+        return (true, remainingPendingURLs)
     }
 
     @discardableResult
     func beginPreviewLoad(to source: PreviewSource) -> UUID {
-        previewLoadToken = UUID()
-        pendingPreviewSource = source
-        previewLoadError = nil
-        previewLoadNotice = nil
-        return previewLoadToken
+        let token = UUID()
+        previewLoadToken = token
+        let nextContent: PreviewContentState
+        switch previewState.content {
+        case .loaded(let document, let existingSource, _):
+            nextContent = .loaded(document: document, source: existingSource, notice: nil)
+        case .unavailable:
+            nextContent = .empty(source: .none)
+        case .empty(let existingSource):
+            nextContent = .empty(source: existingSource)
+        }
+        previewState = PreviewState(
+            content: nextContent,
+            pendingLoad: PendingPreviewLoad(token: token, source: source)
+        )
+        return token
     }
 
     @discardableResult
     func completePreviewLoad(token: UUID, source: PreviewSource) -> Bool {
-        guard previewLoadToken == token, pendingPreviewSource == source else { return false }
-        pendingPreviewSource = nil
-        previewSource = source
-        previewLoadError = nil
+        guard let pending = previewState.pendingLoad,
+              pending.token == token,
+              pending.source == source,
+              previewLoadToken == token else { return false }
+        let nextContent: PreviewContentState
+        switch previewState.content {
+        case .loaded(let document, _, let notice):
+            nextContent = .loaded(document: document, source: source, notice: notice)
+        case .empty, .unavailable:
+            nextContent = .empty(source: source)
+        }
+        previewState = PreviewState(content: nextContent, pendingLoad: nil)
         return true
     }
 
     @discardableResult
     func failPreviewLoad(token: UUID, source: PreviewSource) -> Bool {
-        guard previewLoadToken == token, pendingPreviewSource == source else { return false }
+        guard let pending = previewState.pendingLoad,
+              pending.token == token,
+              pending.source == source,
+              previewLoadToken == token else { return false }
         showUnavailablePreview("Couldn’t load \(previewSourceName(source)).")
         return true
     }
 
     func cancelPreviewLoad() {
         previewLoadToken = UUID()
-        pendingPreviewSource = nil
+        previewState.pendingLoad = nil
     }
 
     func setPreviewSource(_ source: PreviewSource) {
-        cancelPreviewLoad()
-        previewSource = source
-        previewLoadError = nil
-        previewLoadNotice = nil
+        previewLoadToken = UUID()
+        let nextContent: PreviewContentState
+        switch previewState.content {
+        case .loaded(let document, _, _):
+            nextContent = .loaded(document: document, source: source, notice: nil)
+        case .empty, .unavailable:
+            nextContent = .empty(source: source)
+        }
+        previewState = PreviewState(content: nextContent, pendingLoad: nil)
     }
 
     func setPreviewLoadNotice(_ notice: String?) {
-        previewLoadNotice = notice
+        if case .loaded(let document, let source, _) = previewState.content {
+            previewState.content = .loaded(document: document, source: source, notice: notice)
+        }
     }
 
     /// Missing Playlist rows remain selectable for removal, but cannot leave a
@@ -308,8 +408,9 @@ final class PresentationFlowController: ObservableObject {
     }
 
     func showUnavailablePreview(_ message: String) {
-        clearPreviewDocument()
-        previewLoadError = message
+        previewLoadToken = UUID()
+        previewState = PreviewState(content: .unavailable(message: message), pendingLoad: nil)
+        previewSelection.selectedSlideID = nil
     }
 
     private func previewSourceName(_ source: PreviewSource) -> String {

@@ -29,16 +29,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     lazy var workspaceWindows = OutputWorkspaceWindows(outputs: outputs, updates: updates,
         defaults: AppLaunchContext.isRunningTests ? nil : .standard,
         manageWorkspaces: { [weak self] in self?.showSettings(pane: .workspaces) })
+    private struct LaunchProgress {
+        var launched: Bool
+        var restored: Bool
+        var restorationObserver: AnyCancellable?
+    }
+
+    private enum AppLifecycle {
+        case launching(LaunchProgress)
+        case running
+        case confirmingTermination(priorLaunch: LaunchProgress?)
+        case cleaningUpForTermination(Task<Void, Never>)
+        case readyToTerminate
+    }
+
     private(set) var settings: SettingsWindowController?
     private let settingsDefaults: UserDefaults
+    private let performTerminationCleanup: @MainActor (AppDelegate, NSApplication) async -> Void
+    private let replyToTermination: @MainActor (NSApplication, Bool) -> Void
     private var settingsRequests = Set<AnyCancellable>()
-    private var restorationFinished: AnyCancellable?
     private var menus: AppMenuController?
-    private var finishedLaunching = false
-    private var finishedRestoring = false
+    private var lifecycle: AppLifecycle = .launching(LaunchProgress(launched: false, restored: false, restorationObserver: nil))
 
-    init(settingsDefaults: UserDefaults = .standard) {
+    init(
+        settingsDefaults: UserDefaults = .standard,
+        performTerminationCleanup: (@MainActor (AppDelegate, NSApplication) async -> Void)? = nil,
+        replyToTermination: @escaping @MainActor (NSApplication, Bool) -> Void = { application, shouldTerminate in
+            application.reply(toApplicationShouldTerminate: shouldTerminate)
+        }
+    ) {
         self.settingsDefaults = settingsDefaults
+        self.performTerminationCleanup = performTerminationCleanup ?? { app, sender in
+            await app.defaultTerminationCleanup(in: sender)
+        }
+        self.replyToTermination = replyToTermination
         super.init()
     }
 
@@ -49,18 +73,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settings?.show(pane: pane, profileID: profileID)
     }
 
-    private var isTerminatingAfterCaptureCleanup = false
-
     func applicationWillFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         guard !AppLaunchContext.isRunningTests else { return }
         menus = AppMenuController(app: self)
         menus?.install(in: NSApp)
-        restorationFinished = NotificationCenter.default.publisher(for: NSApplication.didFinishRestoringWindowsNotification)
-            .sink { [weak self] _ in
-                self?.finishedRestoring = true
-                self?.openInitialWorkspaceIfReady()
-            }
+        observeWindowRestoration()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -76,17 +94,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Hosted unit tests use an injected driver and never contact the feed.
         if !AppLaunchContext.isRunningTests {
             updates.start()
-            finishedLaunching = true
-            openInitialWorkspaceIfReady()
+            markFinishedLaunching()
             NSApp.activate(ignoringOtherApps: true)
         }
     }
 
+    private func observeWindowRestoration() {
+        let observer = NotificationCenter.default.publisher(for: NSApplication.didFinishRestoringWindowsNotification)
+            .sink { [weak self] _ in
+                self?.markFinishedRestoring()
+            }
+        switch lifecycle {
+        case .launching(var progress):
+            progress.restorationObserver = observer
+            lifecycle = .launching(progress)
+        case .confirmingTermination(priorLaunch: var progress?):
+            progress.restorationObserver = observer
+            lifecycle = .confirmingTermination(priorLaunch: progress)
+        default:
+            break
+        }
+    }
+
+    private func markFinishedLaunching() {
+        switch lifecycle {
+        case .launching(var progress):
+            progress.launched = true
+            lifecycle = .launching(progress)
+            openInitialWorkspaceIfReady()
+        case .confirmingTermination(priorLaunch: var progress?):
+            progress.launched = true
+            lifecycle = .confirmingTermination(priorLaunch: progress)
+        default:
+            break
+        }
+    }
+
+    private func markFinishedRestoring() {
+        switch lifecycle {
+        case .launching(var progress):
+            progress.restored = true
+            lifecycle = .launching(progress)
+            openInitialWorkspaceIfReady()
+        case .confirmingTermination(priorLaunch: var progress?):
+            progress.restored = true
+            lifecycle = .confirmingTermination(priorLaunch: progress)
+        default:
+            break
+        }
+    }
+
     private func openInitialWorkspaceIfReady() {
-        guard finishedLaunching, finishedRestoring else { return }
-        restorationFinished = nil
+        guard case .launching(let progress) = lifecycle, progress.launched, progress.restored else { return }
+        lifecycle = .running
         workspaceWindows.openInitialWorkspace()
     }
+
+    #if DEBUG
+    func beginLaunchBarrierForTests(launched: Bool = true) {
+        observeWindowRestoration()
+        if launched { markFinishedLaunching() }
+    }
+    #endif
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         guard !AppLaunchContext.isRunningTests else { return false }
@@ -100,26 +169,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool { true }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !isTerminatingAfterCaptureCleanup else {
+        let priorLaunch: LaunchProgress?
+        switch lifecycle {
+        case .readyToTerminate:
             return .terminateNow
+        case .confirmingTermination:
+            return .terminateCancel
+        case .cleaningUpForTermination:
+            return .terminateLater
+        case .launching(let progress):
+            priorLaunch = progress
+        case .running:
+            priorLaunch = nil
         }
 
+        lifecycle = .confirmingTermination(priorLaunch: priorLaunch)
         guard ApplicationTerminationCoordinator.shared.confirmApplicationTermination() else {
+            if case .confirmingTermination(let updatedLaunch) = lifecycle {
+                if let updatedLaunch {
+                    lifecycle = .launching(updatedLaunch)
+                    openInitialWorkspaceIfReady()
+                } else {
+                    lifecycle = .running
+                }
+            }
             return .terminateCancel
         }
 
         settings?.finishPresentation()
 
-        Task { @MainActor in
-            outputs.stopAllOutputs()
-            await networkOutputs.shutdown()
-            await ScreenCaptureManager.shared.stopAllCaptures()
-            closePresentationWindows(in: sender)
-            await outputProfiles.waitForPersistence()
-            isTerminatingAfterCaptureCleanup = true
-            sender.reply(toApplicationShouldTerminate: true)
+        let cleanupTask = Task { @MainActor in
+            await performTerminationCleanup(self, sender)
+            lifecycle = .readyToTerminate
+            replyToTermination(sender, true)
         }
+        lifecycle = .cleaningUpForTermination(cleanupTask)
         return .terminateLater
+    }
+
+    private func defaultTerminationCleanup(in sender: NSApplication) async {
+        outputs.stopAllOutputs()
+        await networkOutputs.shutdown()
+        await ScreenCaptureManager.shared.stopAllCaptures()
+        closePresentationWindows(in: sender)
+        await outputProfiles.waitForPersistence()
     }
 
     private func closePresentationWindows(in application: NSApplication) {

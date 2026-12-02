@@ -3,9 +3,46 @@ import Security
 
 /// Only this helper target can load NDI. Constructors in the main app never do.
 final class NDIRuntime: NetworkRuntimeAdapter {
-    private let handle: OpaquePointer
-    private var closed = false
-    var version: String { String(cString: eucaly_ndi_version(handle)) }
+    private enum State {
+        case loaded(OpaquePointer)
+        case sender(OpaquePointer)
+        case probe(OpaquePointer)
+        case closed
+    }
+    private let stateLock = NSLock()
+    private var state: State
+
+    private var activeHandle: OpaquePointer? {
+        stateLock.withLock {
+            switch state {
+            case .loaded(let handle), .sender(let handle), .probe(let handle): handle
+            case .closed: nil
+            }
+        }
+    }
+    private var loadedHandle: OpaquePointer? {
+        stateLock.withLock {
+            if case .loaded(let handle) = state { return handle }
+            return nil
+        }
+    }
+    private var senderHandle: OpaquePointer? {
+        stateLock.withLock {
+            if case .sender(let handle) = state { return handle }
+            return nil
+        }
+    }
+    private var probeHandle: OpaquePointer? {
+        stateLock.withLock {
+            if case .probe(let handle) = state { return handle }
+            return nil
+        }
+    }
+
+    var version: String {
+        guard let handle = activeHandle else { return "" }
+        return eucaly_ndi_version(handle).map { String(cString: $0) } ?? ""
+    }
 
     init() throws {
         let paths = NDIRuntimeInstallation.searchPaths.filter { FileManager.default.fileExists(atPath: $0) }
@@ -24,15 +61,27 @@ final class NDIRuntime: NetworkRuntimeAdapter {
         guard let handle = eucaly_ndi_open(url.path, &error, error.count) else {
             throw NetworkHelperError.message(String(cString: error))
         }
-        self.handle = handle
+        state = .loaded(handle)
     }
 
-    var sourceName: String? { eucaly_ndi_source_name(handle).map { String(cString: $0) } }
+    var sourceName: String? {
+        guard let handle = senderHandle else { return nil }
+        return eucaly_ndi_source_name(handle).map { String(cString: $0) }
+    }
     var videoConsumption: NetworkVideoConsumption { .borrowedUntilNextSendOrFlush }
 
-    func createSender(name: String) -> Bool { eucaly_ndi_create_sender(handle, name) }
+    func createSender(name: String) -> Bool {
+        guard let handle = loadedHandle else { return false }
+        guard eucaly_ndi_create_sender(handle, name) else { return false }
+        return stateLock.withLock {
+            guard case .loaded = state else { return false }
+            state = .sender(handle)
+            return true
+        }
+    }
 
     func sendVideo(_ bytes: UnsafeMutableRawPointer, format: NetworkVideoPixelFormat, timecode: Int64) -> Int32? {
+        guard let handle = senderHandle else { return nil }
         if format == .bgra {
             eucaly_ndi_send_bgra(handle, bytes, Int32(NetworkHelperWire.width), Int32(NetworkHelperWire.height),
                                 Int32(format.bytesPerRow), timecode)
@@ -44,23 +93,35 @@ final class NDIRuntime: NetworkRuntimeAdapter {
     }
 
     func videoSubmissionObservation(_ context: NetworkVideoSubmissionContext) -> NetworkVideoSubmissionObservation {
-        .init(connections: max(0, Int(eucaly_ndi_connections(handle))))
+        guard let handle = senderHandle else { return .init(connections: 0) }
+        return .init(connections: max(0, Int(eucaly_ndi_connections(handle))))
     }
 
     func sendAudio(_ bytes: UnsafeRawPointer, sampleTime: Int64) -> Int32? {
+        guard let handle = senderHandle else { return nil }
         eucaly_ndi_send_audio(handle, bytes, sampleTime)
         return nil // NDI's void API supplies no enqueue/delivery result.
     }
 
     func audioSubmissionObservation() -> (any NetworkTransportStatusObservation)? { nil }
-    func flush() { eucaly_ndi_flush(handle) }
+    func flush() {
+        guard let handle = senderHandle else { return }
+        eucaly_ndi_flush(handle)
+    }
 
     #if DEBUG
     func createProbe(source: String, audioOnly: Bool) -> Bool {
-        eucaly_ndi_create_probe(handle, source, audioOnly)
+        guard let handle = loadedHandle else { return false }
+        guard eucaly_ndi_create_probe(handle, source, audioOnly) else { return false }
+        return stateLock.withLock {
+            guard case .loaded = state else { return false }
+            state = .probe(handle)
+            return true
+        }
     }
 
     func probeFrame(bytes: UnsafeMutableRawPointer, capacity: Int) -> NetworkProbeResult<Int64> {
+        guard let handle = probeHandle else { return .invalid }
         var timecode: Int64 = 0
         let result = eucaly_ndi_probe_frame(handle, bytes, capacity, &timecode)
         if result > 0 { return .received(timecode) }
@@ -68,6 +129,7 @@ final class NDIRuntime: NetworkRuntimeAdapter {
     }
 
     func probeAudio() -> NetworkProbeResult<NetworkAudioObservation> {
+        guard let handle = probeHandle else { return .invalid }
         var result = eucaly_ndi_audio_observation()
         let status = eucaly_ndi_probe_audio(handle, &result)
         let receivedAt = DispatchTime.now().uptimeNanoseconds
@@ -82,8 +144,15 @@ final class NDIRuntime: NetworkRuntimeAdapter {
     // Destruction can block in the SDK. The owner confines it to its worker;
     // the supervisor can terminate this entire process within a finite deadline.
     func close() {
-        guard !closed else { return }; closed = true
-        eucaly_ndi_close(handle)
+        let handle: OpaquePointer? = stateLock.withLock {
+            let previous = state
+            state = .closed
+            switch previous {
+            case .loaded(let value), .sender(let value), .probe(let value): return value
+            case .closed: return nil
+            }
+        }
+        if let handle { eucaly_ndi_close(handle) }
     }
     deinit { close() }
 }

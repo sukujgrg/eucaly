@@ -135,6 +135,81 @@ final class NetworkOutputTests: XCTestCase {
         XCTAssertFalse(options.contains(.idleDisplaySleepDisabled))
         sleep.stop(); XCTAssertEqual(ends, 1)
     }
+    func testRouterClearsStaleStatisticsOnStopFailureUnexpectedExitAndShutdown() async throws {
+        let factory = RouterStatisticsTestFactory()
+        let router = NetworkOutputRouter(senderFactory: { factory.make($0) })
+        var sampleStatus = NetworkHelperStatus()
+        sampleStatus.runtimeVersion = "Test 1.0"
+        sampleStatus.sourceName = "eucaly Stats"
+        sampleStatus.submittedFrames = 24
+        sampleStatus.connections = 2
+        sampleStatus.effectiveFramesPerSecond = 20
+        sampleStatus.slowCadence = true
+
+        func waitUntil(_ condition: () -> Bool) async throws {
+            let deadline = ProcessInfo.processInfo.systemUptime + 2
+            while !condition(), ProcessInfo.processInfo.systemUptime < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertTrue(condition())
+        }
+
+        // 1. Explicit stop + child exit must clear stale statistics.
+        let stoppedDestination = destination("StopStats")
+        XCTAssertTrue(router.start(stoppedDestination))
+        try await waitUntil { router.state(stoppedDestination.id) == .publishing }
+        let stopSender = try XCTUnwrap(factory.senders.last)
+        stopSender.emitStatus(sampleStatus)
+        try await waitUntil { router.state(stoppedDestination.id) == .sending(2) && router.statistics[stoppedDestination.id] != nil }
+        XCTAssertNotNil(router.performanceNotice(stoppedDestination.id))
+        router.stop(stoppedDestination.id)
+        XCTAssertEqual(router.state(stoppedDestination.id), .stopping(nil))
+        stopSender.emitExit()
+        try await waitUntil { router.state(stoppedDestination.id) == .stopped }
+        XCTAssertNil(router.statistics[stoppedDestination.id], "finishRetirement must clear stale statistics on explicit stop")
+        XCTAssertNil(router.performanceNotice(stoppedDestination.id))
+        // Stale events from the retired generation must not repopulate statistics or overwrite .stopped.
+        stopSender.emitStatus(sampleStatus)
+        stopSender.emitFailure("Late failure after exit")
+        try await Task.sleep(for: .milliseconds(25))
+        XCTAssertEqual(router.state(stoppedDestination.id), .stopped)
+        XCTAssertNil(router.statistics[stoppedDestination.id])
+
+        // 2. Helper failure + child exit must clear stale statistics.
+        let failedDestination = destination("FailStats")
+        XCTAssertTrue(router.start(failedDestination))
+        try await waitUntil { router.state(failedDestination.id) == .publishing }
+        let failSender = try XCTUnwrap(factory.senders.last)
+        failSender.emitStatus(sampleStatus)
+        try await waitUntil { router.state(failedDestination.id) == .sending(2) && router.statistics[failedDestination.id] != nil }
+        failSender.emitFailure("Injected transport failure")
+        try await waitUntil { router.state(failedDestination.id) == .stopping("Injected transport failure") }
+        failSender.emitExit()
+        try await waitUntil { router.state(failedDestination.id) == .failed("Injected transport failure") }
+        XCTAssertNil(router.statistics[failedDestination.id], "finishRetirement must clear stale statistics on failure")
+
+        // 3. Unexpected child exit while live must clear stale statistics.
+        let unexpectedDestination = destination("UnexpectedStats")
+        XCTAssertTrue(router.start(unexpectedDestination))
+        try await waitUntil { router.state(unexpectedDestination.id) == .publishing }
+        let unexpectedSender = try XCTUnwrap(factory.senders.last)
+        unexpectedSender.emitStatus(sampleStatus)
+        try await waitUntil { router.state(unexpectedDestination.id) == .sending(2) && router.statistics[unexpectedDestination.id] != nil }
+        unexpectedSender.emitExit()
+        try await waitUntil { router.state(unexpectedDestination.id).failureReason != nil }
+        XCTAssertNil(router.statistics[unexpectedDestination.id], "finishRetirement must clear stale statistics on unexpected exit")
+
+        // 4. Router shutdown must clear stale statistics.
+        let shutdownDestination = destination("ShutdownStats")
+        XCTAssertTrue(router.start(shutdownDestination))
+        try await waitUntil { router.state(shutdownDestination.id) == .publishing }
+        let shutdownSender = try XCTUnwrap(factory.senders.last)
+        shutdownSender.emitStatus(sampleStatus)
+        try await waitUntil { router.state(shutdownDestination.id) == .sending(2) && router.statistics[shutdownDestination.id] != nil }
+        await router.shutdown()
+        XCTAssertEqual(router.state(shutdownDestination.id), .stopped)
+        XCTAssertNil(router.statistics[shutdownDestination.id], "shutdown retirement must clear stale statistics")
+    }
     private func destination(_ name: String) -> OutputDestinationConfiguration {
         var value = OutputDestinationConfiguration(name: name, profileID: OutputProfile.audienceID, monitor: nil)
         value.ndi = .init(sourceName: "eucaly " + name); return value
@@ -198,4 +273,34 @@ final class RecordingNetworkOutput: NetworkOutputDriving {
         if !targets.isEmpty { snapshots.append(snapshot) }
         for target in targets { routedSnapshots[target.id] = snapshot }
     }
+}
+
+@MainActor
+private final class RouterStatisticsTestFactory {
+    var senders: [RouterStatisticsTestSender] = []
+    func make(_ event: @escaping @Sendable (NetworkHelperSupervisor.Event) -> Void) -> RouterStatisticsTestSender {
+        let sender = RouterStatisticsTestSender(event: event)
+        senders.append(sender)
+        return sender
+    }
+}
+
+nonisolated private final class RouterStatisticsTestSender: NetworkSenderDriving, @unchecked Sendable {
+    private let lock = NSLock()
+    private let event: @Sendable (NetworkHelperSupervisor.Event) -> Void
+    private var storedGeneration = UUID()
+    var generation: UUID { lock.withLock { storedGeneration } }
+    init(event: @escaping @Sendable (NetworkHelperSupervisor.Event) -> Void) { self.event = event }
+    func startSender(generation: UUID, configuration: NetworkHelperConfiguration) {
+        lock.withLock { storedGeneration = generation }
+        event(.ready(generation))
+    }
+    func selectContent(epoch: UInt64) {}
+    func renderMedia(_ submission: NetworkMediaSubmission) {}
+    func sendAudio(_ block: NetworkAudioBlock, generation: UUID, contentEpoch: UInt64) {}
+    func stop() {}
+    func stopAndWait() async { event(.exited(generation)) }
+    func emitStatus(_ status: NetworkHelperStatus) { event(.status(generation, status)) }
+    func emitFailure(_ reason: String) { event(.failed(generation, reason)) }
+    func emitExit() { event(.exited(generation)) }
 }

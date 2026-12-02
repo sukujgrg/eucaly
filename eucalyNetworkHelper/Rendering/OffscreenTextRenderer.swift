@@ -8,15 +8,22 @@ import IOSurface
 /// with straight alpha, converted from SwiftUI's premultiplied raster.
 @MainActor
 final class OffscreenTextRenderer {
+    private enum AllocationMode {
+        case pooled(SurfacePool)
+        case unpooled
+    }
+    private struct RasterCache {
+        let request: NetworkTextRenderRequest
+        let texture: MTLTexture
+    }
     private let device: MTLDevice
     private let queue: MTLCommandQueue
     private let pipeline: MTLComputePipelineState
-    private var cachedRequest: NetworkTextRenderRequest?
-    private var cachedTexture: MTLTexture?
-    private let pool: SurfacePool?
+    private var cache: RasterCache?
+    private let allocationMode: AllocationMode
     private(set) var rasterizations = 0
     init(pooled: Bool = true) throws {
-        pool = pooled ? try SurfacePool() : nil
+        allocationMode = pooled ? .pooled(try SurfacePool()) : .unpooled
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
             throw NetworkHelperWire.Failure.unavailable
         }
@@ -35,12 +42,21 @@ final class OffscreenTextRenderer {
         guard let function = library.makeFunction(name: "straightAlpha") else { throw NetworkHelperWire.Failure.unavailable }
         pipeline = try device.makeComputePipelineState(function: function)
     }
+    private func acquireOutputFrame() throws -> GPUFrameLease {
+        switch allocationMode {
+        case .pooled(let pool):
+            guard let frame = pool.acquire() else { throw NetworkHelperWire.Failure.unavailable }
+            return frame
+        case .unpooled:
+            return GPUFrameLease(try SurfacePool.makeSurface())
+        }
+    }
     func render(_ request: NetworkTextRenderRequest, completion: @escaping @Sendable (GPUFrameLease?, String?) -> Void) throws {
         guard request.isValid else { throw NetworkHelperWire.Failure.invalidMessage }
         let width = NetworkHelperWire.width, height = NetworkHelperWire.height
         // Generation/revision changes alone do not invalidate identical text.
-        if cachedRequest?.text != request.text || cachedRequest?.profile != request.profile
-            || cachedRequest?.transparent != request.transparent || cachedTexture == nil {
+        if cache?.request.text != request.text || cache?.request.profile != request.profile
+            || cache?.request.transparent != request.transparent {
             let size = CGSize(width: width, height: height)
             let renderer = ImageRenderer(content: ZStack {
                 if !request.transparent { request.profile.background.colour.color }
@@ -65,13 +81,13 @@ final class OffscreenTextRenderer {
             descriptor.usage = .shaderRead; descriptor.storageMode = .shared
             guard let texture = device.makeTexture(descriptor: descriptor) else { throw NetworkHelperWire.Failure.unavailable }
             texture.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0, withBytes: bytes, bytesPerRow: width * 4)
-            cachedTexture = texture; cachedRequest = request; rasterizations += 1
+            cache = RasterCache(request: request, texture: texture); rasterizations += 1
         }
         // Test-only frame export cannot reuse a buffer retained by another
         // process. Production sender leases remain entirely inside this helper.
-        guard let frame = pool != nil ? pool?.acquire() : GPUFrameLease(try SurfacePool.makeSurface()),
-              let source = cachedTexture else { throw NetworkHelperWire.Failure.unavailable }
-        guard let surface = frame.surface else { throw NetworkHelperWire.Failure.invalidSurface }
+        guard let source = cache?.texture else { throw NetworkHelperWire.Failure.unavailable }
+        let frame = try acquireOutputFrame()
+        guard case .surface(let surface) = frame.storage else { throw NetworkHelperWire.Failure.invalidSurface }
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
         descriptor.usage = .shaderWrite; descriptor.storageMode = .shared
         guard let target = device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0),

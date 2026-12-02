@@ -139,6 +139,43 @@ final class SettingsWindowTests: XCTestCase {
         XCTAssertEqual(fixture.defaults.string(forKey: "libraryRootBookmark"), bookmark)
     }
 
+    func testUseLibraryFolderWhileNotPresentedDoesNotShowFalseRestoreAccessWarning() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("eucaly-settings-not-presented-\(UUID())")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        // Scenario 1: useLibraryFolder called before General is ever presented.
+        do {
+            let fixture = NativeSettingsFixture(savedPane: "projection")
+            defer { fixture.close() }
+            let general = fixture.controller.settings.general
+            general.useLibraryFolder(folder)
+            fixture.controller.show(pane: .general)
+            XCTAssertEqual(general.libraryName.stringValue, folder.lastPathComponent)
+            XCTAssertTrue(general.libraryNotice.isHidden,
+                "Presenting General after useLibraryFolder while unpresented must not show a false restore-access warning")
+            XCTAssertTrue(general.libraryNotice.stringValue.isEmpty)
+        }
+
+        // Scenario 2: General presented, switched away (!isPresented), folder updated, then presented again.
+        do {
+            let fixture = NativeSettingsFixture(savedPane: "general")
+            defer { fixture.close() }
+            fixture.controller.show(pane: .general)
+            let general = fixture.controller.settings.general
+            fixture.controller.settings.select(.outputs)
+            general.useLibraryFolder(folder)
+            XCTAssertTrue(general.libraryNotice.isHidden,
+                "Rendering preferences while unpresented must not show a false restore-access warning before bookmark resolution runs")
+            XCTAssertTrue(general.libraryNotice.stringValue.isEmpty)
+            fixture.controller.settings.select(.general)
+            XCTAssertEqual(general.libraryName.stringValue, folder.lastPathComponent)
+            XCTAssertTrue(general.libraryNotice.isHidden,
+                "Returning to General after useLibraryFolder while unpresented must resolve the saved bookmark cleanly")
+            XCTAssertTrue(general.libraryNotice.stringValue.isEmpty)
+        }
+    }
+
     func testGeneralNoLongerContainsThumbnailControlsAndKeepsSavedPreferences() throws {
         let fixture = NativeSettingsFixture()
         defer { fixture.close() }

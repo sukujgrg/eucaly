@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import XCTest
 import CryptoKit
@@ -183,5 +184,124 @@ final class OutputWorkspaceRecoveryTests: XCTestCase {
         XCTAssertTrue(defaults.data(forKey: OutputProfileStore.key) == original)
         XCTAssertNil(defaults.object(forKey: "outputProfilesRecoveryBackup"))
         XCTAssertFalse(defaults.dictionaryRepresentation().keys.contains { $0.hasPrefix("outputProfilesRecoverySnapshot.") })
+    }
+
+    func testRecoveryModeBlocksStoreEditsAndPreservesRecoveredDocument() throws {
+        let suite = "WorkspaceRecoveryEditGuard.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var appearance = OutputProfile(id: UUID(), name: "Custom appearance", kind: .audience)
+        appearance.background.bookmark = "saved-background"
+        let native = OutputDestinationConfiguration(
+            name: "Saved monitor",
+            profileID: appearance.id,
+            monitor: nil,
+            workspaceID: OutputWorkspaceRecord.primaryID
+        )
+        let document = OutputProfileDocument(
+            version: 99,
+            profiles: OutputProfile.builtIns + [appearance],
+            destinations: [native]
+        )
+        let original = try JSONEncoder().encode(document)
+        defaults.set(original, forKey: OutputProfileStore.key)
+
+        let store = OutputProfileStore(defaults: defaults)
+        XCTAssertNotNil(store.recoveryNotice)
+        XCTAssertFalse(store.isEditable)
+        let before = store.document
+
+        XCTAssertFalse(
+            store.edit { $0.workspaces[0].name = "Mutated in recovery" },
+            "OutputProfileStore.edit(_:) must return false while in recovery mode."
+        )
+        XCTAssertEqual(store.document, before, "OutputProfileStore.edit(_:) must reject mutations while in recovery mode.")
+
+        store.selectProfile(OutputProfile.confidenceID, for: native.id)
+        XCTAssertEqual(store.document, before)
+
+        var modified = appearance
+        modified.typography.size = 120
+        store.update(modified)
+        XCTAssertEqual(store.document, before)
+
+        store.clearBackgrounds()
+        XCTAssertEqual(store.document, before)
+
+        store.flush()
+        XCTAssertEqual(defaults.data(forKey: OutputProfileStore.key), original)
+
+        store.recover()
+        store.flush()
+        XCTAssertNil(store.recoveryNotice)
+        XCTAssertTrue(store.isEditable)
+        XCTAssertTrue(
+            store.edit { _ in },
+            "Unchanged edits in editable mode must return true as a successful no-op."
+        )
+        XCTAssertFalse(
+            store.edit { $0.workspaces = [] },
+            "Invalid document mutations must return false and leave store.document unchanged."
+        )
+        XCTAssertFalse(store.document.workspaces.isEmpty)
+        XCTAssertTrue(store.edit { $0.workspaces[0].name = "Editable after recovery" })
+        XCTAssertEqual(store.document.workspaces.first?.name, "Editable after recovery")
+    }
+
+    func testRecoveryModeBlocksMonitorAssignmentAndDisplaySelectionSync() throws {
+        let suite = "WorkspaceRecoveryMonitorGuard.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let native = OutputDestinationConfiguration(
+            name: "Saved monitor",
+            profileID: OutputProfile.audienceID,
+            monitor: nil,
+            workspaceID: OutputWorkspaceRecord.primaryID
+        )
+        let document = OutputProfileDocument(
+            version: 99,
+            profiles: OutputProfile.builtIns,
+            destinations: [native]
+        )
+        defaults.set(try JSONEncoder().encode(document), forKey: OutputProfileStore.key)
+
+        let store = OutputProfileStore(defaults: defaults)
+        XCTAssertNotNil(store.recoveryNotice)
+        let monitor = ProjectionMonitor(
+            id: 1,
+            identity: UUID().uuidString,
+            name: "House",
+            frame: CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        )
+        let displays = ProjectionDisplayManager(displays: { [monitor] })
+        let outputs = OutputCoordinator(
+            profiles: store,
+            displays: displays,
+            driverFactory: { FakeOutputDriver() }
+        )
+        defer { outputs.stopAllOutputs() }
+        let before = store.document
+
+        XCTAssertFalse(
+            outputs.assignMonitor(monitor.target, to: native.id),
+            "assignMonitor(_:to:) must reject assignments while in recovery mode."
+        )
+        XCTAssertNil(displays.target, "Rejected recovery-mode assignMonitor must not mutate displays selection.")
+        XCTAssertEqual(store.document, before, "Rejected recovery-mode assignMonitor must not mutate profiles.document.")
+
+        // Selecting a monitor on ProjectionDisplayManager triggers OutputCoordinator.displaysChanged().
+        XCTAssertTrue(displays.select(monitor.target))
+        XCTAssertEqual(store.document, before, "displaysChanged() must not mutate profiles.document while in recovery mode.")
+        XCTAssertNil(store.document.destinations.first?.monitor)
+
+        store.recover()
+        store.flush()
+        XCTAssertNil(store.recoveryNotice)
+        XCTAssertTrue(outputs.assignMonitor(monitor.target, to: native.id))
+        XCTAssertEqual(store.document.destinations.first?.monitor, monitor.target)
+        XCTAssertTrue(
+            outputs.assignMonitor(monitor.target, to: native.id),
+            "Assigning the already-assigned monitor must remain a successful no-op."
+        )
     }
 }

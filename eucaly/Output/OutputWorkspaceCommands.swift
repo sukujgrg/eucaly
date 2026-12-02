@@ -259,7 +259,7 @@ final class OutputWorkspaceCommands {
 protocol OutputWorkspaceCloseConfirming: AnyObject {
     var editingFileURL: URL? { get }
     var canSaveLyrics: Bool { get }
-    func fileWasRemoved(_ candidate: LibraryFileActionService.Candidate)
+    func fileWasRemoved(_ candidate: LibraryFileActionService.Candidate, remainingPendingPreviewURLs: [URL])
     func confirmClose() -> Bool
     func controlsWillClose()
 }
@@ -267,7 +267,10 @@ protocol OutputWorkspaceCloseConfirming: AnyObject {
 extension OutputWorkspaceCloseConfirming {
     var editingFileURL: URL? { nil }
     var canSaveLyrics: Bool { false }
-    func fileWasRemoved(_ candidate: LibraryFileActionService.Candidate) {}
+    func fileWasRemoved(_ candidate: LibraryFileActionService.Candidate, remainingPendingPreviewURLs: [URL]) {}
+    func fileWasRemoved(_ candidate: LibraryFileActionService.Candidate) {
+        fileWasRemoved(candidate, remainingPendingPreviewURLs: [])
+    }
 }
 
 /// Provides the current editor's close decision to the native window controller,
@@ -278,7 +281,7 @@ struct OutputWorkspaceCloseConfirmation: NSViewRepresentable {
     var willClose: () -> Void = {}
     var editorFileURL: () -> URL? = { nil }
     var canSaveLyrics: () -> Bool = { false }
-    var didRemoveFile: (LibraryFileActionService.Candidate) -> Void = { _ in }
+    var didRemoveFile: (LibraryFileActionService.Candidate, [URL]) -> Void = { _, _ in }
     func makeNSView(context: Context) -> ConfirmationView {
         let view = ConfirmationView(frame: .zero)
         view.shouldClose = shouldClose
@@ -309,10 +312,12 @@ struct OutputWorkspaceCloseConfirmation: NSViewRepresentable {
         var willClose: () -> Void = {}
         var editorFileURL: () -> URL? = { nil }
         var saveEligibility: () -> Bool = { false }
-        var didRemoveFile: (LibraryFileActionService.Candidate) -> Void = { _ in }
+        var didRemoveFile: (LibraryFileActionService.Candidate, [URL]) -> Void = { _, _ in }
         var editingFileURL: URL? { editorFileURL() }
         var canSaveLyrics: Bool { saveEligibility() }
-        func fileWasRemoved(_ candidate: LibraryFileActionService.Candidate) { didRemoveFile(candidate) }
+        func fileWasRemoved(_ candidate: LibraryFileActionService.Candidate, remainingPendingPreviewURLs: [URL]) {
+            didRemoveFile(candidate, remainingPendingPreviewURLs)
+        }
         func confirmClose() -> Bool { shouldClose() }
         func controlsWillClose() {
             guard !isRetired else { return }
@@ -323,7 +328,7 @@ struct OutputWorkspaceCloseConfirmation: NSViewRepresentable {
         func retire() {
             isRetired = true
             shouldClose = { true }; willClose = {}
-            editorFileURL = { nil }; saveEligibility = { false }; didRemoveFile = { _ in }
+            editorFileURL = { nil }; saveEligibility = { false }; didRemoveFile = { _, _ in }
         }
     }
 }

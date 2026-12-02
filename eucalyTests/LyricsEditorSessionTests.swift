@@ -159,4 +159,40 @@ final class LyricsEditorSessionTests: XCTestCase {
         XCTAssertEqual(session.previewAdmissionGeneration, start + 3,
                        "Keystrokes after the sync break stay local to the editor pane")
     }
+
+    func testBeginEditingIncrementsPreviewAdmissionGenerationWhenAdmissionChanges() {
+        let firstURL = URL(fileURLWithPath: "/tmp/first.txt")
+        let secondURL = URL(fileURLWithPath: "/tmp/second.txt")
+        let session = LyricsEditorSession()
+
+        let beforeInactiveOpen = session.previewAdmissionGeneration
+        session.beginEditing(text: "Original", sourceURL: firstURL)
+        XCTAssertTrue(session.hasLoadableDraft)
+        XCTAssertTrue(session.isPreviewSynchronized)
+        XCTAssertEqual(
+            session.previewAdmissionGeneration,
+            beforeInactiveOpen + 1,
+            "Opening a loadable file from inactive state must advance previewAdmissionGeneration"
+        )
+
+        let beforeUnsyncedOpen = session.previewAdmissionGeneration
+        session.beginEditing(text: "\u{FEFF}Original", sourceURL: secondURL)
+        XCTAssertTrue(session.hasLoadableDraft)
+        XCTAssertFalse(session.isPreviewSynchronized)
+        XCTAssertEqual(
+            session.previewAdmissionGeneration,
+            beforeUnsyncedOpen + 1,
+            "Switching from a synchronized draft to an unsynchronized sanitized file must advance previewAdmissionGeneration"
+        )
+
+        let beforeResyncedOpen = session.previewAdmissionGeneration
+        session.beginEditing(text: "Original", sourceURL: firstURL)
+        XCTAssertTrue(session.hasLoadableDraft)
+        XCTAssertTrue(session.isPreviewSynchronized)
+        XCTAssertEqual(
+            session.previewAdmissionGeneration,
+            beforeResyncedOpen + 1,
+            "Switching from an unsynchronized draft to a synchronized file with identical draft text must advance previewAdmissionGeneration"
+        )
+    }
 }

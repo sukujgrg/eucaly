@@ -14,7 +14,11 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
     let thumbnailControls: ThumbnailSettingsMenuController
     private let session: PresentationSession
     private let updates: AppUpdateViewModel
-    private let actions: Actions
+    private let lifecycleBox: LifecycleBox
+    private var lifecycle: Lifecycle {
+        get { lifecycleBox.state }
+        set { lifecycleBox.state = newValue }
+    }
     private(set) weak var splitController: NSSplitViewController?
     private weak var installedWindow: NSWindow?
     private var items: [NSToolbarItem.Identifier: NSToolbarItem] = [:]
@@ -36,14 +40,15 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
         // an identifier. Each retained controls lifetime is its own family:
         // tracking associations and reminder layout must never cross owners.
         toolbar = NSToolbar(identifier: "eucaly.workspace.\(session.outputSourceID).\(UUID())")
-        let actions = Actions(toggleSlides: toggleSlides, searchLibrary: searchLibrary,
-                              manageOutputs: manageOutputs, manageProfiles: manageProfiles)
-        self.actions = actions
+        let lifecycleBox = LifecycleBox(Handlers(
+            toggleSlides: toggleSlides, searchLibrary: searchLibrary,
+            manageOutputs: manageOutputs, manageProfiles: manageProfiles))
+        self.lifecycleBox = lifecycleBox
         quickControls = OutputQuickControlsController(
             outputs: session.outputCoordinator,
             workspaceID: session.outputSourceID,
-            manageOutputs: { actions.handlers?.manageOutputs() },
-            manageProfiles: { actions.handlers?.manageProfiles() }
+            manageOutputs: { lifecycleBox.state.handlers?.manageOutputs() },
+            manageProfiles: { lifecycleBox.state.handlers?.manageProfiles() }
         )
         thumbnailControls = ThumbnailSettingsMenuController(defaults: thumbnailDefaults)
         super.init()
@@ -67,7 +72,7 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
         NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
-                guard let self, self.actions.handlers != nil else { return }
+                guard let self, self.lifecycle.isActive else { return }
                 self.thumbnailControls.refresh()
                 if let item = self.items[.init("workspace.thumbnails")] as? NSMenuToolbarItem {
                     self.thumbnailControls.apply(to: item)
@@ -77,7 +82,7 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
     }
 
     func attachSidebar(split: NSSplitViewController) {
-        guard actions.handlers != nil else { return }
+        guard lifecycle.isActive else { return }
         precondition(splitController == nil || splitController === split)
         splitController = split
         collapseObservation = split.splitViewItems.first?.observe(\.isCollapsed, options: [.new]) { [weak self] _, _ in
@@ -89,15 +94,15 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
 
     func updateActions(toggleSlides: @escaping () -> Void, searchLibrary: @escaping () -> Void,
                        manageOutputs: @escaping () -> Void, manageProfiles: @escaping () -> Void = {}) {
-        guard actions.handlers != nil else { return }
-        actions.handlers = .init(toggleSlides: toggleSlides, searchLibrary: searchLibrary,
-                                 manageOutputs: manageOutputs, manageProfiles: manageProfiles)
+        guard lifecycle.isActive else { return }
+        lifecycle = .active(Handlers(toggleSlides: toggleSlides, searchLibrary: searchLibrary,
+                                     manageOutputs: manageOutputs, manageProfiles: manageProfiles))
     }
 
     /// Native toolbar viewers can outlive their window under accessibility or
     /// fullscreen retention. Final disposal ends command ownership immediately.
     func retire() {
-        actions.handlers = nil
+        lifecycle = .retired
         renderTask?.cancel()
         renderTask = nil
         observations.removeAll()
@@ -111,7 +116,7 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
     }
 
     func install(in window: NSWindow?) {
-        guard actions.handlers != nil, let window, splitController?.viewIfLoaded?.window === window else { return }
+        guard lifecycle.isActive, let window, splitController?.viewIfLoaded?.window === window else { return }
         installedWindow = window
         if window.toolbar !== toolbar { window.toolbar = toolbar }
         syncBackgroundHostWindow()
@@ -203,7 +208,7 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
     }
 
     private func scheduleRender() {
-        guard actions.handlers != nil, renderTask == nil else { return }
+        guard lifecycle.isActive, renderTask == nil else { return }
         renderTask = Task { @MainActor [weak self] in
             await Task.yield()
             guard let self, !Task.isCancelled else { return }
@@ -213,7 +218,7 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
     }
 
     private func render() {
-        guard actions.handlers != nil else { return }
+        guard lifecycle.isActive else { return }
         let chrome = slidesChromeState()
         if chrome != slidesChrome {
             slidesChrome = chrome
@@ -282,7 +287,7 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
     }
 
     func validateToolbarItem(_ item: NSToolbarItem) -> Bool {
-        guard actions.handlers != nil else { return false }
+        guard lifecycle.isActive else { return false }
         switch item.itemIdentifier {
         case Self.slidesID: return !session.isEmpty
         case Self.updateID: return updates.state.availableVersion != nil && updates.state.canCheckForUpdates
@@ -295,25 +300,50 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
         }
     }
 
-    @objc func toggleSidebar(_ sender: Any?) { splitController?.toggleSidebar(sender) }
-    @objc private func toggleSlides(_ sender: Any?) { if !session.isEmpty { actions.handlers?.toggleSlides() } }
-    @objc private func searchLibrary(_ sender: Any?) { actions.handlers?.searchLibrary() }
+    @objc func toggleSidebar(_ sender: Any?) {
+        guard lifecycle.isActive else { return }
+        splitController?.toggleSidebar(sender)
+    }
+    @objc private func toggleSlides(_ sender: Any?) {
+        guard case .active(let handlers) = lifecycle, !session.isEmpty else { return }
+        handlers.toggleSlides()
+    }
+    @objc private func searchLibrary(_ sender: Any?) {
+        guard case .active(let handlers) = lifecycle else { return }
+        handlers.searchLibrary()
+    }
     @objc private func showUpdate(_ sender: Any?) {
-        if actions.handlers != nil, updates.state.availableVersion != nil { updates.checkForUpdates() }
+        if lifecycle.isActive, updates.state.availableVersion != nil { updates.checkForUpdates() }
     }
 
-    private final class Actions {
-        struct Handlers {
-            let toggleSlides: () -> Void
-            let searchLibrary: () -> Void
-            let manageOutputs: () -> Void
-            let manageProfiles: () -> Void
+    private struct Handlers {
+        let toggleSlides: () -> Void
+        let searchLibrary: () -> Void
+        let manageOutputs: () -> Void
+        let manageProfiles: () -> Void
+    }
+
+    private enum Lifecycle {
+        case active(Handlers)
+        case retired
+
+        var handlers: Handlers? {
+            switch self {
+            case .active(let handlers): return handlers
+            case .retired: return nil
+            }
         }
-        var handlers: Handlers?
-        init(toggleSlides: @escaping () -> Void, searchLibrary: @escaping () -> Void,
-             manageOutputs: @escaping () -> Void, manageProfiles: @escaping () -> Void) {
-            handlers = Handlers(toggleSlides: toggleSlides, searchLibrary: searchLibrary,
-                                manageOutputs: manageOutputs, manageProfiles: manageProfiles)
+
+        var isActive: Bool {
+            if case .active = self { return true }
+            return false
+        }
+    }
+
+    private final class LifecycleBox {
+        var state: Lifecycle
+        init(_ handlers: Handlers) {
+            state = .active(handlers)
         }
     }
 }

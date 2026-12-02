@@ -16,74 +16,169 @@ nonisolated protocol WindowCaptureFrameRateConsumer: AnyObject {
     func setFrameRate(_ frameRate: Int)
 }
 
+@MainActor
+protocol WindowCaptureStreamHandle: AnyObject {
+    var scStream: SCStream? { get }
+    func addOutput(_ output: SharedCaptureOutput, sampleHandlerQueue: DispatchQueue) throws
+    func startCapture() async throws
+    func stopCapture() async throws
+    func updateFrameRate(_ frameRate: Int) async throws
+}
+
+@MainActor
+private final class SystemWindowCaptureStream: WindowCaptureStreamHandle {
+    let stream: SCStream
+    private let config: SCStreamConfiguration
+    var scStream: SCStream? { stream }
+
+    init(filter: SCContentFilter, frameRate: Int, delegate: SCStreamDelegate) {
+        let info = SCShareableContent.info(for: filter)
+        let config = SCStreamConfiguration()
+        let sourceScale = max(Double(info.pointPixelScale), 1.0)
+        let sourceWidth = max(1, Int((info.contentRect.width * sourceScale).rounded(.up)))
+        let sourceHeight = max(1, Int((info.contentRect.height * sourceScale).rounded(.up)))
+        let scaleDown = max(
+            Double(sourceWidth) / 3840.0,
+            Double(sourceHeight) / 2160.0,
+            1.0
+        )
+        config.width = max(1, Int((Double(sourceWidth) / scaleDown).rounded(.down)))
+        config.height = max(1, Int((Double(sourceHeight) / scaleDown).rounded(.down)))
+        // Display the captured IOSurface directly through Core Animation.
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(frameRate))
+        config.queueDepth = 6
+        config.showsCursor = true
+        config.captureResolution = .best
+        config.scalesToFit = true
+        config.preservesAspectRatio = true
+        self.config = config
+        self.stream = SCStream(filter: filter, configuration: config, delegate: delegate)
+    }
+
+    func addOutput(_ output: SharedCaptureOutput, sampleHandlerQueue: DispatchQueue) throws {
+        try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: sampleHandlerQueue)
+    }
+
+    func startCapture() async throws {
+        try await stream.startCapture()
+    }
+
+    func stopCapture() async throws {
+        try await stream.stopCapture()
+    }
+
+    func updateFrameRate(_ frameRate: Int) async throws {
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(frameRate))
+        try await stream.updateConfiguration(config)
+    }
+}
+
 /// One latest-value configuration lane per stream lifetime. Stream startup and
 /// shutdown stay separate from this lane; an update never recreates approval or
 /// changes its consumers. The injected async boundary also permits isolated tests.
 @MainActor
 final class WindowCaptureFrameRateUpdates {
     @MainActor private final class Capture {
+        private enum State {
+            case awaitingStart(applied: Int, requested: Int)
+            case idle(applied: Int)
+            case applying(applied: Int, requested: Int, task: Task<Void, Never>)
+            case failed(applied: Int, failedRate: Int)
+            case stopped
+        }
+
         private let updateConsumers: @MainActor (Int) -> Void
         private let applyConfiguration: @MainActor (Int) async throws -> Void
         private let failure: @MainActor (Error) -> Void
-        private var applied: Int
-        private var requested: Int
-        private var failed: Int?
-        private var started = false
-        private var stopped = false
-        private var task: Task<Void, Never>?
+        private var state: State
 
         init(initial: Int, updateConsumers: @escaping @MainActor (Int) -> Void,
              applyConfiguration: @escaping @MainActor (Int) async throws -> Void,
              failure: @escaping @MainActor (Error) -> Void) {
-            applied = initial; requested = initial
+            state = .awaitingStart(applied: initial, requested: initial)
             self.updateConsumers = updateConsumers
             self.applyConfiguration = applyConfiguration
             self.failure = failure
         }
 
         func request(_ value: Int) {
-            guard !stopped, requested != value else { return }
-            requested = value; failed = nil
-            updateConsumers(value)
-            schedule()
-        }
-
-        func didStart() {
-            guard !stopped else { return }
-            started = true; schedule()
-        }
-
-        private func schedule() {
-            guard started, !stopped, task == nil, requested != applied, failed != requested else { return }
-            task = Task { [weak self] in
-                guard let self else { return }
-                await self.drain()
+            switch state {
+            case .stopped:
+                return
+            case .awaitingStart(let applied, let requested):
+                guard requested != value else { return }
+                state = .awaitingStart(applied: applied, requested: value)
+                updateConsumers(value)
+            case .idle(let applied):
+                guard applied != value else { return }
+                updateConsumers(value)
+                startDrain(applied: applied, requested: value)
+            case .applying(let applied, let requested, let task):
+                guard requested != value else { return }
+                state = .applying(applied: applied, requested: value, task: task)
+                updateConsumers(value)
+            case .failed(let applied, let failedRate):
+                guard failedRate != value else { return }
+                updateConsumers(value)
+                if value == applied {
+                    state = .idle(applied: applied)
+                } else {
+                    startDrain(applied: applied, requested: value)
+                }
             }
         }
 
+        func didStart() {
+            guard case .awaitingStart(let applied, let requested) = state else { return }
+            if requested == applied {
+                state = .idle(applied: applied)
+            } else {
+                startDrain(applied: applied, requested: requested)
+            }
+        }
+
+        private func startDrain(applied: Int, requested: Int) {
+            let task = Task { [weak self] in
+                guard let self else { return }
+                await self.drain()
+            }
+            state = .applying(applied: applied, requested: requested, task: task)
+        }
+
         private func drain() async {
-            defer { task = nil; schedule() }
-            while !stopped, requested != applied {
-                let value = requested
+            while case .applying(let applied, let requested, let task) = state {
+                guard requested != applied else {
+                    state = .idle(applied: applied)
+                    return
+                }
                 do {
-                    try await applyConfiguration(value)
-                    guard !stopped else { return }
-                    applied = value
+                    try await applyConfiguration(requested)
+                    guard case .applying(_, let latestRequested, _) = state else { return }
+                    if latestRequested == requested {
+                        state = .idle(applied: requested)
+                        return
+                    }
+                    state = .applying(applied: requested, requested: latestRequested, task: task)
                 } catch {
-                    guard !stopped else { return }
+                    guard case .applying(let currentApplied, let latestRequested, _) = state else { return }
                     // A superseded request's failure cannot describe the latest
                     // selection. Try only that latest selection, never a backlog.
-                    if value == requested {
-                        failed = value; failure(error); return
+                    if requested == latestRequested {
+                        state = .failed(applied: currentApplied, failedRate: requested)
+                        failure(error)
+                        return
                     }
+                    state = .applying(applied: currentApplied, requested: latestRequested, task: task)
                 }
             }
         }
 
         @discardableResult func stop() -> Task<Void, Never>? {
-            stopped = true
-            let pending = task
-            pending?.cancel(); task = nil
+            let pending: Task<Void, Never>?
+            if case .applying(_, _, let task) = state { pending = task } else { pending = nil }
+            state = .stopped
+            pending?.cancel()
             return pending
         }
     }
@@ -124,7 +219,7 @@ final class ScreenCaptureManager: NSObject, ObservableObject {
 
     // MARK: - Properties
     private struct ActiveCapture {
-        let stream: SCStream
+        let stream: any WindowCaptureStreamHandle
         let fanout: SharedCaptureOutput
         let start: Task<Void, Error>
         let generation: UUID
@@ -155,6 +250,7 @@ final class ScreenCaptureManager: NSObject, ObservableObject {
     @MainActor private var pickerWindowResolver: @MainActor (SCContentFilter) -> [CapturedWindow] = { filter in
         filter.includedWindows.compactMap { ScreenCaptureManager.capturedWindow(from: $0) }
     }
+    @MainActor private var streamFactory: (@MainActor (SCContentFilter, Int, SCStreamDelegate) -> any WindowCaptureStreamHandle)?
     @MainActor private var selectionGeneration = UUID()
     @MainActor private var pendingSelectionReleases: [CGWindowID: SelectionRelease] = [:]
     @MainActor private var availabilityMonitorTask: Task<Void, Never>?
@@ -185,11 +281,13 @@ final class ScreenCaptureManager: NSObject, ObservableObject {
     @MainActor
     init(pickerDriver: any WindowCapturePickerPresenting,
          resolvePickedWindows: @escaping @MainActor (SCContentFilter) -> [CapturedWindow],
-         captureConsumerCount: (@MainActor (CGWindowID) -> Int)? = nil) {
+         captureConsumerCount: (@MainActor (CGWindowID) -> Int)? = nil,
+         streamFactory: (@MainActor (SCContentFilter, Int, SCStreamDelegate) -> any WindowCaptureStreamHandle)? = nil) {
         self.captureConsumerCount = captureConsumerCount
         super.init()
         self.pickerDriver = pickerDriver
         pickerWindowResolver = resolvePickedWindows
+        self.streamFactory = streamFactory
     }
 
     // MARK: - Picker
@@ -241,7 +339,7 @@ final class ScreenCaptureManager: NSObject, ObservableObject {
         guard let request, let presentation = pickerPresentation, presentation.request == request else { return false }
         if let message = presentation.replacementProblem() {
             finishPickerRequest(request)
-            deactivatePickerIfIdle()
+            reconcileIdleResources()
             issues.send(.init(workspaceID: request.workspaceID, windowID: nil, message: message))
             return false
         }
@@ -266,12 +364,12 @@ final class ScreenCaptureManager: NSObject, ObservableObject {
         case .cancelled:
             // Cancellation preserves the previously approved shared source.
             finishPickerRequest(request)
-            deactivatePickerIfIdle()
+            reconcileIdleResources()
         case .failed(let error):
             finishPickerRequest(request)
             issues.send(.init(workspaceID: request.workspaceID, windowID: nil,
                               message: ScreenCaptureError.pickerFailed(error).localizedDescription))
-            deactivatePickerIfIdle()
+            reconcileIdleResources()
             NSLog("ScreenCapture picker failed to start: %@", error.localizedDescription)
         }
     }
@@ -317,66 +415,51 @@ final class ScreenCaptureManager: NSObject, ObservableObject {
 
     // MARK: - Stream Management
     @MainActor
+    @discardableResult
     func startCapture(
         windowID: CGWindowID,
         ownerID: UUID = UUID(),
         outputHandler: SCStreamOutput
-    ) async throws -> SCStream {
+    ) async throws -> SCStream? {
         if let existing = activeStreams[windowID] {
             existing.fanout.add(ownerID, output: outputHandler)
             do { try await existing.start.value } catch {
                 if activeStreams[windowID]?.generation == existing.generation {
                     frameRateUpdates.remove(existing.generation)
                     activeStreams.removeValue(forKey: windowID)
+                    existing.fanout.removeAll()
                     if !(error is CancellationError) { reportCaptureFailure(error, windowID: windowID) }
+                    reconcileIdleResources()
                 }
                 throw error
             }
             guard activeStreams[windowID]?.generation == existing.generation else { throw CancellationError() }
-            return existing.stream
+            return existing.stream.scStream
         }
 
         guard let filter = captureFilters[windowID] else {
             reportCaptureFailure(ScreenCaptureError.windowNotFound, windowID: windowID)
+            reconcileIdleResources()
             throw ScreenCaptureError.windowNotFound
         }
 
-        let info = SCShareableContent.info(for: filter)
-        let config = SCStreamConfiguration()
-        let sourceScale = max(Double(info.pointPixelScale), 1.0)
-        let sourceWidth = max(1, Int((info.contentRect.width * sourceScale).rounded(.up)))
-        let sourceHeight = max(1, Int((info.contentRect.height * sourceScale).rounded(.up)))
-        let scaleDown = max(
-            Double(sourceWidth) / 3840.0,
-            Double(sourceHeight) / 2160.0,
-            1.0
-        )
-        config.width = max(1, Int((Double(sourceWidth) / scaleDown).rounded(.down)))
-        config.height = max(1, Int((Double(sourceHeight) / scaleDown).rounded(.down)))
-        // Display the captured IOSurface directly through Core Animation.
-        config.pixelFormat = kCVPixelFormatType_32BGRA
         let fps = preferredFrameRate
-        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
-        config.queueDepth = 6
-        config.showsCursor = true
-        config.captureResolution = .best
-        config.scalesToFit = true
-        config.preservesAspectRatio = true
-
-        let stream = SCStream(filter: filter, configuration: config, delegate: self)
+        let stream: any WindowCaptureStreamHandle = streamFactory?(filter, fps, self)
+            ?? SystemWindowCaptureStream(filter: filter, frameRate: fps, delegate: self)
         let fanout = SharedCaptureOutput(frameRate: fps)
         fanout.add(ownerID, output: outputHandler)
-        do { try stream.addStreamOutput(fanout, type: .screen, sampleHandlerQueue: sampleQueue) }
+        do { try stream.addOutput(fanout, sampleHandlerQueue: sampleQueue) }
         catch {
+            fanout.removeAll()
             if !(error is CancellationError) { reportCaptureFailure(error, windowID: windowID) }
+            reconcileIdleResources()
             throw error
         }
         let generation = UUID()
         frameRateUpdates.add(generation, initialFrameRate: fps, updateConsumers: { [weak fanout] rate in
             fanout?.setFrameRate(rate)
         }, applyConfiguration: { rate in
-            config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(rate))
-            try await stream.updateConfiguration(config)
+            try await stream.updateFrameRate(rate)
         }, failure: { [weak self] error in
             guard let self, self.activeStreams[windowID]?.generation == generation else { return }
             self.issues.send(.init(workspaceID: nil, windowID: windowID,
@@ -388,14 +471,16 @@ final class ScreenCaptureManager: NSObject, ObservableObject {
             if activeStreams[windowID]?.generation == generation {
                 frameRateUpdates.remove(generation)
                 activeStreams.removeValue(forKey: windowID)
+                fanout.removeAll()
                 if !(error is CancellationError) { reportCaptureFailure(error, windowID: windowID) }
+                reconcileIdleResources()
             }
             throw error
         }
         guard activeStreams[windowID]?.generation == generation else { throw CancellationError() }
         frameRateUpdates.didStart(generation)
         ensureAvailabilityMonitorIfNeeded()
-        return stream
+        return stream.scStream
     }
 
     @MainActor
@@ -407,6 +492,7 @@ final class ScreenCaptureManager: NSObject, ObservableObject {
         }
         // Remove before awaiting. Late stop callbacks cannot remove a new stream.
         activeStreams.removeValue(forKey: windowID)
+        defer { reconcileIdleResources() }
         frameRateUpdates.remove(activeCapture.generation)
         activeCapture.fanout.removeAll()
         // Recheck retained workspace content before yielding to stream shutdown.
@@ -414,7 +500,6 @@ final class ScreenCaptureManager: NSObject, ObservableObject {
         captureConsumersDidChange(windowID: windowID)
         _ = try? await activeCapture.start.value
         try await activeCapture.stream.stopCapture()
-        stopAvailabilityMonitorIfIdle()
     }
 
     @MainActor
@@ -427,7 +512,7 @@ final class ScreenCaptureManager: NSObject, ObservableObject {
             _ = try? await capture.start.value
             try? await capture.stream.stopCapture()
         }
-        stopAvailabilityMonitorIfIdle()
+        reconcileIdleResources()
     }
 
     @MainActor
@@ -464,8 +549,7 @@ final class ScreenCaptureManager: NSObject, ObservableObject {
         }
 
         ensureAvailabilityMonitorIfNeeded()
-        stopAvailabilityMonitorIfIdle()
-        deactivatePickerIfIdle()
+        reconcileIdleResources()
     }
 
     @MainActor
@@ -473,8 +557,7 @@ final class ScreenCaptureManager: NSObject, ObservableObject {
         pendingSelectionReleases[windowID] = nil
         windows.removeAll { $0.windowID == windowID }
         captureFilters.removeValue(forKey: windowID)
-        stopAvailabilityMonitorIfIdle()
-        deactivatePickerIfIdle()
+        reconcileIdleResources()
     }
 
     @MainActor
@@ -483,14 +566,18 @@ final class ScreenCaptureManager: NSObject, ObservableObject {
         guard !windows.isEmpty || !activeStreams.isEmpty else { return }
 
         availabilityMonitorTask = Task { [weak self] in
-            while let self {
+            while let self, !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled else { break }
                 await self.pruneUnavailableWindows()
-                if Task.isCancelled {
-                    break
-                }
             }
         }
+    }
+
+    @MainActor
+    private func reconcileIdleResources() {
+        stopAvailabilityMonitorIfIdle()
+        deactivatePickerIfIdle()
     }
 
     @MainActor
@@ -508,11 +595,39 @@ final class ScreenCaptureManager: NSObject, ObservableObject {
     }
 
     @MainActor
+    private func handleStreamStopped(matching predicate: (any WindowCaptureStreamHandle) -> Bool, error: any Error) {
+        if let stoppedWindowID = activeStreams.first(where: { predicate($0.value.stream) })?.key,
+           let capture = activeStreams.removeValue(forKey: stoppedWindowID) {
+            reportCaptureFailure(error, windowID: stoppedWindowID)
+            frameRateUpdates.remove(capture.generation)
+            capture.fanout.removeAll()
+            removePickedWindow(windowID: stoppedWindowID)
+        } else {
+            reconcileIdleResources()
+        }
+    }
+
+    #if DEBUG
+    @MainActor
+    var hasAvailabilityMonitorForTests: Bool { availabilityMonitorTask != nil }
+
+    @MainActor
+    func activeConsumerCountForTests(windowID: CGWindowID) -> Int {
+        activeStreams[windowID]?.fanout.consumerCount ?? 0
+    }
+
+    @MainActor
+    func simulateStreamStoppedWithErrorForTests(_ handle: any WindowCaptureStreamHandle, error: any Error) {
+        handleStreamStopped(matching: { $0 === handle }, error: error)
+    }
+    #endif
+
+    @MainActor
     private func pruneUnavailableWindows() async {
         let generation = selectionGeneration
         let trackedIDs = Set(windows.map(\.windowID)).union(activeStreams.keys)
         guard !trackedIDs.isEmpty else {
-            stopAvailabilityMonitorIfIdle()
+            reconcileIdleResources()
             return
         }
 
@@ -579,13 +694,7 @@ enum ScreenCaptureError: LocalizedError {
 extension ScreenCaptureManager: SCStreamDelegate {
     func stream(_ stream: SCStream, didStopWithError error: any Error) {
         Task { @MainActor in
-            if let stoppedWindowID = activeStreams.first(where: { $0.value.stream === stream })?.key {
-                reportCaptureFailure(error, windowID: stoppedWindowID)
-                if let capture = activeStreams[stoppedWindowID] { frameRateUpdates.remove(capture.generation) }
-                activeStreams.removeValue(forKey: stoppedWindowID)
-                removePickedWindow(windowID: stoppedWindowID)
-            }
-            stopAvailabilityMonitorIfIdle()
+            handleStreamStopped(matching: { $0.scStream === stream }, error: error)
         }
         NSLog("ScreenCapture stream stopped: %@", error.localizedDescription)
     }

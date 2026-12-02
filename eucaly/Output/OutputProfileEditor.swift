@@ -19,6 +19,18 @@ final class OutputProfileEditor: NSViewController, NSTextFieldDelegate {
     let kindNotice = outputSettingsLabel(secondary: true)
     let confidenceNotice = outputSettingsLabel("Confidence is a native stage monitor. It stacks Current above Next when present, keeps a centered 24-hour clock behind lyrics, and shows that clock at full strength when empty or hidden. Network outputs using this appearance publish Current only.", secondary: true)
     let lowerThirdNotice = outputSettingsLabel("Lower Third defaults to primary lyrics at the bottom with a green solid Colour for native keying. Network Transparency and chroma colour are set on each network output, not on this profile.", secondary: true)
+    private enum ValidationProblem: Equatable {
+        case invalidName
+        case message(String)
+
+        var text: String {
+            switch self {
+            case .invalidName: return "Use a short, non-empty profile name on one line."
+            case .message(let text): return text
+            }
+        }
+    }
+
     private var legacyControl: NSButton?
     private(set) var numberRows: [OutputSettingsNumberRow] = []
     private var renders: [(OutputProfile) -> Void] = []
@@ -28,6 +40,7 @@ final class OutputProfileEditor: NSViewController, NSTextFieldDelegate {
     private var buttons: [NSButton: () -> Void] = [:]
     private let fontChooser = OutputSettingsFontChooser()
     private var renderedProfile: OutputProfile?
+    private var validationProblem: ValidationProblem?
     private var disclosures: [OutputSettingsDisclosure] = []
     private var backgroundColourRow: NSView?
     /// Hidden for network-only Profiles; retired explicitly so a late panel
@@ -50,6 +63,7 @@ final class OutputProfileEditor: NSViewController, NSTextFieldDelegate {
         super.init(nibName: nil, bundle: nil)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    deinit { backgroundResolveTask?.cancel() }
 
     override func loadView() {
         let form = OutputSettingsForm(frame: .zero)
@@ -129,7 +143,10 @@ final class OutputProfileEditor: NSViewController, NSTextFieldDelegate {
         render()
     }
 
-    private static let invalidNameMessage = "Use a short, non-empty profile name on one line."
+    private func applyValidationProblem() {
+        validationLabel.stringValue = validationProblem?.text ?? ""
+        validationLabel.isHidden = validationProblem == nil
+    }
     func render(force: Bool = false) {
         guard isViewLoaded, let profile = store.profile(profileID) else { return }
         let builtIn = profile.isBuiltIn
@@ -141,9 +158,9 @@ final class OutputProfileEditor: NSViewController, NSTextFieldDelegate {
             : "Profile name")
         if nameField.currentEditor() == nil || builtIn {
             nameField.stringValue = profile.name
-            if validationLabel.stringValue == Self.invalidNameMessage { validationLabel.stringValue = "" }
+            if validationProblem == .invalidName { validationProblem = nil }
         }
-        validationLabel.isHidden = validationLabel.stringValue.isEmpty
+        applyValidationProblem()
         let names = store.document.destinations.filter { $0.profileID == profileID }.map(\.name)
         affectedOutputs.stringValue = names.isEmpty ? "No outputs currently use this profile." : "Used by: " + names.joined(separator: ", ")
         let consumers = store.document.destinations.filter { $0.profileID == profileID }
@@ -187,9 +204,11 @@ final class OutputProfileEditor: NSViewController, NSTextFieldDelegate {
     func selectProfile(_ id: UUID) {
         guard profileID != id else { return }
         finishEditing()
+        backgroundResolveTask?.cancel()
+        backgroundResolveTask = nil
         profileID = id
         renderedProfile = nil
-        validationLabel.stringValue = ""
+        validationProblem = nil
         for disclosure in disclosures { disclosure.setExpanded(false) }
         render()
         if let form = view as? OutputSettingsForm { form.documentView?.scroll(.zero) }
@@ -201,7 +220,12 @@ final class OutputProfileEditor: NSViewController, NSTextFieldDelegate {
         fontChooser.cancel()
         for well in colors.keys { well.deactivate() }
     }
-    override func viewWillDisappear() { super.viewWillDisappear(); finishEditing() }
+    override func viewWillDisappear() {
+        super.viewWillDisappear()
+        backgroundResolveTask?.cancel()
+        backgroundResolveTask = nil
+        finishEditing()
+    }
 
 #if DEBUG
     var backgroundColourRowForTests: NSView? { backgroundColourRow }
@@ -216,10 +240,10 @@ final class OutputProfileEditor: NSViewController, NSTextFieldDelegate {
         guard let index = document.profiles.firstIndex(where: { $0.id == profileID }) else { return false }
         document.profiles[index] = profile
         guard document.isValid else {
-            validationLabel.stringValue = "Use valid font sizes between 1 and 800 points. Relative component sizes must also fit this range."
+            validationProblem = .message("Use valid font sizes between 1 and 800 points. Relative component sizes must also fit this range.")
             render(force: true); return false
         }
-        validationLabel.stringValue = ""
+        validationProblem = nil
         store.update(profile)
         render()
         return true
@@ -229,14 +253,14 @@ final class OutputProfileEditor: NSViewController, NSTextFieldDelegate {
         guard notification.object as? NSTextField === nameField, let profile = store.profile(profileID) else { return }
         guard !profile.isBuiltIn else {
             nameField.stringValue = profile.name
-            validationLabel.stringValue = ""
-            validationLabel.isHidden = true
+            validationProblem = nil
+            applyValidationProblem()
             return
         }
         let name = nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, name.utf8.count <= 160, !name.contains(where: \.isNewline) else {
-            validationLabel.stringValue = Self.invalidNameMessage
-            validationLabel.isHidden = false
+            validationProblem = .invalidName
+            applyValidationProblem()
             nameField.stringValue = profile.name; return
         }
         edit { $0.name = name }
@@ -378,8 +402,8 @@ final class OutputProfileEditor: NSViewController, NSTextFieldDelegate {
                 return self.store.profile(self.profileID).map(get) ?? get(profile)
             },
             invalid: { [weak self] in
-                self?.validationLabel.stringValue = "Enter a value from \(Int(range.lowerBound)) to \(Int(range.upperBound))."
-                self?.validationLabel.isHidden = false
+                self?.validationProblem = .message("Enter a value from \(Int(range.lowerBound)) to \(Int(range.upperBound)).")
+                self?.applyValidationProblem()
             })
         numberRows.append(row); renders.append { row.render(get($0)) }
         return row
@@ -426,15 +450,15 @@ final class OutputProfileEditor: NSViewController, NSTextFieldDelegate {
                 guard let profile = store.profile(selectedProfileID) else { return }
                 guard let bookmark else {
                     if let self, self.profileID == selectedProfileID {
-                        self.validationLabel.stringValue = "The selected background could not be saved. Choose Visual again to retry; the existing background is unchanged."
-                        self.validationLabel.isHidden = false
+                        self.validationProblem = .message("The selected background could not be saved. Choose Visual again to retry; the existing background is unchanged.")
+                        self.applyValidationProblem()
                     }
                     return
                 }
                 guard case .allowed = fileAcquisitionGuard(url) else {
                     if let self, self.profileID == selectedProfileID {
-                        self.validationLabel.stringValue = "The selected file changed while it was being prepared. Choose it again."
-                        self.validationLabel.isHidden = false
+                        self.validationProblem = .message("The selected file changed while it was being prepared. Choose it again.")
+                        self.applyValidationProblem()
                     }
                     return
                 }
@@ -446,23 +470,26 @@ final class OutputProfileEditor: NSViewController, NSTextFieldDelegate {
                 probe.profiles[index] = candidate
                 guard probe.isValid else {
                     if let self, self.profileID == selectedProfileID {
-                        self.validationLabel.stringValue = "The selected background could not be saved. Choose Visual again to retry; the existing background is unchanged."
-                        self.validationLabel.isHidden = false
+                        self.validationProblem = .message("The selected background could not be saved. Choose Visual again to retry; the existing background is unchanged.")
+                        self.applyValidationProblem()
                     }
                     return
                 }
                 store.update(candidate)
                 if let self, self.profileID == selectedProfileID {
-                    self.validationLabel.stringValue = ""
-                    self.validationLabel.isHidden = true
+                    self.validationProblem = nil
+                    self.applyValidationProblem()
                     self.render(force: true)
                 }
             }
         }
     }
 
+    private var backgroundResolveTask: Task<Void, Never>?
     private var backgroundResolveGeneration = UUID()
     private func renderBackgroundLabel(_ label: NSTextField, profile: OutputProfile) {
+        backgroundResolveTask?.cancel()
+        backgroundResolveTask = nil
         guard let bookmark = profile.background.bookmark, !bookmark.isEmpty else {
             label.stringValue = "Solid colour"
             label.toolTip = nil
@@ -475,11 +502,12 @@ final class OutputProfileEditor: NSViewController, NSTextFieldDelegate {
         let generation = UUID()
         backgroundResolveGeneration = generation
         let profileID = profile.id
-        Task { @MainActor [weak self] in
+        backgroundResolveTask = Task { @MainActor [weak self] in
             let url = await Task.detached { SecurityScopedBookmarks.resolve(bookmark)?.url }.value
-            guard let self, self.backgroundResolveGeneration == generation,
+            guard let self, !Task.isCancelled, self.backgroundResolveGeneration == generation,
                   self.profileID == profileID,
                   self.store.profile(profileID)?.background.bookmark == bookmark else { return }
+            self.backgroundResolveTask = nil
             if let url {
                 label.stringValue = url.lastPathComponent
                 label.toolTip = url.path
@@ -493,42 +521,53 @@ final class OutputProfileEditor: NSViewController, NSTextFieldDelegate {
 
 @MainActor
 private final class OutputSettingsFontChooser: NSObject {
-    private var selected = NSFont.systemFont(ofSize: 84)
-    private var changed: ((NSFont) -> Bool)?
-    private weak var ownerWindow: NSWindow?
+    private struct Session {
+        var selected: NSFont
+        weak var ownerWindow: NSWindow?
+        let changed: (NSFont) -> Bool
+    }
+    private var activeSession: Session?
+
     func choose(_ typography: OutputTypography, ownerWindow: NSWindow?, changed: @escaping (NSFont) -> Bool) {
-        selected = typography.fontName.flatMap { NSFont(name: $0, size: typography.size) }
+        let selected = typography.fontName.flatMap { NSFont(name: $0, size: typography.size) }
             ?? NSFont.systemFont(ofSize: typography.size)
-        self.ownerWindow = ownerWindow
-        self.changed = changed
+        activeSession = Session(selected: selected, ownerWindow: ownerWindow, changed: changed)
         let manager = NSFontManager.shared
         manager.target = self; manager.action = #selector(changeFont(_:))
         manager.setSelectedFont(selected, isMultiple: false)
         manager.orderFrontFontPanel(self)
     }
+
     func cancel() {
+        activeSession = nil
         if NSFontManager.shared.target === self {
-            NSFontManager.shared.target = nil; changed = nil; ownerWindow = nil
+            NSFontManager.shared.target = nil
             NSFontPanel.shared.orderOut(nil)
         }
     }
+
     /// Accept Font panel edits only while Settings remains the owning surface.
     /// An explicit NSFontManager target otherwise keeps rewriting appearance
     /// after the operator moves to another app window (e.g. lyrics).
     private var isAcceptingFontChanges: Bool {
-        guard changed != nil, NSFontManager.shared.target === self else { return false }
-        guard let owner = ownerWindow, owner.isVisible else { return false }
+        guard let session = activeSession, NSFontManager.shared.target === self else { return false }
+        guard let owner = session.ownerWindow, owner.isVisible else { return false }
         if let key = NSApp.keyWindow {
             let panel = NSFontPanel.shared
             if key !== owner, key !== panel, key.sheetParent !== owner { return false }
         }
         return true
     }
+
     @objc private func changeFont(_ sender: NSFontManager) {
-        guard isAcceptingFontChanges else { cancel(); return }
-        let next = sender.convert(selected)
+        guard isAcceptingFontChanges, var session = activeSession else { cancel(); return }
+        let next = sender.convert(session.selected)
         // Keep the panel on the last accepted face when validation rejects size.
-        if changed?(next) == true { selected = next }
-        else { sender.setSelectedFont(selected, isMultiple: false) }
+        if session.changed(next) {
+            session.selected = next
+            if activeSession != nil { activeSession = session }
+        } else {
+            sender.setSelectedFont(session.selected, isMultiple: false)
+        }
     }
 }

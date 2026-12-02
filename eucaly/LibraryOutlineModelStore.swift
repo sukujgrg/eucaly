@@ -19,17 +19,28 @@ final class LibraryOutlineModelStore: NSObject, ObservableObject {
         let libraryRootURL: URL?
     }
 
-    private struct InFlightBuild {
-        let id: UUID
-        let task: Task<SidebarOutlineModel, Never>
+    private enum GroupingState {
+        case building(id: UUID, task: Task<SidebarOutlineModel, Never>)
+        case ready(SidebarOutlineModel)
+    }
+
+    private struct Epoch {
+        let revision: SourceRevision
+        let sourceItems: [LibraryOutlineSourceItem]
+        var groupings: [LibraryGrouping: GroupingState] = [:]
+
+        func cancelBuilds() {
+            for state in groupings.values {
+                if case .building(_, let task) = state {
+                    task.cancel()
+                }
+            }
+        }
     }
 
     @Published private(set) var presentation: Presentation?
 
-    private var cachedSourceRevision: SourceRevision?
-    private var cachedSourceItems: [LibraryOutlineSourceItem] = []
-    private var cachedModels: [LibraryGrouping: SidebarOutlineModel] = [:]
-    private var inFlightBuilds: [LibraryGrouping: InFlightBuild] = [:]
+    private var epoch: Epoch?
     private var presentationRequestGeneration = 0
     private let modelBuilder: ModelBuilder
 
@@ -53,57 +64,57 @@ final class LibraryOutlineModelStore: NSObject, ObservableObject {
         revision: LibraryOutlineRevision,
         sourceItems: () -> [LibraryOutlineSourceItem]
     ) async {
+        // Builds may finish and populate their grouping cache out of order. Only
+        // the most recent request is allowed to replace the visible presentation,
+        // including when returning to the already-presented revision (A -> B -> A).
+        presentationRequestGeneration &+= 1
+        let requestGeneration = presentationRequestGeneration
+
         if presentation?.revision == revision {
             return
         }
-
-        // Builds may finish and populate their grouping cache out of order. Only
-        // the most recent request is allowed to replace the visible presentation.
-        presentationRequestGeneration &+= 1
-        let requestGeneration = presentationRequestGeneration
 
         let sourceRevision = SourceRevision(
             libraryRevision: revision.libraryRevision,
             libraryRootURL: revision.libraryRootURL
         )
-        if cachedSourceRevision != sourceRevision {
-            for build in inFlightBuilds.values {
-                build.task.cancel()
-            }
-            inFlightBuilds.removeAll(keepingCapacity: true)
-            cachedSourceRevision = sourceRevision
-            cachedSourceItems = sourceItems()
-            cachedModels.removeAll(keepingCapacity: true)
+        if epoch?.revision != sourceRevision {
+            epoch?.cancelBuilds()
+            epoch = Epoch(revision: sourceRevision, sourceItems: sourceItems())
         }
 
-        if let cachedModel = cachedModels[revision.grouping] {
-            presentation = Presentation(revision: revision, model: cachedModel)
-            return
-        }
+        guard var currentEpoch = epoch else { return }
 
         let grouping = revision.grouping
-        let libraryRootURL = revision.libraryRootURL
-        let build: InFlightBuild
-        if let existingBuild = inFlightBuilds[grouping] {
-            build = existingBuild
-        } else {
-            let buildID = UUID()
-            let sourceItems = cachedSourceItems
+        let buildID: UUID
+        let buildTask: Task<SidebarOutlineModel, Never>
+        switch currentEpoch.groupings[grouping] {
+        case .ready(let cachedModel):
+            presentation = Presentation(revision: revision, model: cachedModel)
+            return
+        case .building(let existingID, let existingTask):
+            buildID = existingID
+            buildTask = existingTask
+        case nil:
+            let newID = UUID()
+            let items = currentEpoch.sourceItems
+            let libraryRootURL = revision.libraryRootURL
             let modelBuilder = modelBuilder
             let task = Task.detached(priority: .userInitiated) {
-                modelBuilder(sourceItems, grouping, libraryRootURL)
+                modelBuilder(items, grouping, libraryRootURL)
             }
-            build = InFlightBuild(id: buildID, task: task)
-            inFlightBuilds[grouping] = build
+            currentEpoch.groupings[grouping] = .building(id: newID, task: task)
+            epoch = currentEpoch
+            buildID = newID
+            buildTask = task
         }
 
-        let model = await build.task.value
+        let model = await buildTask.value
 
-        guard cachedSourceRevision == sourceRevision else { return }
-        if inFlightBuilds[grouping]?.id == build.id {
-            inFlightBuilds.removeValue(forKey: grouping)
+        guard epoch?.revision == sourceRevision else { return }
+        if case .building(let activeID, _) = epoch?.groupings[grouping], activeID == buildID {
+            epoch?.groupings[grouping] = .ready(model)
         }
-        cachedModels[grouping] = model
         guard !Task.isCancelled,
               requestGeneration == presentationRequestGeneration
         else {

@@ -10,7 +10,6 @@ actor PDFThumbnailCoordinator {
     private let renderQueue: OperationQueue
     private let documentCache: PDFThumbnailDocumentCache
     private var inFlightTasks: [String: Task<PDFThumbnailRenderOutcome, Never>] = [:]
-    private var activeRequestCount = 0
 
     private init() {
         let renderQueue = OperationQueue()
@@ -36,7 +35,7 @@ actor PDFThumbnailCoordinator {
             return await existingTask.value
         }
 
-        guard activeRequestCount < maxConcurrentRequests else {
+        guard inFlightTasks.count < maxConcurrentRequests else {
             return .busy
         }
 
@@ -44,7 +43,6 @@ actor PDFThumbnailCoordinator {
             return .busy
         }
 
-        activeRequestCount += 1
         let task = Task.detached(priority: .userInitiated) {
             let outcome = await self.performThumbnail(
                 url: normalizedURL,
@@ -61,7 +59,6 @@ actor PDFThumbnailCoordinator {
 
     private func finishInFlight(cacheKey: String) {
         inFlightTasks.removeValue(forKey: cacheKey)
-        activeRequestCount = max(0, activeRequestCount - 1)
     }
 
     private func performThumbnail(

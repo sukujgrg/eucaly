@@ -111,6 +111,62 @@ final class LibraryOutlineModelStoreTests: XCTestCase {
         XCTAssertEqual(buildProbe.count, 1)
         XCTAssertEqual(store.presentation?.revision, revision)
     }
+
+    func testSwitchingBackToPresentedGroupingIgnoresInFlightGroupingBuild() async {
+        let rootURL = URL(fileURLWithPath: "/library")
+        let sourceItems = [
+            LibraryOutlineSourceItem(
+                url: URL(fileURLWithPath: "/library/Lyrics/Song.txt"),
+                title: "Song"
+            ),
+            LibraryOutlineSourceItem(
+                url: URL(fileURLWithPath: "/library/Slides/Notes.pdf"),
+                title: "Notes"
+            )
+        ]
+        let kindRevision = LibraryOutlineRevision(
+            libraryRevision: 1,
+            grouping: .kind,
+            libraryRootURL: rootURL
+        )
+        let folderRevision = LibraryOutlineRevision(
+            libraryRevision: 1,
+            grouping: .folder,
+            libraryRootURL: rootURL
+        )
+        let folderBuildStarted = expectation(description: "Folder outline build started")
+        let releaseFolderBuild = DispatchSemaphore(value: 0)
+        defer { releaseFolderBuild.signal() }
+
+        let store = LibraryOutlineModelStore { items, grouping, libraryRootURL in
+            if grouping == .folder {
+                folderBuildStarted.fulfill()
+                _ = releaseFolderBuild.wait(timeout: .now() + 5)
+            }
+            return LibraryOutlineSnapshot(
+                sourceItems: items,
+                grouping: grouping,
+                libraryRootURL: libraryRootURL
+            ).outlineModel
+        }
+
+        await store.prepare(revision: kindRevision) { sourceItems }
+        XCTAssertEqual(store.presentation?.revision, kindRevision)
+
+        let folderRequest = Task { @MainActor in
+            await store.prepare(revision: folderRevision) { sourceItems }
+        }
+        await fulfillment(of: [folderBuildStarted], timeout: 3)
+
+        await store.prepare(revision: kindRevision) { sourceItems }
+        XCTAssertEqual(store.presentation?.revision, kindRevision)
+
+        releaseFolderBuild.signal()
+        await folderRequest.value
+
+        XCTAssertEqual(store.presentation?.revision, kindRevision)
+        XCTAssertEqual(store.presentation?.model.roots.map(\.title), ["Lyrics", "PDFs"])
+    }
 }
 
 private final class LibraryOutlineBuildProbe: @unchecked Sendable {

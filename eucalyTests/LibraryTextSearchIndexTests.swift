@@ -997,6 +997,57 @@ final class LibraryTextSearchIndexTests: XCTestCase {
         await fulfillment(of: [closed], timeout: 2)
     }
 
+    func testScopedSearchRepopulatesScopeTableAfterCorruptionReconnect() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("eucaly-search-reconnect-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let database = directory.appendingPathComponent("library-search.sqlite", isDirectory: false)
+        let closeCount = LockedCounter()
+        let index = LibraryTextSearchIndex(databaseURL: database, onConnectionClosed: { result in
+            XCTAssertEqual(result, SQLITE_OK)
+            closeCount.increment()
+        })
+
+        let song = try writeTextFile(
+            in: directory,
+            name: "song.txt",
+            contents: "Verse 1\nreconnectuniquetoken"
+        )
+        let other = try writeTextFile(
+            in: directory,
+            name: "other.txt",
+            contents: "Verse 1\nreconnectuniquetoken"
+        )
+        let initial = try await index.refreshLibraryMetadata(root: directory)
+        XCTAssertTrue(initial.isIndexed)
+
+        let beforeReconnect = await index.search(query: "reconnectuniquetoken", scopeFiles: [song])
+        XCTAssertEqual(beforeReconnect.map(\.url), [song.standardizedFileURL])
+        XCTAssertFalse(containsResult(beforeReconnect, url: other))
+        XCTAssertEqual(closeCount.value, 0)
+
+        let handle = try FileHandle(forWritingTo: database)
+        try handle.seek(toOffset: 0)
+        try handle.write(contentsOf: Data(repeating: 0x58, count: 4096))
+        try handle.close()
+
+        let failed = try await index.refreshLibraryMetadata(root: directory)
+        XCTAssertFalse(failed.isIndexed)
+
+        let rebuilt = try await index.refreshLibraryMetadata(root: directory)
+        XCTAssertTrue(rebuilt.isIndexed)
+        XCTAssertEqual(
+            closeCount.value,
+            1,
+            "Quarantine recovery must close the prior SQLite connection before opening a fresh one"
+        )
+
+        let afterReconnect = await index.search(query: "reconnectuniquetoken", scopeFiles: [song])
+        XCTAssertEqual(afterReconnect.map(\.url), [song.standardizedFileURL])
+        XCTAssertFalse(containsResult(afterReconnect, url: other))
+    }
+
     private func openTemporaryIndex(at url: URL, onClose: @escaping @Sendable (Int32) -> Void) async {
         let index = LibraryTextSearchIndex(databaseURL: url, onConnectionClosed: onClose)
         _ = await index.cachedLibraryMetadata(root: url.deletingLastPathComponent())
@@ -1094,5 +1145,18 @@ final class LibraryTextSearchIndexTests: XCTestCase {
     private func containsResult(_ results: [LibraryTextSearchIndex.SearchResult], url: URL) -> Bool {
         let expectedURL = url.standardizedFileURL
         return results.contains { $0.url.standardizedFileURL == expectedURL }
+    }
+}
+
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    var value: Int {
+        lock.withLock { count }
+    }
+
+    func increment() {
+        lock.withLock { count += 1 }
     }
 }

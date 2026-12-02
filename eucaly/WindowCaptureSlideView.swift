@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 import ScreenCaptureKit
 import AppKit
 import CoreGraphics
@@ -101,15 +102,166 @@ nonisolated struct WindowCaptureFrame: @unchecked Sendable {
 }
 
 @available(macOS 14.0, *)
+@MainActor
+struct WindowCaptureSlideBackend {
+    let startCapture: @MainActor (CGWindowID, UUID, SCStreamOutput) async throws -> Void
+    let stopCapture: @MainActor (CGWindowID, UUID) async throws -> Void
+
+    static let live = WindowCaptureSlideBackend(
+        startCapture: { windowID, ownerID, outputHandler in
+            _ = try await ScreenCaptureManager.shared.startCapture(
+                windowID: windowID,
+                ownerID: ownerID,
+                outputHandler: outputHandler
+            )
+        },
+        stopCapture: { windowID, ownerID in
+            try await ScreenCaptureManager.shared.stopCapture(
+                windowID: windowID,
+                ownerID: ownerID
+            )
+        }
+    )
+}
+
+@available(macOS 14.0, *)
+@MainActor
+final class WindowCaptureSlideController: ObservableObject {
+    enum CaptureState: Equatable {
+        case idle
+        case starting(windowID: CGWindowID, ownerID: UUID)
+        case active(windowID: CGWindowID, ownerID: UUID)
+        case failed(String)
+
+        var errorMessage: String? {
+            if case .failed(let message) = self { return message }
+            return nil
+        }
+
+        var activeTarget: (windowID: CGWindowID, ownerID: UUID)? {
+            switch self {
+            case .starting(let windowID, let ownerID), .active(let windowID, let ownerID):
+                return (windowID, ownerID)
+            case .idle, .failed:
+                return nil
+            }
+        }
+    }
+
+    @Published private(set) var captureState: CaptureState = .idle
+    private let outputHandler: SCStreamOutput
+    private let backend: WindowCaptureSlideBackend
+    private let onClearFrame: @MainActor () -> Void
+    private var registeredOwners: Set<UUID> = []
+
+    init(
+        outputHandler: SCStreamOutput,
+        backend: WindowCaptureSlideBackend = .live,
+        onClearFrame: @escaping @MainActor () -> Void = {}
+    ) {
+        self.outputHandler = outputHandler
+        self.backend = backend
+        self.onClearFrame = onClearFrame
+    }
+
+    func resetUnavailable() {
+        captureState = .idle
+        onClearFrame()
+    }
+
+    func runCaptureTask(for windowID: CGWindowID) async {
+        let ownerID = UUID()
+        let started = await switchCapture(to: windowID, ownerID: ownerID)
+        guard started else { return }
+        if Task.isCancelled {
+            await performUncancelledTearDown(windowID: windowID, ownerID: ownerID)
+            return
+        }
+        while !Task.isCancelled {
+            do {
+                try await Task.sleep(for: .seconds(1))
+            } catch {
+                break
+            }
+        }
+        // Complete teardown before returning (in an uncancelled task) so
+        // destroying the view cannot drop self before stopCapture runs.
+        await performUncancelledTearDown(windowID: windowID, ownerID: ownerID)
+    }
+
+    private func performUncancelledTearDown(windowID: CGWindowID, ownerID: UUID) async {
+        await Task { @MainActor in
+            await self.tearDownCapture(windowID: windowID, ownerID: ownerID)
+        }.value
+    }
+
+    private func switchCapture(to targetWindowID: CGWindowID, ownerID: UUID) async -> Bool {
+        if let existing = captureState.activeTarget, existing.windowID != targetWindowID {
+            await performUncancelledTearDown(windowID: existing.windowID, ownerID: existing.ownerID)
+        }
+        guard !Task.isCancelled else { return false }
+
+        captureState = .starting(windowID: targetWindowID, ownerID: ownerID)
+        registeredOwners.insert(ownerID)
+        do {
+            try await backend.startCapture(targetWindowID, ownerID, outputHandler)
+            if Task.isCancelled {
+                await performUncancelledTearDown(windowID: targetWindowID, ownerID: ownerID)
+                return false
+            }
+            if case .starting(targetWindowID, ownerID) = captureState {
+                captureState = .active(windowID: targetWindowID, ownerID: ownerID)
+            }
+            return true
+        } catch is CancellationError {
+            await performUncancelledTearDown(windowID: targetWindowID, ownerID: ownerID)
+            return false
+        } catch {
+            if Task.isCancelled {
+                await performUncancelledTearDown(windowID: targetWindowID, ownerID: ownerID)
+                return false
+            }
+            registeredOwners.remove(ownerID)
+            if case .starting(targetWindowID, ownerID) = captureState {
+                captureState = .failed(error.localizedDescription)
+            }
+            onClearFrame()
+            return false
+        }
+    }
+
+    func tearDownCapture(windowID: CGWindowID, ownerID: UUID) async {
+        if let target = captureState.activeTarget,
+           target.windowID == windowID,
+           target.ownerID == ownerID {
+            captureState = .idle
+            onClearFrame()
+        }
+        if registeredOwners.remove(ownerID) != nil {
+            try? await backend.stopCapture(windowID, ownerID)
+        }
+    }
+}
+
+@available(macOS 14.0, *)
 struct WindowCaptureSlideView: View {
     let windowID: CGWindowID
     var showsOperatorMessages = true
     @ObservedObject private var captureManager = ScreenCaptureManager.shared
-    @State private var streamOutput = WindowStreamOutput()
-    @State private var error: Error?
-    @State private var activeCaptureWindowID: CGWindowID?
-    @State private var activeCaptureOwnerID: UUID?
-    @State private var captureOwnerID = UUID()
+    @State private var streamOutput: WindowStreamOutput
+    @StateObject private var controller: WindowCaptureSlideController
+
+    init(windowID: CGWindowID, showsOperatorMessages: Bool = true) {
+        self.windowID = windowID
+        self.showsOperatorMessages = showsOperatorMessages
+        let output = WindowStreamOutput()
+        _streamOutput = State(initialValue: output)
+        _controller = StateObject(wrappedValue: WindowCaptureSlideController(
+            outputHandler: output,
+            backend: .live,
+            onClearFrame: { output.clearFrame() }
+        ))
+    }
 
     var body: some View {
         let isWindowAvailable = captureManager.hasPickedWindow(windowID)
@@ -118,8 +270,8 @@ struct WindowCaptureSlideView: View {
 
             if !isWindowAvailable {
                 if showsOperatorMessages { unavailableWindowView }
-            } else if let error = error {
-                if showsOperatorMessages { captureErrorView(error) }
+            } else if let errorMessage = controller.captureState.errorMessage {
+                if showsOperatorMessages { captureErrorView(errorMessage) }
             } else {
                 WindowCaptureLayerView(streamOutput: streamOutput)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -127,22 +279,10 @@ struct WindowCaptureSlideView: View {
         }
         .task(id: "\(windowID)-\(isWindowAvailable)") {
             guard isWindowAvailable else {
-                error = nil
-                streamOutput.clearFrame()
+                controller.resetUnavailable()
                 return
             }
-            captureOwnerID = UUID()
-            let ownerID = captureOwnerID
-            await switchCapture(to: windowID, ownerID: ownerID)
-            await withTaskCancellationHandler {
-                while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 1_000_000_000)
-                }
-            } onCancel: {
-                Task { @MainActor in
-                    await tearDownCapture(windowID: windowID, ownerID: ownerID)
-                }
-            }
+            await controller.runCaptureTask(for: windowID)
         }
     }
 
@@ -161,51 +301,16 @@ struct WindowCaptureSlideView: View {
         .padding()
     }
 
-    private func captureErrorView(_ error: Error) -> some View {
+    private func captureErrorView(_ message: String) -> some View {
         VStack {
             Image(systemName: "exclamationmark.triangle")
                 .font(.system(size: 48))
                 .foregroundColor(.yellow)
             Text("Capture Error")
                 .font(.headline)
-            Text(error.localizedDescription)
+            Text(message)
                 .font(.caption)
                 .foregroundColor(.secondary)
-        }
-    }
-
-    private func switchCapture(to targetWindowID: CGWindowID, ownerID: UUID) async {
-        if let currentWindowID = activeCaptureWindowID, currentWindowID != targetWindowID {
-            try? await ScreenCaptureManager.shared.stopCapture(
-                windowID: currentWindowID,
-                ownerID: activeCaptureOwnerID
-            )
-            activeCaptureWindowID = nil
-            activeCaptureOwnerID = nil
-            streamOutput.clearFrame()
-        }
-
-        error = nil
-        do {
-            _ = try await ScreenCaptureManager.shared.startCapture(
-                windowID: targetWindowID,
-                ownerID: ownerID,
-                outputHandler: streamOutput
-            )
-            activeCaptureWindowID = targetWindowID
-            activeCaptureOwnerID = ownerID
-        } catch {
-            self.error = error
-            streamOutput.clearFrame()
-        }
-    }
-
-    private func tearDownCapture(windowID: CGWindowID, ownerID: UUID) async {
-        try? await ScreenCaptureManager.shared.stopCapture(windowID: windowID, ownerID: ownerID)
-        if activeCaptureWindowID == windowID, activeCaptureOwnerID == ownerID {
-            activeCaptureWindowID = nil
-            activeCaptureOwnerID = nil
-            streamOutput.clearFrame()
         }
     }
 }

@@ -363,4 +363,241 @@ final class NetworkHelperTests: XCTestCase {
         XCTAssertEqual(completed, 2)
         await supervisor.stopAndWait() // Already retired is an immediate, safe no-op.
     }
+
+    func testHelperExitsCleanlyWhenStopArrivesBeforeHandshakeAcceptance() async throws {
+        let generation = UUID()
+        let raw = try launchRawHelper(generation: generation, configuration: .init(purpose: .renderOnly))
+        defer { raw.cleanUp() }
+
+        let helloDeadline = ProcessInfo.processInfo.systemUptime + 5
+        while raw.log.hello == nil && !raw.log.exited && ProcessInfo.processInfo.systemUptime < helloDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let hello = try XCTUnwrap(raw.log.hello, "Helper must send .hello before handshake acceptance")
+        XCTAssertEqual(hello.senderPID, raw.process.processIdentifier)
+        XCTAssertNotEqual(hello.first, 0)
+
+        // Bug #16: send .stop while the helper is still in .awaitingAccepted (without sending .accepted).
+        XCTAssertTrue(NetworkMachMailbox.send(.init(kind: .stop, generation: generation), to: hello.first))
+
+        let exitDeadline = ProcessInfo.processInfo.systemUptime + 3
+        while !raw.log.exited && ProcessInfo.processInfo.systemUptime < exitDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(raw.log.exited, "Helper must exit promptly when .stop arrives before .accepted")
+        if raw.log.exited {
+            XCTAssertEqual(raw.process.terminationReason, .exit)
+            XCTAssertEqual(raw.process.terminationStatus, 0,
+                "Stop arriving during .awaitingAccepted must exit cleanly (status 0), not as a protocol error (status 65)")
+        }
+    }
+
+    func testHelperRejectsRenderArrivingDuringAsyncPreparation() async throws {
+        let generation = UUID()
+        let raw = try launchRawHelper(
+            generation: generation,
+            configuration: .init(purpose: .sender, sourceName: "eucaly early-render \(generation)", technology: .omt)
+        )
+        defer { raw.cleanUp() }
+
+        let helloDeadline = ProcessInfo.processInfo.systemUptime + 5
+        while raw.log.hello == nil && !raw.log.exited && ProcessInfo.processInfo.systemUptime < helloDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let hello = try XCTUnwrap(raw.log.hello, "Helper must send .hello")
+        XCTAssertEqual(hello.senderPID, raw.process.processIdentifier)
+
+        // Bug #16: send .accepted and .render back-to-back so .render arrives on the helper's
+        // control queue while asynchronous sender preparation is still in .preparing(peer:).
+        XCTAssertTrue(NetworkMachMailbox.send(
+            .init(kind: .accepted, generation: generation),
+            to: hello.first, first: raw.control.port, second: raw.frames.port))
+        XCTAssertTrue(NetworkMachMailbox.send(
+            .init(kind: .render, generation: generation, revision: 1, request: request(generation, revision: 1)),
+            to: hello.first))
+
+        let eventDeadline = ProcessInfo.processInfo.systemUptime + 5
+        while !raw.log.ready && !raw.log.rendered && raw.log.failure == nil && !raw.log.exited
+                && ProcessInfo.processInfo.systemUptime < eventDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        if raw.log.exited && raw.log.failure == nil && !raw.log.ready && !raw.log.rendered {
+            let drainDeadline = ProcessInfo.processInfo.systemUptime + 0.3
+            while raw.log.failure == nil && !raw.log.ready && !raw.log.rendered
+                    && ProcessInfo.processInfo.systemUptime < drainDeadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        if raw.log.failure != nil && !raw.log.exited {
+            let exitDeadline = ProcessInfo.processInfo.systemUptime + 2
+            while !raw.log.exited && ProcessInfo.processInfo.systemUptime < exitDeadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+
+        XCTAssertFalse(raw.log.ready, "Early .render during .preparing must be rejected before .ready")
+        XCTAssertFalse(raw.log.rendered, "Early .render during .preparing must not produce a rendered acknowledgement")
+        XCTAssertNotNil(raw.log.failure, "Early .render during .preparing must report a helper failure")
+        XCTAssertTrue(raw.log.exited, "Helper must exit after rejecting early .render")
+        if raw.log.exited {
+            XCTAssertEqual(raw.process.terminationReason, .exit)
+            XCTAssertEqual(raw.process.terminationStatus, 70)
+        }
+    }
+
+    func testHelperExitsCleanlyWhenStopArrivesDuringAsyncPreparation() async throws {
+        let generation = UUID()
+        let raw = try launchRawHelper(
+            generation: generation,
+            configuration: .init(purpose: .sender, sourceName: "eucaly early-stop \(generation)", technology: .omt)
+        )
+        defer { raw.cleanUp() }
+
+        let helloDeadline = ProcessInfo.processInfo.systemUptime + 5
+        while raw.log.hello == nil && !raw.log.exited && ProcessInfo.processInfo.systemUptime < helloDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let hello = try XCTUnwrap(raw.log.hello, "Helper must send .hello")
+        XCTAssertEqual(hello.senderPID, raw.process.processIdentifier)
+
+        // Bug #16: send .accepted and .stop back-to-back so .stop arrives on the helper's
+        // control queue while asynchronous sender preparation is still in .preparing(peer:).
+        XCTAssertTrue(NetworkMachMailbox.send(
+            .init(kind: .accepted, generation: generation),
+            to: hello.first, first: raw.control.port, second: raw.frames.port))
+        XCTAssertTrue(NetworkMachMailbox.send(
+            .init(kind: .stop, generation: generation),
+            to: hello.first))
+
+        let shutdownDeadline = ProcessInfo.processInfo.systemUptime + 7
+        while !raw.log.shutdownComplete && raw.log.failure == nil && !raw.log.exited
+                && ProcessInfo.processInfo.systemUptime < shutdownDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(raw.log.shutdownComplete, "Sender helper stopped during .preparing must emit .shutdownComplete")
+        XCTAssertFalse(raw.log.ready, "Stopping during .preparing must suppress late .ready callbacks")
+        XCTAssertNil(raw.log.failure, "Stopping during .preparing must not report a helper failure")
+
+        if raw.log.shutdownComplete {
+            XCTAssertTrue(NetworkMachMailbox.send(.init(kind: .shutdownAccepted, generation: generation), to: hello.first))
+            let exitDeadline = ProcessInfo.processInfo.systemUptime + 3
+            while !raw.log.exited && ProcessInfo.processInfo.systemUptime < exitDeadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+
+        XCTAssertTrue(raw.log.exited, "Helper must exit promptly after .shutdownAccepted")
+        if raw.log.exited {
+            XCTAssertEqual(raw.process.terminationReason, .exit)
+            XCTAssertEqual(raw.process.terminationStatus, 0,
+                "Stop arriving during .preparing must finish clean shutdown with status 0")
+        }
+    }
+
+    private struct RawHelperLaunch {
+        let process: Process
+        let control: NetworkMachMailbox
+        let frames: NetworkMachMailbox
+        let log: RawHelperEventLog
+        let storage: URL?
+
+        func cleanUp() {
+            if process.isRunning {
+                _ = Darwin.kill(process.processIdentifier, SIGKILL)
+                process.waitUntilExit()
+            }
+            control.close()
+            frames.close()
+            if let storage { try? FileManager.default.removeItem(at: storage) }
+        }
+    }
+
+    private func launchRawHelper(generation: UUID, configuration: NetworkHelperConfiguration) throws -> RawHelperLaunch {
+        let log = RawHelperEventLog()
+        let control = try NetworkMachMailbox(label: "eucaly.tests.raw-helper-control") { message in
+            log.recordControl(message, generation: generation)
+        }
+        let frames = try NetworkMachMailbox(label: "eucaly.tests.raw-helper-frames") { message in
+            log.recordFrame(message, generation: generation)
+        }
+        let process = Process(), input = Pipe()
+        process.executableURL = NetworkHelperSupervisor.bundledExecutable
+        process.standardInput = input
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        var storage: URL?
+        if configuration.technology == .omt {
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("com.suku.eucaly.omt.test.\(generation.uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            storage = directory
+            var environment = ProcessInfo.processInfo.environment
+            environment.removeValue(forKey: "OMT_STORAGE_PATH")
+            environment["EUCALY_OMT_STORAGE_PATH"] = directory.path
+            process.environment = environment
+        }
+        process.terminationHandler = { _ in log.markExited() }
+        do {
+            let slot = eucaly_mach_inherit_begin(control.port)
+            guard slot >= 0 else { throw NetworkHelperWire.Failure.unavailable }
+            let data: Data
+            var restoredPorts = false
+            do {
+                defer { restoredPorts = eucaly_mach_inherit_end() == KERN_SUCCESS }
+                data = try NetworkHelperWire.encode(NetworkHelperBootstrap(
+                    portIndex: slot, generation: generation,
+                    version: NetworkHelperWire.version, build: NetworkHelperWire.build,
+                    parentPID: getpid(), configuration: configuration))
+                try process.run()
+            }
+            guard restoredPorts else { throw NetworkHelperWire.Failure.unavailable }
+            try input.fileHandleForWriting.write(contentsOf: data)
+            try input.fileHandleForWriting.close()
+            return RawHelperLaunch(process: process, control: control, frames: frames, log: log, storage: storage)
+        } catch {
+            if process.isRunning { _ = Darwin.kill(process.processIdentifier, SIGKILL); process.waitUntilExit() }
+            control.close(); frames.close()
+            if let storage { try? FileManager.default.removeItem(at: storage) }
+            throw error
+        }
+    }
+}
+
+nonisolated private final class RawHelperEventLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var helloMessage: NetworkMachMessage?
+    private var sawReady = false
+    private var sawRendered = false
+    private var sawShutdownComplete = false
+    private var failureDetail: String?
+    private var didExit = false
+
+    var hello: NetworkMachMessage? { lock.withLock { helloMessage } }
+    var ready: Bool { lock.withLock { sawReady } }
+    var rendered: Bool { lock.withLock { sawRendered } }
+    var shutdownComplete: Bool { lock.withLock { sawShutdownComplete } }
+    var failure: String? { lock.withLock { failureDetail } }
+    var exited: Bool { lock.withLock { didExit } }
+
+    func recordControl(_ message: NetworkMachMessage, generation: UUID) {
+        guard message.packet.generation == generation else { return }
+        lock.withLock {
+            switch message.packet.kind {
+            case .hello: if helloMessage == nil { helloMessage = message }
+            case .ready: sawReady = true
+            case .shutdownComplete: sawShutdownComplete = true
+            case .failure: failureDetail = message.packet.detail ?? "failure"
+            default: break
+            }
+        }
+    }
+
+    func recordFrame(_ message: NetworkMachMessage, generation: UUID) {
+        guard message.packet.generation == generation else { return }
+        lock.withLock {
+            if message.packet.kind == .rendered { sawRendered = true }
+        }
+    }
+
+    func markExited() { lock.withLock { didExit = true } }
 }

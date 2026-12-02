@@ -34,20 +34,32 @@ struct eucaly_omt {
 };
 
 eucaly_omt *eucaly_omt_open(const char *path, const char *codec_path, char *error, size_t error_size) {
+    if (!path || !codec_path) {
+        if (error && error_size > 0) snprintf(error, error_size, "The bundled OMT runtime path is missing.");
+        return NULL;
+    }
     eucaly_omt *omt = calloc(1, sizeof(*omt));
-    if (!omt) { snprintf(error, error_size, "OMT runtime allocation failed."); return NULL; }
+    if (!omt) {
+        if (error && error_size > 0) snprintf(error, error_size, "OMT runtime allocation failed.");
+        return NULL;
+    }
     // The paths have already passed the helper's bundle and signing checks.
     // Preload the codec so NativeAOT's P/Invoke resolves this exact bundled copy.
     omt->codec_library = dlopen(codec_path, RTLD_GLOBAL | RTLD_NOW);
     if (omt->codec_library) omt->library = dlopen(path, RTLD_LOCAL | RTLD_NOW);
     if (!omt->library) {
         const char *detail = dlerror();
-        snprintf(error, error_size, "The bundled OMT runtime could not load: %s", detail ? detail : "missing dependency");
+        if (error && error_size > 0) {
+            snprintf(error, error_size, "The bundled OMT runtime could not load: %s", detail ? detail : "missing dependency");
+        }
         free(omt); return NULL;
     }
 #define LOAD(field, name) do { \
     *(void **)(&omt->field) = dlsym(omt->library, name); \
-    if (!omt->field) { snprintf(error, error_size, "The bundled OMT runtime is missing %s.", name); free(omt); return NULL; } \
+    if (!omt->field) { \
+        if (error && error_size > 0) snprintf(error, error_size, "The bundled OMT runtime is missing %s.", name); \
+        free(omt); return NULL; \
+    } \
 } while (0)
     LOAD(send_create, "omt_send_create");
     LOAD(send_information, "omt_send_setsenderinformation");
@@ -74,6 +86,10 @@ eucaly_omt *eucaly_omt_open(const char *path, const char *codec_path, char *erro
 }
 
 bool eucaly_omt_create_sender(eucaly_omt *omt, const char *name) {
+    if (!omt || !name || !omt->send_create || !omt->send_information || !omt->send_address || omt->sender) return false;
+#if DEBUG
+    if (omt->receiver) return false;
+#endif
     omt->sender = omt->send_create(name, OMTQuality_Medium);
     if (!omt->sender) return false;
     OMTSenderInfo information = {0};
@@ -84,10 +100,17 @@ bool eucaly_omt_create_sender(eucaly_omt *omt, const char *name) {
     int size = omt->send_address(omt->sender, omt->source, (int)sizeof(omt->source));
     return size > 1 && size <= (int)sizeof(omt->source) && memchr(omt->source, 0, sizeof(omt->source));
 }
-const char *eucaly_omt_source_name(eucaly_omt *omt) { return omt->source; }
-int eucaly_omt_connections(eucaly_omt *omt) { return omt->connections(omt->sender); }
+const char *eucaly_omt_source_name(eucaly_omt *omt) {
+    if (!omt || !omt->sender || !omt->source[0]) return NULL;
+    return omt->source;
+}
+int eucaly_omt_connections(eucaly_omt *omt) {
+    if (!omt || !omt->sender || !omt->connections) return 0;
+    return omt->connections(omt->sender);
+}
 int eucaly_omt_send_video(eucaly_omt *omt, void *bytes, int width, int height,
                           int stride, uint32_t surface_format, int64_t timecode) {
+    if (!omt || !omt->sender || !omt->send || !bytes) return -1;
     OMTMediaFrame frame = {0};
     frame.Type = OMTFrameType_Video;
     // IOSurface tags use character order; OMT's enum uses little-endian FourCC.
@@ -109,6 +132,7 @@ int eucaly_omt_send_video(eucaly_omt *omt, void *bytes, int width, int height,
     return offered;
 }
 int eucaly_omt_send_audio(eucaly_omt *omt, const void *bytes, int64_t sample_time) {
+    if (!omt || !omt->sender || !omt->send || !bytes) return -1;
     OMTMediaFrame frame = {0};
     frame.Type = OMTFrameType_Audio; frame.Codec = OMTCodec_FPA1;
     frame.SampleRate = 48000; frame.Channels = 2; frame.SamplesPerChannel = 960;
@@ -124,6 +148,9 @@ int eucaly_omt_send_audio(eucaly_omt *omt, const void *bytes, int64_t sample_tim
     return offered;
 }
 void eucaly_omt_get_video_statistics(eucaly_omt *omt, eucaly_omt_video_statistics *statistics) {
+    if (!statistics) return;
+    memset(statistics, 0, sizeof(*statistics));
+    if (!omt || !omt->sender || !omt->video_statistics) return;
     OMTStatistics vendor = {0};
     omt->video_statistics(omt->sender, &vendor);
     // These are enqueue counters. Socket completion/errors occur later. The
@@ -135,6 +162,9 @@ void eucaly_omt_get_video_statistics(eucaly_omt *omt, eucaly_omt_video_statistic
     statistics->zero_return_calls = omt->zero_video_returns;
 }
 void eucaly_omt_get_audio_statistics(eucaly_omt *omt, eucaly_omt_audio_statistics *statistics) {
+    if (!statistics) return;
+    memset(statistics, 0, sizeof(*statistics));
+    if (!omt || !omt->sender || !omt->audio_statistics) return;
     OMTStatistics vendor = {0};
     omt->audio_statistics(omt->sender, &vendor);
     statistics->frames_enqueued = vendor.Frames;
@@ -147,11 +177,11 @@ void eucaly_omt_get_audio_statistics(eucaly_omt *omt, eucaly_omt_audio_statistic
 }
 void eucaly_omt_close(eucaly_omt *omt) {
     if (!omt) return;
-    if (omt->sender) omt->send_destroy(omt->sender);
+    if (omt->sender && omt->send_destroy) { omt->send_destroy(omt->sender); omt->sender = NULL; }
 #if DEBUG
-    if (omt->receiver) omt->receive_destroy(omt->receiver);
+    if (omt->receiver && omt->receive_destroy) { omt->receive_destroy(omt->receiver); omt->receiver = NULL; }
 #endif
-    omt->shutdown();
+    if (omt->shutdown) omt->shutdown();
     // NativeAOT embeds a process-lifetime runtime. Unloading its code while
     // runtime-owned threads still exist is unsupported; exact-child retirement
     // releases the loader mappings after all sender/receiver cleanup completes.
@@ -160,11 +190,13 @@ void eucaly_omt_close(eucaly_omt *omt) {
 
 #if DEBUG
 bool eucaly_omt_create_probe(eucaly_omt *omt, const char *source, bool audio_only) {
+    if (!omt || !source || !omt->receive_create || omt->sender || omt->receiver) return false;
     omt->receiver = omt->receive_create(source, audio_only ? OMTFrameType_Audio : OMTFrameType_Video,
         OMTPreferredVideoFormat_BGRA, OMTReceiveFlags_None);
     return omt->receiver != NULL;
 }
 int eucaly_omt_probe_frame(eucaly_omt *omt, void *bytes, size_t capacity, int64_t *timecode) {
+    if (!omt || !omt->receiver || !omt->receive || !bytes || !timecode) return -1;
     OMTMediaFrame *frame = omt->receive(omt->receiver, OMTFrameType_Video, 100);
     if (!frame) return 0;
     bool valid = frame->Width == 1920 && frame->Height == 1080 && frame->Data
@@ -177,6 +209,7 @@ int eucaly_omt_probe_frame(eucaly_omt *omt, void *bytes, size_t capacity, int64_
     return 1;
 }
 int eucaly_omt_probe_audio(eucaly_omt *omt, eucaly_omt_audio_observation *observation) {
+    if (!omt || !omt->receiver || !omt->receive || !observation) return -1;
     OMTMediaFrame *frame = omt->receive(omt->receiver, OMTFrameType_Audio, 100);
     if (!frame) return 0;
     bool valid = frame->Codec == OMTCodec_FPA1 && frame->SampleRate == 48000 && frame->Channels == 2

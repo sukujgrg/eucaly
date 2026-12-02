@@ -119,19 +119,22 @@ nonisolated enum NetworkVideoInputPolicy {
 /// serialized off-main; the state lock never encloses an AVFoundation call.
 /// Stop closes admission immediately and defers detachment until reads finish.
 nonisolated final class NetworkVideoFrameSource: @unchecked Sendable {
+    private enum State {
+        case preparing
+        case ready(output: AVPlayerVideoOutput, transform: CGAffineTransform, provenOpaque: Bool)
+        case failed(Failure)
+        case stopped
+    }
     let player: AVPlayer
     let item: AVPlayerItem?
     private let lock = NSLock()
     private let samplingQueue = DispatchQueue(label: "com.suku.eucaly.network.video-sampling", qos: .userInitiated)
-    private var output: AVPlayerVideoOutput?
+    private var state: State = .preparing
     // Sampling queue only. UI teardown never waits for this queue or clears its cache.
     private var cached: NetworkFrameResource?
     private var previousTime: CMTime = .invalid
-    private var lastFrame = ProcessInfo.processInfo.systemUptime
-    private var transform: CGAffineTransform?
-    private var provenOpaque = false
-    private var preparationFailure: Failure?
-    private var stopped = false
+    private let preparationStartedAt = ProcessInfo.processInfo.systemUptime
+    private var lastFrame: TimeInterval?
     private let sampleHook: (@Sendable () -> Void)?
     @MainActor private var preparation: Task<Void, Never>?
 
@@ -144,6 +147,7 @@ nonisolated final class NetworkVideoFrameSource: @unchecked Sendable {
         item = player.currentItem
         self.sampleHook = sampleHook
         preparation = Task { [weak self, item] in
+            defer { self?.preparation = nil }
             do {
                 guard let item else { throw Failure.format }
                 let tracks = try await item.asset.loadTracks(withMediaType: .video)
@@ -186,22 +190,38 @@ nonisolated final class NetworkVideoFrameSource: @unchecked Sendable {
     }
 
     @MainActor private func install(_ output: AVPlayerVideoOutput, transform: CGAffineTransform, provenOpaque: Bool) {
-        guard lock.withLock({ !stopped }), player.currentItem === item else { return }
+        let canInstall = lock.withLock {
+            if case .preparing = state { return true }
+            return false
+        }
+        guard canInstall, player.currentItem === item else { return }
         player.videoOutput = output
         let accepted = lock.withLock {
-            guard !stopped else { return false }
-            self.output = output; self.transform = transform; self.provenOpaque = provenOpaque; return true
+            guard case .preparing = state else { return false }
+            state = .ready(output: output, transform: transform, provenOpaque: provenOpaque)
+            return true
         }
         if !accepted, player.videoOutput === output { player.videoOutput = nil }
     }
     private func markPreparationFailed(_ failure: Failure) {
-        lock.withLock { preparationFailure = failure }
+        lock.withLock {
+            guard case .preparing = state else { return }
+            state = .failed(failure)
+        }
+    }
+    private func isStopped() -> Bool {
+        lock.withLock {
+            if case .stopped = state { return true }
+            return false
+        }
     }
     @MainActor func stop() {
         preparation?.cancel(); preparation = nil
         let old: AVPlayerVideoOutput? = lock.withLock {
-            stopped = true
-            let old = output; output = nil; return old
+            let previous = state
+            state = .stopped
+            if case .ready(let output, _, _) = previous { return output }
+            return nil
         }
         samplingQueue.async { [self] in
             cached = nil
@@ -217,30 +237,42 @@ nonisolated final class NetworkVideoFrameSource: @unchecked Sendable {
         try samplingQueue.sync {
             do {
                 let frame = try sample()
-                return lock.withLock({ stopped }) || player.currentItem !== item ? nil : frame
+                return isStopped() || player.currentItem !== item ? nil : frame
             } catch {
-                if lock.withLock({ stopped }) || player.currentItem !== item { return nil }
+                if isStopped() || player.currentItem !== item { return nil }
                 throw error
             }
         }
     }
     private func sample() throws -> NetworkFrameResource? {
-        let state = lock.withLock {
-            (stopped: stopped, failure: preparationFailure, output: output, transform: transform, provenOpaque: provenOpaque)
-        }
-        guard !state.stopped, player.currentItem === item else { cached = nil; return nil }
-        if let failure = state.failure { throw failure }
-        guard let output = state.output, let transform = state.transform else {
-            if ProcessInfo.processInfo.systemUptime - lastFrame > 5 { throw Failure.decoder }
+        let currentState = lock.withLock { state }
+        guard player.currentItem === item else { cached = nil; return nil }
+        let output: AVPlayerVideoOutput, transform: CGAffineTransform, provenOpaque: Bool
+        switch currentState {
+        case .stopped:
+            cached = nil
             return nil
+        case .failed(let failure):
+            throw failure
+        case .preparing:
+            if ProcessInfo.processInfo.systemUptime - preparationStartedAt > 5 { throw Failure.decoder }
+            return nil
+        case .ready(let readyOutput, let readyTransform, let readyOpaque):
+            output = readyOutput; transform = readyTransform; provenOpaque = readyOpaque
         }
         if item?.status == .failed { throw Failure.decoder }
         sampleHook?()
-        if lock.withLock({ stopped }) || player.currentItem !== item { return nil }
+        if isStopped() || player.currentItem !== item { return nil }
+        let now = ProcessInfo.processInfo.systemUptime
         let hostTime = CMClockGetTime(CMClockGetHostTimeClock())
         guard let sample = output.sample(forHostTime: hostTime) else {
-            if player.rate != 0 && ProcessInfo.processInfo.systemUptime - lastFrame > 5 { throw Failure.decoder }
-            if player.rate == 0 { lastFrame = ProcessInfo.processInfo.systemUptime }
+            if player.rate == 0 {
+                lastFrame = now
+            } else if let anchor = lastFrame {
+                if now - anchor > 5 { throw Failure.decoder }
+            } else {
+                lastFrame = now
+            }
             return cached
         }
         let presentationTime = sample.presentationTime
@@ -249,10 +281,10 @@ nonisolated final class NetworkVideoFrameSource: @unchecked Sendable {
         let sampleTransform = sample.activeConfiguration.preferredTransform
         let resolvedTransform = sampleTransform == .identity ? transform : sampleTransform
         guard let buffer = Self.pixelBuffer(from: sample.taggedBuffers),
-              let frame = NetworkFrameResource(pixelBuffer: buffer, transform: resolvedTransform, provenOpaque: state.provenOpaque) else {
+              let frame = NetworkFrameResource(pixelBuffer: buffer, transform: resolvedTransform, provenOpaque: provenOpaque) else {
             throw Failure.format
         }
-        cached = frame; lastFrame = ProcessInfo.processInfo.systemUptime
+        cached = frame; lastFrame = now
         return cached
     }
 
@@ -267,8 +299,8 @@ nonisolated final class NetworkVideoFrameSource: @unchecked Sendable {
 
     enum Failure: Error { case decoder, format }
     deinit {
-        let player = player, output = output
-        if let output {
+        let player = player
+        if case .ready(let output, _, _) = state {
             DispatchQueue.main.async {
                 if player.videoOutput === output { player.videoOutput = nil }
             }

@@ -21,10 +21,27 @@ final class NetworkOutputSettingsEditor: NSViewController, NSTextFieldDelegate {
     let warningLabel = outputSettingsLabel(secondary: true)
     let diagnosticsLabel = outputSettingsLabel(secondary: true)
     let validationLabel = outputSettingsLabel(secondary: true)
+    private enum SourceNameState: Equatable {
+        case synced
+        case invalid(draft: String, problem: String)
+
+        var draft: String? {
+            switch self {
+            case .synced: return nil
+            case .invalid(let draft, _): return draft
+            }
+        }
+
+        var problem: String? {
+            switch self {
+            case .synced: return nil
+            case .invalid(_, let problem): return problem
+            }
+        }
+    }
     private var subscription: AnyCancellable?
     private var chromaColourRow: NSView?
-    private var sourceNameDraft: String?
-    private var sourceNameProblem: String?
+    private var sourceNameState: SourceNameState = .synced
     private var actionProblem: String?
     private var store: OutputProfileStore { coordinator.profiles }
     private var destination: OutputDestinationConfiguration? { store.document.destinations.first { $0.id == destinationID } }
@@ -105,7 +122,7 @@ final class NetworkOutputSettingsEditor: NSViewController, NSTextFieldDelegate {
     }
     private func renderConfiguration() {
         guard isViewLoaded, let destination, let settings = destination.networkSettings else { return }
-        if sourceName.currentEditor() == nil { sourceName.stringValue = sourceNameDraft ?? settings.sourceName }
+        if sourceName.currentEditor() == nil { sourceName.stringValue = sourceNameState.draft ?? settings.sourceName }
         let keyIndex = settings.keyMode == .alpha ? 0 : 1
         if keyMode.indexOfSelectedItem != keyIndex { keyMode.selectItem(at: keyIndex) }
         let showChroma = settings.keyMode == .chroma
@@ -163,7 +180,7 @@ final class NetworkOutputSettingsEditor: NSViewController, NSTextFieldDelegate {
         }
         statusLabel.stringValue = detail + (state.active ? "" : "\nStart joins the workspace’s accepted content and current slide visibility when its outputs are already running. With all outputs stopped, Start shows Current.")
         warningLabel.stringValue = notices.joined(separator: "\n"); warningLabel.isHidden = notices.isEmpty
-        validationLabel.stringValue = [sourceNameProblem, actionProblem].compactMap { $0 }.joined(separator: "\n")
+        validationLabel.stringValue = [sourceNameState.problem, actionProblem].compactMap { $0 }.joined(separator: "\n")
         validationLabel.isHidden = validationLabel.stringValue.isEmpty
     }
     func controlTextDidEndEditing(_ notification: Notification) {
@@ -202,14 +219,17 @@ final class NetworkOutputSettingsEditor: NSViewController, NSTextFieldDelegate {
         guard var settings = destination?.networkSettings else { return false }
         let name = sourceName.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         settings.sourceName = name
-        sourceNameProblem = store.setNetworkSettings(settings, for: destinationID)
-        sourceNameDraft = sourceNameProblem == nil ? nil : name
-        return sourceNameProblem == nil
+        if let problem = store.setNetworkSettings(settings, for: destinationID) {
+            sourceNameState = .invalid(draft: name, problem: problem)
+            return false
+        }
+        sourceNameState = .synced
+        return true
     }
     func finishEditing() { chromaColour.deactivate() }
     override func viewWillDisappear() {
         super.viewWillDisappear(); finishEditing()
         discardDraft()
     }
-    func discardDraft() { sourceNameDraft = nil; sourceNameProblem = nil; actionProblem = nil }
+    func discardDraft() { sourceNameState = .synced; actionProblem = nil }
 }

@@ -4,18 +4,46 @@ import Security
 /// Bundled OMT is loaded only in an explicitly started destination's helper.
 /// Each child owns one SDK configuration, sender and bounded transport lifetime.
 final class OMTRuntime: NetworkRuntimeAdapter {
-    private let handle: OpaquePointer
+    private enum State {
+        case loaded(OpaquePointer)
+        case sender(OpaquePointer)
+        case probe(OpaquePointer)
+        case closed
+    }
+    private struct PreviousVideoCall {
+        let statistics: OMTVideoSDKStatistics
+        let connections: Int
+        let timecode: Int64
+    }
+    private let stateLock = NSLock()
+    private var state: State
     private let storage: URL
     private let ownsStorage: Bool
-    private var closed = false
     private static let runtimeVersion = "OMT 1.0.0.19 (bundled)"
     // These observations and the bounded opt-in history belong exclusively to
     // this adapter's SDK-video lane, independently of the SDK-audio reader.
     private var diagnosticGeneration: UUID?
     private var videoDiagnostics: OMTVideoSDKDiagnostics?
-    private var previousVideoStatistics: OMTVideoSDKStatistics?
-    private var previousVideoConnections: Int?
-    private var previousVideoTimecode: Int64?
+    private var previousVideoCall: PreviousVideoCall?
+
+    private var loadedHandle: OpaquePointer? {
+        stateLock.withLock {
+            if case .loaded(let handle) = state { return handle }
+            return nil
+        }
+    }
+    private var senderHandle: OpaquePointer? {
+        stateLock.withLock {
+            if case .sender(let handle) = state { return handle }
+            return nil
+        }
+    }
+    private var probeHandle: OpaquePointer? {
+        stateLock.withLock {
+            if case .probe(let handle) = state { return handle }
+            return nil
+        }
+    }
 
     init(generation: UUID? = nil) throws {
         let executable = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
@@ -44,7 +72,7 @@ final class OMTRuntime: NetworkRuntimeAdapter {
             if ownsStorage { try? FileManager.default.removeItem(at: storage) }
             throw NetworkHelperError.message(String(cString: error))
         }
-        self.handle = handle
+        state = .loaded(handle)
         #if DEBUG
         if let generation, ProcessInfo.processInfo.environment["EUCALY_OMT_VIDEO_DIAGNOSTICS"] == "1" {
             diagnosticGeneration = generation
@@ -82,19 +110,32 @@ final class OMTRuntime: NetworkRuntimeAdapter {
     }
 
     var version: String { Self.runtimeVersion }
-    var sourceName: String? { eucaly_omt_source_name(handle).map { String(cString: $0) } }
+    var sourceName: String? {
+        guard let handle = senderHandle else { return nil }
+        return eucaly_omt_source_name(handle).map { String(cString: $0) }
+    }
     var videoConsumption: NetworkVideoConsumption { .synchronous }
 
-    func createSender(name: String) -> Bool { eucaly_omt_create_sender(handle, name) }
+    func createSender(name: String) -> Bool {
+        guard let handle = loadedHandle else { return false }
+        guard eucaly_omt_create_sender(handle, name) else { return false }
+        return stateLock.withLock {
+            guard case .loaded = state else { return false }
+            state = .sender(handle)
+            return true
+        }
+    }
 
     func sendVideo(_ bytes: UnsafeMutableRawPointer, format: NetworkVideoPixelFormat, timecode: Int64) -> Int32? {
+        guard let handle = senderHandle else { return nil }
         // Zero is valid with no subscribers or a full bounded channel pool.
         // This is an enqueue observation, not decoded receiver delivery.
-        eucaly_omt_send_video(handle, bytes, Int32(NetworkHelperWire.width), Int32(NetworkHelperWire.height),
-                             Int32(format.bytesPerRow), format.rawValue, timecode)
+        return eucaly_omt_send_video(handle, bytes, Int32(NetworkHelperWire.width), Int32(NetworkHelperWire.height),
+                                     Int32(format.bytesPerRow), format.rawValue, timecode)
     }
 
     func videoSubmissionObservation(_ context: NetworkVideoSubmissionContext) -> NetworkVideoSubmissionObservation {
+        guard let handle = senderHandle else { return .init(connections: 0) }
         let connections = max(0, Int(eucaly_omt_connections(handle)))
         var value = eucaly_omt_video_statistics()
         eucaly_omt_get_video_statistics(handle, &value)
@@ -106,21 +147,23 @@ final class OMTRuntime: NetworkRuntimeAdapter {
                 callIndex: context.callIndex, timecode: context.timecode,
                 startedNanoseconds: context.startedNanoseconds, finishedNanoseconds: context.finishedNanoseconds,
                 format: context.format, rawByteCount: context.format.byteCount, returnedBytes: returnedBytes,
-                connectionsAfter: connections, previousConnections: previousVideoConnections,
-                previousTimecode: previousVideoTimecode, previousStatistics: previousVideoStatistics, statistics: statistics))
+                connectionsAfter: connections, previousConnections: previousVideoCall?.connections,
+                previousTimecode: previousVideoCall?.timecode, previousStatistics: previousVideoCall?.statistics,
+                statistics: statistics))
         }
-        previousVideoStatistics = statistics
-        previousVideoConnections = connections
-        previousVideoTimecode = context.timecode
+        previousVideoCall = PreviousVideoCall(statistics: statistics, connections: connections, timecode: context.timecode)
+        let exportedDiagnostics = videoDiagnostics?.lastCall != nil ? videoDiagnostics : nil
         return .init(connections: connections,
-                     transport: OMTVideoStatusObservation(statistics: statistics, diagnostics: videoDiagnostics))
+                     transport: OMTVideoStatusObservation(statistics: statistics, diagnostics: exportedDiagnostics))
     }
 
     func sendAudio(_ bytes: UnsafeRawPointer, sampleTime: Int64) -> Int32? {
-        eucaly_omt_send_audio(handle, bytes, sampleTime)
+        guard let handle = senderHandle else { return nil }
+        return eucaly_omt_send_audio(handle, bytes, sampleTime)
     }
 
     func audioSubmissionObservation() -> (any NetworkTransportStatusObservation)? {
+        guard let handle = senderHandle else { return nil }
         var value = eucaly_omt_audio_statistics()
         eucaly_omt_get_audio_statistics(handle, &value)
         return OMTAudioStatusObservation(statistics: .init(framesEnqueued: value.frames_enqueued,
@@ -136,10 +179,17 @@ final class OMTRuntime: NetworkRuntimeAdapter {
 
     #if DEBUG
     func createProbe(source: String, audioOnly: Bool) -> Bool {
-        eucaly_omt_create_probe(handle, source, audioOnly)
+        guard let handle = loadedHandle else { return false }
+        guard eucaly_omt_create_probe(handle, source, audioOnly) else { return false }
+        return stateLock.withLock {
+            guard case .loaded = state else { return false }
+            state = .probe(handle)
+            return true
+        }
     }
 
     func probeFrame(bytes: UnsafeMutableRawPointer, capacity: Int) -> NetworkProbeResult<Int64> {
+        guard let handle = probeHandle else { return .invalid }
         var timecode: Int64 = 0
         let result = eucaly_omt_probe_frame(handle, bytes, capacity, &timecode)
         if result > 0 { return .received(timecode) }
@@ -147,6 +197,7 @@ final class OMTRuntime: NetworkRuntimeAdapter {
     }
 
     func probeAudio() -> NetworkProbeResult<NetworkAudioObservation> {
+        guard let handle = probeHandle else { return .invalid }
         var result = eucaly_omt_audio_observation()
         let status = eucaly_omt_probe_audio(handle, &result)
         let receivedAt = DispatchTime.now().uptimeNanoseconds
@@ -159,7 +210,15 @@ final class OMTRuntime: NetworkRuntimeAdapter {
     #endif
 
     func close() {
-        guard !closed else { return }; closed = true
+        let handle: OpaquePointer? = stateLock.withLock {
+            let previous = state
+            state = .closed
+            switch previous {
+            case .loaded(let value), .sender(let value), .probe(let value): return value
+            case .closed: return nil
+            }
+        }
+        guard let handle else { return }
         eucaly_omt_close(handle)
         if ownsStorage { try? FileManager.default.removeItem(at: storage) }
     }

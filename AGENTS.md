@@ -488,6 +488,7 @@ Future multi-window support must retain the same media-flow and explicit-selecti
 - Container views render.
 - `PresentationFlowController` handles preview/current flow.
 - `PresentationSession` handles projection runtime.
+- Consult [docs/state-machines.md](docs/state-machines.md) before changing lifecycle, ownership, or runtime state transitions; keep single-writer enums with computed projections instead of duplicated flags.
 
 ### 5) Remove dead or duplicate logic
 - Remove stale paths after refactors.

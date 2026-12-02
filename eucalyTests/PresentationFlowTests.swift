@@ -392,6 +392,29 @@ final class PresentationFlowTests: XCTestCase {
         XCTAssertFalse(result.isPresenting)
     }
 
+    @MainActor
+    func testRemovingFileFromPendingMultiFilePreviewCancelsStaleLoadWithoutWedging() {
+        let flow = PresentationFlowController()
+        let urlA = URL(fileURLWithPath: "/tmp/eucaly-pending-multi-a.txt").standardizedFileURL
+        let urlB = URL(fileURLWithPath: "/tmp/eucaly-pending-multi-b.txt").standardizedFileURL
+        let existing = makeTestSlides(count: 1)
+
+        flow.setPreviewSlides(existing)
+        flow.setPreviewSource(.file(urlB))
+        let staleToken = flow.beginPreviewLoad(to: .files([urlA, urlB]))
+        XCTAssertTrue(flow.isPreviewLoading)
+        XCTAssertFalse(flow.canLoadPreview)
+
+        _ = flow.removePreviewFile(matching: { $0.standardizedFileURL == urlA })
+
+        // When the superseded [A, B] load settles, it must be rejected and must not wedge loading.
+        XCTAssertFalse(flow.completePreviewLoad(token: staleToken, source: .files([urlA, urlB])))
+        XCTAssertNotEqual(flow.previewLoadToken, staleToken)
+        XCTAssertNil(flow.pendingPreviewSource)
+        XCTAssertFalse(flow.isPreviewLoading)
+        XCTAssertTrue(flow.canLoadPreview)
+    }
+
     private func assertGridNavigationTargets(
         layout: ThumbnailGridLayout,
         itemCount: Int,
