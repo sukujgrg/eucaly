@@ -14,7 +14,11 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
     let thumbnailControls: ThumbnailSettingsMenuController
     private let session: PresentationSession
     private let updates: AppUpdateViewModel
+    private var controlPlane: WorkspaceControlPlane?
     private let lifecycleBox: LifecycleBox
+    private var resolvedControlPlane: WorkspaceControlPlane {
+        controlPlane ?? WorkspaceControlPlane(outputs: session.outputCoordinator)
+    }
     private var lifecycle: Lifecycle {
         get { lifecycleBox.state }
         set { lifecycleBox.state = newValue }
@@ -34,8 +38,9 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
     init(session: PresentationSession, updates: AppUpdateViewModel,
          thumbnailDefaults: UserDefaults, toggleSlides: @escaping () -> Void,
          searchLibrary: @escaping () -> Void, manageOutputs: @escaping () -> Void,
-         manageProfiles: @escaping () -> Void = {}) {
-        self.session = session; self.updates = updates
+         manageProfiles: @escaping () -> Void = {},
+         controlPlane: WorkspaceControlPlane? = nil) {
+        self.session = session; self.updates = updates; self.controlPlane = controlPlane
         // AppKit synchronizes item insertions/removals among toolbars sharing
         // an identifier. Each retained controls lifetime is its own family:
         // tracking associations and reminder layout must never cross owners.
@@ -93,8 +98,10 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
     }
 
     func updateActions(toggleSlides: @escaping () -> Void, searchLibrary: @escaping () -> Void,
-                       manageOutputs: @escaping () -> Void, manageProfiles: @escaping () -> Void = {}) {
+                       manageOutputs: @escaping () -> Void, manageProfiles: @escaping () -> Void = {},
+                       controlPlane: WorkspaceControlPlane? = nil) {
         guard lifecycle.isActive else { return }
+        if let controlPlane { self.controlPlane = controlPlane }
         lifecycle = .active(Handlers(toggleSlides: toggleSlides, searchLibrary: searchLibrary,
                                      manageOutputs: manageOutputs, manageProfiles: manageProfiles))
     }
@@ -109,6 +116,7 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
         collapseObservation = nil
         splitController = nil
         installedWindow = nil
+        controlPlane = nil
         toolbar.delegate = nil
         quickControls.retire()
         thumbnailControls.retire()
@@ -251,9 +259,10 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
     }
 
     private func slidesChromeState() -> SlidesChrome {
-        SlidesChrome(
-            isEmpty: session.isEmpty,
-            showing: !session.isEmpty && session.isPresenting && session.areSlidesVisible)
+        let canToggle = resolvedControlPlane.preflight(.toggleSlides(workspaceID: session.outputSourceID)) == nil
+        return SlidesChrome(
+            isEmpty: !canToggle,
+            showing: canToggle && session.isPresenting && session.areSlidesVisible)
     }
 
     private func renderSidebar() {
@@ -289,7 +298,8 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
     func validateToolbarItem(_ item: NSToolbarItem) -> Bool {
         guard lifecycle.isActive else { return false }
         switch item.itemIdentifier {
-        case Self.slidesID: return !session.isEmpty
+        case Self.slidesID:
+            return resolvedControlPlane.preflight(.toggleSlides(workspaceID: session.outputSourceID)) == nil
         case Self.updateID: return updates.state.availableVersion != nil && updates.state.canCheckForUpdates
         case Self.sidebarID: return splitController != nil
         case .init("output.network"): return quickControls.network.isEnabled
@@ -305,7 +315,8 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
         splitController?.toggleSidebar(sender)
     }
     @objc private func toggleSlides(_ sender: Any?) {
-        guard case .active(let handlers) = lifecycle, !session.isEmpty else { return }
+        guard case .active(let handlers) = lifecycle,
+              resolvedControlPlane.preflight(.toggleSlides(workspaceID: session.outputSourceID)) == nil else { return }
         handlers.toggleSlides()
     }
     @objc private func searchLibrary(_ sender: Any?) {

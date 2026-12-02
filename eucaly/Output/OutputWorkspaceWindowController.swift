@@ -20,6 +20,34 @@ final class OutputWorkspaceWindows: ObservableObject {
     @Published private(set) var controllers: [UUID: OutputWorkspaceControls] = [:]
     var profiles: OutputProfileStore { outputs.profiles }
     let tabBadges: OutputWorkspaceTabBadges
+    lazy var controlPlane: WorkspaceControlPlane = WorkspaceControlPlane(
+        outputs: outputs,
+        badgeProvider: { [weak self] id in
+            self?.tabBadges.badge(for: id) ?? .teal
+        },
+        controlsPreviewState: { [weak self] id in
+            guard let self, let controls = self.controllers[id] else {
+                return .closed
+            }
+            let flow = self.outputs.existingProgram(workspace: id)?.flow
+            let isEditing = controls.commands.isEditingLyrics
+            let editorURL = controls.commands.editingFileURL
+            let isEditorPreview = WorkspaceControlsPreviewState.isEditorPreviewSource(
+                isEditingLyrics: isEditing,
+                editingFileURL: editorURL,
+                previewSource: flow?.previewSource
+            )
+            return WorkspaceControlsPreviewState(
+                isControlsOpen: true,
+                isEditorPreviewSource: isEditorPreview,
+                isEditorPreviewSynced: controls.commands.isEditorPreviewSynced,
+                hasSecurityScopedAccess: controls.commands.hasSecurityScopedAccess
+                    || controls.commands.securityScopedRootURL != nil,
+                securityScopedRootURL: controls.commands.securityScopedRootURL,
+                editorSourceURL: isEditing ? editorURL : nil
+            )
+        }
+    )
     var windows: [UUID: NSWindow] { controllers.compactMapValues(\.window) }
     var activeWorkspaceID: UUID? {
         guard let window = keyWindow() else { return nil }

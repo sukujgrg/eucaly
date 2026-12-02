@@ -413,7 +413,7 @@ final class WorkspaceControlPlaneTests: XCTestCase {
         XCTAssertEqual(session.currentSlideID, slides[3].id)
     }
 
-    func testLoadPreviewToCurrentFollowsOptionAContract() throws {
+    func testLoadPreviewToCurrentFollowsOptionAContract() async throws {
         let f = try Fixture(); defer { f.tearDown() }
         var controlsState = WorkspaceControlsPreviewState.closed
         let plane = f.outputs.makeControlPlane(
@@ -423,20 +423,66 @@ final class WorkspaceControlPlaneTests: XCTestCase {
         let flow = f.outputs.program(f.homeID).flow
         XCTAssertEqual(plane.preflight(.loadPreviewToCurrent(workspaceID: f.homeID)), .previewUnavailable)
 
-        // 1. Admitted in-memory Preview succeeds even when controls are closed.
+        // Canonical WorkspaceControlsPreviewState.isEditorPreviewSource classification rules.
+        let songURL = URL(fileURLWithPath: "/tmp/cp-song.txt").standardizedFileURL
+        let otherTxtURL = URL(fileURLWithPath: "/tmp/cp-other.txt").standardizedFileURL
+        let otherPDFURL = URL(fileURLWithPath: "/tmp/cp-other.pdf").standardizedFileURL
+        XCTAssertTrue(WorkspaceControlsPreviewState.isEditorPreviewSource(
+            isEditingLyrics: true, editingFileURL: songURL, previewSource: .lyrics
+        ))
+        XCTAssertTrue(WorkspaceControlsPreviewState.isEditorPreviewSource(
+            isEditingLyrics: false, editingFileURL: nil, previewSource: .lyrics
+        ))
+        XCTAssertTrue(WorkspaceControlsPreviewState.isEditorPreviewSource(
+            isEditingLyrics: true, editingFileURL: songURL, previewSource: .files([songURL])
+        ))
+        XCTAssertTrue(WorkspaceControlsPreviewState.isEditorPreviewSource(
+            isEditingLyrics: true, editingFileURL: nil, previewSource: PresentationFlowController.PreviewSource.none
+        ))
+        XCTAssertFalse(WorkspaceControlsPreviewState.isEditorPreviewSource(
+            isEditingLyrics: true, editingFileURL: songURL, previewSource: .files([otherPDFURL])
+        ))
+        XCTAssertFalse(WorkspaceControlsPreviewState.isEditorPreviewSource(
+            isEditingLyrics: true, editingFileURL: songURL, previewSource: .files([otherTxtURL])
+        ))
+        XCTAssertFalse(WorkspaceControlsPreviewState.isEditorPreviewSource(
+            isEditingLyrics: true, editingFileURL: songURL, previewSource: .window(1)
+        ))
+        XCTAssertFalse(WorkspaceControlsPreviewState.isEditorPreviewSource(
+            isEditingLyrics: true, editingFileURL: nil, previewSource: .files([otherPDFURL])
+        ))
+        XCTAssertFalse(WorkspaceControlsPreviewState.isEditorPreviewSource(
+            isEditingLyrics: true, editingFileURL: nil, previewSource: .files([otherTxtURL])
+        ))
+        XCTAssertFalse(WorkspaceControlsPreviewState.isEditorPreviewSource(
+            isEditingLyrics: true, editingFileURL: nil, previewSource: .window(1)
+        ))
+        XCTAssertFalse(WorkspaceControlsPreviewState.isEditorPreviewSource(
+            isEditingLyrics: true, editingFileURL: songURL, previewSource: PresentationFlowController.PreviewSource.none
+        ))
+        XCTAssertFalse(WorkspaceControlsPreviewState.isEditorPreviewSource(
+            isEditingLyrics: true, editingFileURL: nil, previewSource: nil
+        ))
+
+        // 1. Admitted in-memory non-editor Preview succeeds even when controls are closed, and clears Preview.
         let slides = LyricsParser.parseDocument("Verse\nAdmitted Preview").slides
         flow.setPreviewSlides(slides)
         XCTAssertNil(plane.preflight(.loadPreviewToCurrent(workspaceID: f.homeID)))
         XCTAssertTrue(plane.execute(.loadPreviewToCurrent(workspaceID: f.homeID)).isExecuted)
         let session = try XCTUnwrap(f.outputs.preparedSession(workspace: f.homeID))
         XCTAssertEqual(session.slides.first?.lines.first?.text, "Admitted Preview")
+        XCTAssertTrue(flow.previewIsEmpty, "Non-editor Load must clear Preview after committing to Current.")
 
         // 2. Editor is preview source + controls closed -> .controlsClosed.
+        let editorSlides = LyricsParser.parseDocument("Verse\nEditor Draft").slides
+        flow.setPreviewSource(.lyrics)
+        flow.setPreviewSlides(editorSlides)
         controlsState = WorkspaceControlsPreviewState(
             isControlsOpen: false,
             isEditorPreviewSource: true,
             isEditorPreviewSynced: true,
-            hasSecurityScopedAccess: false
+            hasSecurityScopedAccess: false,
+            editorSourceURL: songURL
         )
         XCTAssertEqual(plane.preflight(.loadPreviewToCurrent(workspaceID: f.homeID)), .controlsClosed)
 
@@ -445,11 +491,27 @@ final class WorkspaceControlPlaneTests: XCTestCase {
             isControlsOpen: true,
             isEditorPreviewSource: true,
             isEditorPreviewSynced: false,
-            hasSecurityScopedAccess: true
+            hasSecurityScopedAccess: true,
+            editorSourceURL: songURL
         )
         XCTAssertEqual(plane.preflight(.loadPreviewToCurrent(workspaceID: f.homeID)), .editorPreviewOutOfSync)
 
-        // 4. Editor is NOT preview source (even if unsynced) -> allowed!
+        // 4. Editor-backed Load preserves Preview and passes editorSourceURL into Current.
+        controlsState = WorkspaceControlsPreviewState(
+            isControlsOpen: true,
+            isEditorPreviewSource: true,
+            isEditorPreviewSynced: true,
+            hasSecurityScopedAccess: true,
+            editorSourceURL: songURL
+        )
+        XCTAssertTrue(plane.execute(.loadPreviewToCurrent(workspaceID: f.homeID)).isExecuted)
+        XCTAssertEqual(session.slides.first?.lines.first?.text, "Editor Draft")
+        XCTAssertEqual(session.currentLyricsSourceURL, songURL)
+        XCTAssertFalse(flow.previewIsEmpty, "Editor-backed Load must preserve Preview.")
+
+        // 5. Editor is NOT preview source (even if unsynced) -> allowed!
+        flow.setPreviewSource(.none)
+        flow.setPreviewSlides(slides)
         controlsState = WorkspaceControlsPreviewState(
             isControlsOpen: true,
             isEditorPreviewSource: false,
@@ -458,12 +520,12 @@ final class WorkspaceControlPlaneTests: XCTestCase {
         )
         XCTAssertNil(plane.preflight(.loadPreviewToCurrent(workspaceID: f.homeID)))
 
-        // 5. File-backed Preview with controls closed & released security scope -> .controlsClosed.
+        // 6. File-backed Preview with controls closed & released security scope -> .controlsClosed.
         let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("cp-preview-\(UUID()).txt")
-        try "Verse\nFile Preview".write(to: fileURL, atomically: true, encoding: .utf8)
+        try "Verse\nFile Preview\n\nChorus\nSecond Slide".write(to: fileURL, atomically: true, encoding: .utf8)
         defer { try? FileManager.default.removeItem(at: fileURL) }
         flow.setPreviewSource(.file(fileURL))
-        flow.setPreviewSlides(LyricsParser.parseDocument("Verse\nFile Preview").slides)
+        flow.setPreviewSlides(LyricsParser.parseDocument("Verse\nFile Preview\n\nChorus\nSecond Slide").slides)
         controlsState = WorkspaceControlsPreviewState(
             isControlsOpen: false,
             isEditorPreviewSource: false,
@@ -472,16 +534,98 @@ final class WorkspaceControlPlaneTests: XCTestCase {
         )
         XCTAssertEqual(plane.preflight(.loadPreviewToCurrent(workspaceID: f.homeID)), .controlsClosed)
 
-        // 6. With security scope active and live output presenting, Load immediately updates live output!
+        // 7. Active file-removal fence on flow.referencedFileURLs blocks Load until finished.
         controlsState = WorkspaceControlsPreviewState(
             isControlsOpen: true,
             isEditorPreviewSource: false,
             isEditorPreviewSynced: true,
             hasSecurityScopedAccess: true
         )
+        let reservation: OutputCoordinator.FileRemovalReservation
+        switch f.outputs.beginFileRemoval(
+            at: fileURL,
+            requesterWorkspaceID: f.homeID,
+            matchingFile: { $0.standardizedFileURL == fileURL.standardizedFileURL }
+        ) {
+        case .admitted(let token): reservation = token
+        case .blocked(let message): XCTFail(message); return
+        }
+        if case .operationFailed(let message)? = plane.preflight(.loadPreviewToCurrent(workspaceID: f.homeID)) {
+            XCTAssertTrue(message.contains("Trash"))
+        } else {
+            XCTFail("Expected .operationFailed while preview file is fenced for removal.")
+        }
+        XCTAssertTrue(f.outputs.finishFileRemoval(reservation, removed: false))
+
+        // 8. Executing Load cancels pending slide navigation, bumps outputActionClock, updates live output, and clears Preview.
+        session.setSlides(LyricsParser.parseDocument("One\n\nTwo\n\nThree").slides)
         session.showSlides()
+        await drainMainQueue()
+        session.moveSelection(1)
+        let clockBefore = session.outputActionClock.current
+
         XCTAssertTrue(plane.execute(.loadPreviewToCurrent(workspaceID: f.homeID)).isExecuted)
+        XCTAssertGreaterThan(session.outputActionClock.current, clockBefore)
+        XCTAssertTrue(flow.previewIsEmpty)
+        XCTAssertEqual(session.currentSlide?.lines.first?.text, "File Preview")
         XCTAssertEqual(f.outputs.snapshot(for: f.houseID).current.components.first?.text, "File Preview")
+
+        // Draining the previously queued moveSelection(1) must NOT advance the newly loaded Current deck.
+        await drainMainQueue()
+        XCTAssertEqual(session.currentSlide?.lines.first?.text, "File Preview")
+    }
+
+    func testSetMonitorAudioLocallyReportsWriteFailuresAndRecoveryRejections() throws {
+        // 1. Editable store whose edit(_:) fails validation: preflight passes, execute returns .rejected(.operationFailed).
+        let invalidSuite = "WorkspaceControlPlaneMonitorAudioFail.\(UUID())"
+        let invalidDefaults = try XCTUnwrap(UserDefaults(suiteName: invalidSuite))
+        defer { invalidDefaults.removePersistentDomain(forName: invalidSuite) }
+        invalidDefaults.set("unsupported-legacy-layout", forKey: "presentationLyricsLayout")
+        let invalidStore = OutputProfileStore(defaults: invalidDefaults)
+        XCTAssertTrue(invalidStore.isEditable)
+        XCTAssertFalse(invalidStore.document.isValid)
+        let invalidOutputs = OutputCoordinator(
+            profiles: invalidStore,
+            displays: ProjectionDisplayManager(displays: { [] }),
+            network: ControlPlaneNetworkStub(),
+            driverFactory: { FakeOutputDriver() }
+        )
+        defer { invalidOutputs.stopAllOutputs(); invalidStore.flush() }
+        let invalidPlane = invalidOutputs.makeControlPlane()
+
+        XCTAssertTrue(invalidOutputs.setMonitorAudioLocally(true, workspace: OutputWorkspaceRecord.primaryID),
+                      "Same-value monitorAudioLocally must remain a successful no-op.")
+        XCTAssertFalse(invalidOutputs.setMonitorAudioLocally(false, workspace: UUID()),
+                       "Unknown workspace must return false.")
+        XCTAssertFalse(invalidOutputs.setMonitorAudioLocally(false, workspace: OutputWorkspaceRecord.primaryID),
+                       "Failing profiles.edit must return false.")
+        XCTAssertEqual(
+            invalidPlane.execute(.setMonitorAudioLocally(workspaceID: OutputWorkspaceRecord.primaryID, enabled: false)),
+            .rejected(.operationFailed("Local audio monitoring setting could not be saved."))
+        )
+        XCTAssertTrue(invalidOutputs.monitorAudioLocally(workspace: OutputWorkspaceRecord.primaryID))
+
+        // 2. Recovery mode store: both coordinator and control plane reject mutations.
+        let recoverySuite = "WorkspaceControlPlaneMonitorAudioRecovery.\(UUID())"
+        let recoveryDefaults = try XCTUnwrap(UserDefaults(suiteName: recoverySuite))
+        defer { recoveryDefaults.removePersistentDomain(forName: recoverySuite) }
+        recoveryDefaults.set(Data("corrupted".utf8), forKey: OutputProfileStore.key)
+        let recoveryStore = OutputProfileStore(defaults: recoveryDefaults)
+        XCTAssertFalse(recoveryStore.isEditable)
+        let recoveryOutputs = OutputCoordinator(
+            profiles: recoveryStore,
+            displays: ProjectionDisplayManager(displays: { [] }),
+            network: ControlPlaneNetworkStub(),
+            driverFactory: { FakeOutputDriver() }
+        )
+        defer { recoveryOutputs.stopAllOutputs(); recoveryStore.flush() }
+        let recoveryPlane = recoveryOutputs.makeControlPlane()
+
+        XCTAssertFalse(recoveryOutputs.setMonitorAudioLocally(false, workspace: OutputWorkspaceRecord.primaryID))
+        XCTAssertEqual(
+            recoveryPlane.execute(.setMonitorAudioLocally(workspaceID: OutputWorkspaceRecord.primaryID, enabled: false)),
+            .rejected(.recoveryModeActive)
+        )
     }
 
     func testVideoAndBackgroundLayerCommandsAndRejections() throws {

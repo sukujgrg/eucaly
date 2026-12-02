@@ -157,12 +157,52 @@ nonisolated struct WorkspaceControlsPreviewState: Equatable, Sendable {
     let isEditorPreviewSource: Bool
     let isEditorPreviewSynced: Bool
     let hasSecurityScopedAccess: Bool
+    let securityScopedRootURL: URL?
+    let editorSourceURL: URL?
+
+    init(
+        isControlsOpen: Bool,
+        isEditorPreviewSource: Bool,
+        isEditorPreviewSynced: Bool,
+        hasSecurityScopedAccess: Bool,
+        securityScopedRootURL: URL? = nil,
+        editorSourceURL: URL? = nil
+    ) {
+        self.isControlsOpen = isControlsOpen
+        self.isEditorPreviewSource = isEditorPreviewSource
+        self.isEditorPreviewSynced = isEditorPreviewSynced
+        self.hasSecurityScopedAccess = hasSecurityScopedAccess
+        self.securityScopedRootURL = securityScopedRootURL
+        self.editorSourceURL = editorSourceURL
+    }
+
+    nonisolated static func isEditorPreviewSource(
+        isEditingLyrics: Bool,
+        editingFileURL: URL?,
+        previewSource: PresentationFlowController.PreviewSource?
+    ) -> Bool {
+        guard let previewSource else { return false }
+        switch previewSource {
+        case .lyrics:
+            return true
+        case .files(let urls):
+            return isEditingLyrics
+                && urls.count == 1
+                && editingFileURL?.standardizedFileURL == urls[0].standardizedFileURL
+        case .none:
+            return isEditingLyrics && editingFileURL == nil
+        case .window:
+            return false
+        }
+    }
 
     static let closed = Self(
         isControlsOpen: false,
         isEditorPreviewSource: false,
         isEditorPreviewSynced: true,
-        hasSecurityScopedAccess: false
+        hasSecurityScopedAccess: false,
+        securityScopedRootURL: nil,
+        editorSourceURL: nil
     )
 }
 
@@ -607,21 +647,33 @@ final class WorkspaceControlPlane {
                   let document = flow.previewDocument, !document.isEmpty else {
                 return .rejected(.previewUnavailable)
             }
+            let controls = controlsPreviewState?(workspaceID)
+            let isEditorPreview = isEditorPreviewSource(flow: flow, controls: controls)
             let session = outputs.session(workspace: workspaceID)
             session.cancelPendingProjection()
             _ = session.outputActionClock.next()
-            let lyricsURL = flow.previewEditableLyricsURL()
+            let lyricsURL = isEditorPreview
+                ? (controls?.editorSourceURL ?? flow.previewEditableLyricsURL())
+                : flow.previewEditableLyricsURL()
             guard flow.setCurrentDocument(
                 document,
                 in: session,
                 lyricsSourceURL: lyricsURL,
                 preferredSelection: flow.previewSelectionID
             ) else {
-                return .rejected(.operationFailed("Could not load Preview into Current."))
+                return .rejected(.operationFailed("Couldn’t load Preview into Current. One or more files are unavailable."))
             }
-            if session.isPresenting && session.areSlidesVisible {
-                session.requestCurrentProjection()
+            if let controls {
+                session.setCurrentResourceScope(controls.securityScopedRootURL)
             }
+            if !isEditorPreview {
+                let clearedWindowFromPreview = flow.previewContainsCaptureWindow()
+                flow.clearPreviewDocument()
+                if clearedWindowFromPreview {
+                    outputs.releaseUnusedWindowCaptureSelection()
+                }
+            }
+            session.requestCurrentProjection()
             return .executed(snapshot())
 
         case .toggleVideoPlayback(let workspaceID):
@@ -757,7 +809,9 @@ final class WorkspaceControlPlane {
             return .executed(snapshot())
 
         case .setMonitorAudioLocally(let workspaceID, let enabled):
-            outputs.setMonitorAudioLocally(enabled, workspace: workspaceID)
+            guard outputs.setMonitorAudioLocally(enabled, workspace: workspaceID) else {
+                return .rejected(.operationFailed("Local audio monitoring setting could not be saved."))
+            }
             return .executed(snapshot())
 
         case .setGlobalBackgroundAudioDestination(let destinationID):
@@ -826,29 +880,36 @@ final class WorkspaceControlPlane {
         return nil
     }
 
+    private func isEditorPreviewSource(
+        flow: PresentationFlowController?,
+        controls: WorkspaceControlsPreviewState?
+    ) -> Bool {
+        (controls?.isEditorPreviewSource == true) || flow?.previewSource == .lyrics
+    }
+
     private func preflightLoadPreviewToCurrent(_ workspaceID: UUID) -> WorkspaceCommandRejection? {
         guard workspaceExists(workspaceID) else { return .unknownWorkspace(workspaceID) }
         let flow = outputs.existingProgram(workspace: workspaceID)?.flow
         let controls = controlsPreviewState?(workspaceID)
+        let isEditorPreview = isEditorPreviewSource(flow: flow, controls: controls)
 
         // Option A: editor-backed Preview requires open controls and an in-sync preview.
-        if let controls, controls.isEditorPreviewSource {
+        if isEditorPreview, let controls {
             guard controls.isControlsOpen else { return .controlsClosed }
             guard controls.isEditorPreviewSynced else { return .editorPreviewOutOfSync }
-        } else if flow?.previewSource == .lyrics {
-            if let controls {
-                guard controls.isControlsOpen else { return .controlsClosed }
-                guard controls.isEditorPreviewSynced else { return .editorPreviewOutOfSync }
-            }
         }
 
         guard let flow, flow.canLoadPreview, let document = flow.previewDocument, !document.isEmpty else {
             return .previewUnavailable
         }
 
-        var sourceURLs = document.sourceURLs
+        var sourceURLs = Set(flow.referencedFileURLs.map(\.standardizedFileURL))
+        for url in document.sourceURLs { sourceURLs.insert(url.standardizedFileURL) }
         if let lyricsURL = flow.previewEditableLyricsURL() {
-            sourceURLs.append(lyricsURL)
+            sourceURLs.insert(lyricsURL.standardizedFileURL)
+        }
+        if isEditorPreview, let editorURL = controls?.editorSourceURL {
+            sourceURLs.insert(editorURL.standardizedFileURL)
         }
         if !sourceURLs.isEmpty, let controls, !controls.isControlsOpen, !controls.hasSecurityScopedAccess {
             if requireSecurityScopeForFilePreview

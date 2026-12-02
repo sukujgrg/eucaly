@@ -584,20 +584,29 @@ final class AppMenuTests: XCTestCase {
         }
 
         let homeControls = try XCTUnwrap(app.workspaceWindows.controllers[homeID])
+        XCTAssertTrue(app.controlPlane === app.workspaceWindows.controlPlane)
+        XCTAssertTrue(homeControls.commands.controlPlane === app.workspaceWindows.controlPlane)
         let bridge = OutputWorkspaceCloseConfirmation.ConfirmationView(frame: .zero)
         homeControls.commands.closeConfirmation = bridge
 
         let flow = try XCTUnwrap(hub.outputs.existingProgram(workspace: homeID)?.flow)
         let savedURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("control-plane-editor-\(UUID().uuidString).txt")
+        let otherPDFURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("control-plane-other-\(UUID().uuidString).pdf")
         try "Verse 1\nSaved lyrics".write(to: savedURL, atomically: true, encoding: .utf8)
-        defer { try? FileManager.default.removeItem(at: savedURL) }
+        try writePDF(to: otherPDFURL, pageCount: 2)
+        defer {
+            try? FileManager.default.removeItem(at: savedURL)
+            try? FileManager.default.removeItem(at: otherPDFURL)
+        }
 
         // 1. Saved-file editor: previewSource == .files([savedURL]), editingFileURL == savedURL, isEditingLyrics == true.
         bridge.editorFileURL = { savedURL }
         bridge.editingLyrics = { true }
         bridge.editorPreviewSynced = { false }
         bridge.securityScopedAccess = { true }
+        bridge.securityScopedRoot = { savedURL.deletingLastPathComponent() }
         flow.previewSource = .files([savedURL])
         flow.setPreviewSlides(LyricsParser.parseDocument("Verse 1\nSaved lyrics").slides)
 
@@ -610,19 +619,41 @@ final class AppMenuTests: XCTestCase {
         XCTAssertTrue(app.controlPlane.execute(.loadPreviewToCurrent(workspaceID: homeID)).isExecuted)
         XCTAssertEqual(hub.session.slideCount, 1)
         XCTAssertEqual(hub.session.currentSlide?.title, "Verse 1")
+        XCTAssertNotNil(flow.previewDocument, "Editor-backed load must preserve Preview")
 
-        // Parking the workspace switches the shared window to Peer (controls.window == nil, controls still retained).
+        // 2. An open unsynced lyrics editor on savedURL must NOT block loading a non-matching PDF Preview.
+        bridge.editorPreviewSynced = { false }
+        flow.previewSource = .files([otherPDFURL])
+        flow.setPreviewPDFSource(PDFSlideSource(url: otherPDFURL, pageCount: 2))
+        XCTAssertNil(app.controlPlane.preflight(.loadPreviewToCurrent(workspaceID: homeID)))
+        XCTAssertTrue(app.controlPlane.execute(.loadPreviewToCurrent(workspaceID: homeID)).isExecuted)
+        XCTAssertEqual(hub.session.slideCount, 2)
+        XCTAssertNil(flow.previewDocument, "Non-editor load must clear Preview")
+
+        // 3. Parked workspace (controllers[homeID] retained, window == nil) remains open for Option A.
+        bridge.editorFileURL = { savedURL }
+        bridge.editingLyrics = { true }
+        bridge.editorPreviewSynced = { true }
+        flow.previewSource = .files([savedURL])
+        flow.setPreviewSlides(LyricsParser.parseDocument("Verse 2\nParked lyrics").slides)
+
         _ = try XCTUnwrap(app.workspaceWindows.open(peerID, from: homeID))
         XCTAssertNotNil(app.workspaceWindows.controllers[homeID])
         XCTAssertNil(app.workspaceWindows.controllers[homeID]?.window)
-        XCTAssertEqual(app.controlPlane.preflight(.loadPreviewToCurrent(workspaceID: homeID)), .controlsClosed)
-        XCTAssertEqual(app.controlPlane.execute(.loadPreviewToCurrent(workspaceID: homeID)), .rejected(.controlsClosed))
+        XCTAssertNil(app.controlPlane.preflight(.loadPreviewToCurrent(workspaceID: homeID)))
+        XCTAssertTrue(app.controlPlane.execute(.loadPreviewToCurrent(workspaceID: homeID)).isExecuted)
+        XCTAssertEqual(hub.session.currentSlide?.title, "Verse 2")
+        XCTAssertNotNil(flow.previewDocument, "Parked editor-backed load must preserve Preview")
+
+        bridge.editorPreviewSynced = { false }
+        XCTAssertEqual(app.controlPlane.preflight(.loadPreviewToCurrent(workspaceID: homeID)), .editorPreviewOutOfSync)
+        XCTAssertEqual(app.controlPlane.execute(.loadPreviewToCurrent(workspaceID: homeID)), .rejected(.editorPreviewOutOfSync))
 
         // Re-open Home controls in the window.
         _ = try XCTUnwrap(app.workspaceWindows.open(homeID, from: peerID))
         XCTAssertNotNil(app.workspaceWindows.controllers[homeID]?.window)
 
-        // 2. Unsaved New Lyrics draft: previewSource == .lyrics, editingFileURL == nil, isEditingLyrics == true.
+        // 4. Unsaved New Lyrics draft: previewSource == .lyrics, editingFileURL == nil, isEditingLyrics == true.
         bridge.editorFileURL = { nil }
         bridge.editingLyrics = { true }
         bridge.editorPreviewSynced = { false }
@@ -632,18 +663,26 @@ final class AppMenuTests: XCTestCase {
 
         XCTAssertEqual(app.controlPlane.preflight(.loadPreviewToCurrent(workspaceID: homeID)), .editorPreviewOutOfSync)
         XCTAssertEqual(app.controlPlane.execute(.loadPreviewToCurrent(workspaceID: homeID)), .rejected(.editorPreviewOutOfSync))
-        XCTAssertEqual(hub.session.currentSlide?.title, "Verse 1", "Unsynced draft must not overwrite Current")
+        XCTAssertEqual(hub.session.currentSlide?.title, "Verse 2", "Unsynced draft must not overwrite Current")
 
         bridge.editorPreviewSynced = { true }
         XCTAssertNil(app.controlPlane.preflight(.loadPreviewToCurrent(workspaceID: homeID)))
         XCTAssertTrue(app.controlPlane.execute(.loadPreviewToCurrent(workspaceID: homeID)).isExecuted)
         XCTAssertEqual(hub.session.currentSlide?.title, "Chorus")
+        XCTAssertNotNil(flow.previewDocument)
 
-        // Retiring the confirmation view resets preview-state closures to safe defaults without retaining ContentView state.
+        // 5. Retiring the confirmation view resets preview-state closures (including securityScopedRootURL) to safe defaults.
         bridge.retire()
         XCTAssertFalse(homeControls.commands.isEditingLyrics)
         XCTAssertTrue(homeControls.commands.isEditorPreviewSynced)
         XCTAssertFalse(homeControls.commands.hasSecurityScopedAccess)
+        XCTAssertNil(homeControls.commands.securityScopedRootURL)
+
+        // 6. Closed controls (controllers[homeID] == nil) with .lyrics Preview returns .controlsClosed.
+        window.close()
+        XCTAssertNil(app.workspaceWindows.controllers[homeID])
+        XCTAssertEqual(app.controlPlane.preflight(.loadPreviewToCurrent(workspaceID: homeID)), .controlsClosed)
+        XCTAssertEqual(app.controlPlane.execute(.loadPreviewToCurrent(workspaceID: homeID)), .rejected(.controlsClosed))
     }
 
     private func descendants(_ menu: NSMenu) -> [NSMenuItem] {

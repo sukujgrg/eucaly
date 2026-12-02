@@ -221,6 +221,7 @@ public struct ContentView: View {
                                                  isEditingLyrics: { hasActiveEditorPane },
                                                  isEditorPreviewSynced: { lyricsEditor.isPreviewSynchronized },
                                                  hasSecurityScopedAccess: { libraryProjection.rootAccess != nil },
+                                                 securityScopedRootURL: { securityScopedRoot },
                                                  didRemoveFile: handleRemovedLibraryFile)
                     .frame(width: 0, height: 0)
             )
@@ -237,6 +238,7 @@ public struct ContentView: View {
             toggleSlides: toggleSlidesFromUI, searchLibrary: presentLibrarySearch,
             manageOutputs: showOutputSettings,
             manageProfiles: showProfileSettings,
+            controlPlane: workspaceCommands.controlPlane,
             detail: detailPane.safeAreaInset(edge: .top, spacing: 0) { workspaceNotices })
     }
 
@@ -701,50 +703,64 @@ public struct ContentView: View {
         flow.selectCurrentSlide(slideID, in: session)
     }
 
-    private func handleLoadPreviewToCurrent() {
-        guard canLoadPreviewToCurrent else { return }
-        guard flow.referencedFileURLs.allSatisfy({ permitFileUse($0) }),
-              permitFileUse(lyricsEditor.isEditing ? lyricsEditor.sourceURL : nil) else { return }
+    private var controlPlane: WorkspaceControlPlane {
+        if let hosted = workspaceCommands.controlPlane {
+            return hosted
+        }
+        let isEditing = hasActiveEditorPane
+        let editorURL = lyricsEditor.isEditing ? lyricsEditor.sourceURL : nil
+        let isEditorPreview = WorkspaceControlsPreviewState.isEditorPreviewSource(
+            isEditingLyrics: isEditing,
+            editingFileURL: editorURL,
+            previewSource: flow.previewSource
+        )
+        let previewState = WorkspaceControlsPreviewState(
+            isControlsOpen: true,
+            isEditorPreviewSource: isEditorPreview,
+            isEditorPreviewSynced: lyricsEditor.isPreviewSynchronized,
+            hasSecurityScopedAccess: libraryProjection.rootAccess != nil || securityScopedRoot != nil,
+            securityScopedRootURL: securityScopedRoot,
+            editorSourceURL: isEditing ? editorURL : nil
+        )
+        return WorkspaceControlPlane(
+            outputs: session.outputCoordinator,
+            controlsPreviewState: { id in
+                id == session.outputSourceID ? previewState : .closed
+            }
+        )
+    }
 
-        if lyricsEditor.isEditing {
-            guard let document = flow.previewDocument else { return }
-            guard commitCurrentDocument(
-                document,
-                lyricsSourceURL: lyricsEditor.sourceURL,
-                preferredSelection: flow.previewSelectionID
-            ) else { return }
-            session.setCurrentResourceScope(securityScopedRoot)
+    private func handleLoadPreviewToCurrent() {
+        let wasEditorPreview = WorkspaceControlsPreviewState.isEditorPreviewSource(
+            isEditingLyrics: hasActiveEditorPane,
+            editingFileURL: lyricsEditor.isEditing ? lyricsEditor.sourceURL : nil,
+            previewSource: flow.previewSource
+        )
+        switch controlPlane.execute(.loadPreviewToCurrent(workspaceID: session.outputSourceID)) {
+        case .rejected(.operationFailed(let message)):
+            newFileWarning = message
+            return
+        case .rejected:
+            return
+        case .executed:
+            if !wasEditorPreview {
+                lyricsEditor.invalidatePreview()
+                isEditorPreviewAreaCollapsed = true
+            }
             flow.isCurrentCollapsed = false
             focusedDetailTarget = .currentThumbnails
-            session.requestCurrentProjection()
-            return
         }
-
-        guard let document = flow.previewDocument, !document.isEmpty else { return }
-        guard commitCurrentDocument(
-            document,
-            lyricsSourceURL: previewLyricsSourceURL(),
-            preferredSelection: flow.previewSelectionID
-        ) else {
-            newFileWarning = "Couldn’t load Preview into Current. One or more files are unavailable."
-            return
-        }
-        session.setCurrentResourceScope(securityScopedRoot)
-        clearPreviewDocument()
-        flow.isCurrentCollapsed = false
-        isEditorPreviewAreaCollapsed = true
-        focusedDetailTarget = .currentThumbnails
-        session.requestCurrentProjection()
     }
 
     private var canLoadPreviewToCurrent: Bool {
         // Track admission transitions without depending on unpublished draft text.
         _ = lyricsEditor.previewAdmissionGeneration
-        guard flow.canLoadPreview else { return false }
-        if lyricsEditor.isEditing {
-            return lyricsEditor.isPreviewSynchronized
+        switch controlPlane.preflight(.loadPreviewToCurrent(workspaceID: session.outputSourceID)) {
+        case nil, .operationFailed:
+            return flow.canLoadPreview
+        default:
+            return false
         }
-        return true
     }
 
     private var loadToCurrentHelp: String {
@@ -763,7 +779,13 @@ public struct ContentView: View {
         return "Load Preview into Current."
     }
 
-    private func toggleSlidesFromUI() { flow.toggleSlidesVisibility(in: session) }
+    private func toggleSlidesFromUI() {
+        let wasPresenting = session.isPresenting
+        _ = controlPlane.execute(.toggleSlides(workspaceID: session.outputSourceID))
+        if !wasPresenting && session.isPresenting {
+            flow.isCurrentCollapsed = false
+        }
+    }
 
     private func updateLyricsProjectionSize() {
         let size = session.outputCoordinator.thumbnailGeometry(workspace: session.outputSourceID)
