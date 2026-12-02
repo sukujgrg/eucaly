@@ -198,6 +198,148 @@ final class PDFThumbnailCoordinatorTests: XCTestCase {
         XCTAssertEqual(revision.modificationDate, filesystemDate)
     }
 
+    func testCoalescedCancellationKeepsSharedRenderAliveForRemainingWaiter() async throws {
+        let directoryURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("eucaly-pdf-coalesce-keep-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directoryURL) }
+
+        let pdfURL = directoryURL.appendingPathComponent("shared.pdf")
+        try writePDF(to: pdfURL, label: "A")
+
+        let renderStarted = expectation(description: "Shared PDF render started")
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+        let renderCount = AtomicCounter()
+        let cancelCount = AtomicCounter()
+
+        let coordinator = PDFThumbnailCoordinator(
+            beforeRender: { _, _ in
+                renderCount.increment()
+                renderStarted.fulfill()
+                _ = gate.wait(timeout: .now() + 5)
+            },
+            onCancel: { _, _ in
+                cancelCount.increment()
+            }
+        )
+
+        let size = CGSize(width: 80, height: 60)
+        let firstCaller = Task {
+            await coordinator.thumbnail(for: pdfURL, pageIndex: 0, size: size)
+        }
+        await fulfillment(of: [renderStarted], timeout: 3)
+
+        let secondCaller = Task {
+            await coordinator.thumbnail(for: pdfURL, pageIndex: 0, size: size)
+        }
+        let deadline = ProcessInfo.processInfo.systemUptime + 3
+        while await coordinator.inFlightWaiterCountForTests() < 2 {
+            guard ProcessInfo.processInfo.systemUptime < deadline else {
+                return XCTFail("Second caller did not coalesce onto in-flight request")
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+
+        // Cancelling the first waiter returns .busy promptly without cancelling the operation for the second waiter.
+        firstCaller.cancel()
+        let firstOutcome = await firstCaller.value
+        guard case .busy = firstOutcome else {
+            return XCTFail("Expected cancelled caller to return .busy, got \(firstOutcome)")
+        }
+
+        while await coordinator.inFlightWaiterCountForTests() != 1 {
+            guard ProcessInfo.processInfo.systemUptime < deadline else {
+                return XCTFail("Cancelled waiter was not removed from in-flight request")
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(cancelCount.value, 0, "Underlying PDF operation must not cancel while another waiter remains.")
+        let activeRequestCount = await coordinator.inFlightRequestCountForTests()
+        XCTAssertEqual(activeRequestCount, 1)
+
+        gate.signal()
+        let secondOutcome = await secondCaller.value
+        guard case .rendered(_, let pngData, _) = secondOutcome else {
+            return XCTFail("Remaining waiter must still receive rendered thumbnail, got \(secondOutcome)")
+        }
+        XCTAssertFalse(pngData.isEmpty)
+        XCTAssertEqual(renderCount.value, 1, "Coalesced callers must share a single render operation.")
+        XCTAssertEqual(cancelCount.value, 0)
+        let remainingRequestCount = await coordinator.inFlightRequestCountForTests()
+        XCTAssertEqual(remainingRequestCount, 0)
+    }
+
+    func testCancellingAllCoalescedWaitersCancelsOperationAndAllowsFreshRetry() async throws {
+        let directoryURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("eucaly-pdf-coalesce-cancel-all-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directoryURL) }
+
+        let pdfURL = directoryURL.appendingPathComponent("cancel-all.pdf")
+        try writePDF(to: pdfURL, label: "B")
+
+        let renderStarted = expectation(description: "Coalesced render started")
+        let operationCancelled = expectation(description: "Operation cancelled when last waiter cancelled")
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+        let renderCount = AtomicCounter()
+        let cancelCount = AtomicCounter()
+
+        let coordinator = PDFThumbnailCoordinator(
+            beforeRender: { _, _ in
+                let count = renderCount.increment()
+                if count == 1 {
+                    renderStarted.fulfill()
+                    _ = gate.wait(timeout: .now() + 5)
+                }
+            },
+            onCancel: { _, _ in
+                cancelCount.increment()
+                operationCancelled.fulfill()
+            }
+        )
+
+        let size = CGSize(width: 80, height: 60)
+        let firstCaller = Task {
+            await coordinator.thumbnail(for: pdfURL, pageIndex: 0, size: size)
+        }
+        await fulfillment(of: [renderStarted], timeout: 3)
+
+        let secondCaller = Task {
+            await coordinator.thumbnail(for: pdfURL, pageIndex: 0, size: size)
+        }
+        let deadline = ProcessInfo.processInfo.systemUptime + 3
+        while await coordinator.inFlightWaiterCountForTests() < 2 {
+            guard ProcessInfo.processInfo.systemUptime < deadline else {
+                return XCTFail("Second caller did not join in-flight request")
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+
+        firstCaller.cancel()
+        secondCaller.cancel()
+        let firstOutcome = await firstCaller.value
+        let secondOutcome = await secondCaller.value
+        guard case .busy = firstOutcome, case .busy = secondOutcome else {
+            return XCTFail("Cancelled coalesced callers must return .busy")
+        }
+
+        await fulfillment(of: [operationCancelled], timeout: 3)
+        XCTAssertEqual(cancelCount.value, 1, "Cancelling all waiters must cancel the underlying operation once.")
+        let postCancelRequestCount = await coordinator.inFlightRequestCountForTests()
+        XCTAssertEqual(postCancelRequestCount, 0)
+
+        // Release the cancelled worker and verify a fresh request succeeds cleanly.
+        gate.signal()
+        let retryOutcome = await coordinator.thumbnail(for: pdfURL, pageIndex: 0, size: size)
+        guard case .rendered(_, let pngData, _) = retryOutcome else {
+            return XCTFail("A fresh request after full cancellation must render cleanly, got \(retryOutcome)")
+        }
+        XCTAssertFalse(pngData.isEmpty)
+        XCTAssertEqual(renderCount.value, 2)
+    }
+
     @MainActor
     func testPDFThumbnailViewFailureClearsStaleImagePreservesResizeAndRecoversOnReload() async throws {
         let directoryURL = FileManager.default.temporaryDirectory
@@ -453,5 +595,20 @@ private struct PDFThumbnailHostView: View {
     var body: some View {
         PDFThumbnailView(url: model.url, pageIndex: model.pageIndex, size: model.size)
             .environment(\.accessibilityEnabled, true)
+    }
+}
+
+nonisolated private final class AtomicCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage = 0
+
+    var value: Int { lock.withLock { storage } }
+
+    @discardableResult
+    func increment() -> Int {
+        lock.withLock {
+            storage += 1
+            return storage
+        }
     }
 }

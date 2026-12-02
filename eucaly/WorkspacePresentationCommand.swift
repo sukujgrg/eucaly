@@ -36,29 +36,40 @@ enum WorkspacePresentationCommand: CaseIterable {
         return projection.outputCoordinator
     }
 
-    func isEnabled(in window: NSWindow?, outputs: OutputCoordinator) -> Bool {
-        guard Self.coordinator(in: window) === outputs else { return false }
+    func controlPlaneCommand(for workspaceID: UUID) -> WorkspaceCommand {
         switch self {
-        case .toggleSlides: return outputs.commandSession(for: window)?.isEmpty == false
-        case .stopOutputs: return outputs.commandWorkspaceID(for: window) != nil
+        case .toggleSlides: return .toggleSlides(workspaceID: workspaceID)
+        case .stopOutputs: return .stop(workspaceID: workspaceID)
         }
     }
 
-    func perform(in window: NSWindow?, outputs: OutputCoordinator) {
-        guard isEnabled(in: window, outputs: outputs) else { return }
+    func isEnabled(in window: NSWindow?, outputs: OutputCoordinator, controlPlane: WorkspaceControlPlane? = nil) -> Bool {
+        guard Self.coordinator(in: window) === outputs,
+              let workspaceID = outputs.commandWorkspaceID(for: window) else { return false }
+        let plane = controlPlane ?? WorkspaceControlPlane(outputs: outputs)
+        return plane.preflight(controlPlaneCommand(for: workspaceID)) == nil
+    }
+
+    func perform(in window: NSWindow?, outputs: OutputCoordinator, controlPlane: WorkspaceControlPlane? = nil) {
+        guard Self.coordinator(in: window) === outputs,
+              let workspaceID = outputs.commandWorkspaceID(for: window) else { return }
+        let plane = controlPlane ?? WorkspaceControlPlane(outputs: outputs)
+        let command = controlPlaneCommand(for: workspaceID)
+        guard plane.preflight(command) == nil else { return }
         // A held Return must not repeatedly show and hide the program. A menu
         // click still works regardless of the previous keyboard event.
         if let event = NSApp.currentEvent, Self.matching(event) == self, event.isARepeat { return }
-        switch self {
-        case .toggleSlides: outputs.commandSession(for: window)?.toggleSlidesVisibility()
-        case .stopOutputs:
-            if let owner = outputs.commandWorkspaceID(for: window) { outputs.stop(workspace: owner) }
-        }
+        _ = plane.execute(command)
     }
 
     static func handleKeyEquivalent(_ event: NSEvent, in window: NSWindow) -> Bool {
         guard let command = matching(event), let outputs = coordinator(in: window) else { return false }
-        if !event.isARepeat { command.perform(in: window, outputs: outputs) }
+        let controlPlane: WorkspaceControlPlane? = if let app = NSApp.delegate as? AppDelegate, app.outputs === outputs {
+            app.controlPlane
+        } else {
+            nil
+        }
+        if !event.isARepeat { command.perform(in: window, outputs: outputs, controlPlane: controlPlane) }
         // Consume recognized but disabled commands too: an empty Current must
         // never let Command-Return fall through to Search's Preview default.
         return true

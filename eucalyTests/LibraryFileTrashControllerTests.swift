@@ -128,6 +128,60 @@ final class LibraryFileTrashControllerTests: XCTestCase {
         XCTAssertEqual(fixture.workspace.completions.map(\.removed), [true, true])
         XCTAssertTrue(fixture.errors.isEmpty)
     }
+
+    func testCancelDuringAlertCreationPreventsSheetPresentationAndLeavesControllerReusable() async throws {
+        let fixture = try TrashControllerFixture()
+        defer { fixture.close() }
+        var shouldCancelDuringAlertCreation = true
+        var sheetPresentations = 0
+        weak var controllerRef: LibraryFileTrashController?
+        let controller = LibraryFileTrashController(
+            service: fixture.service(),
+            makeAlert: {
+                if shouldCancelDuringAlertCreation {
+                    shouldCancelDuringAlertCreation = false
+                    controllerRef?.cancel()
+                }
+                return NSAlert()
+            },
+            beginSheet: { _, _, completion in
+                sheetPresentations += 1
+                completion(.alertFirstButtonReturn)
+            }
+        )
+        controllerRef = controller
+
+        let cancelledTask = try XCTUnwrap(fixture.present(controller))
+        await cancelledTask.value
+        XCTAssertEqual(sheetPresentations, 0)
+        XCTAssertEqual(fixture.workspace.admissions, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.file.path))
+
+        let retryTask = try XCTUnwrap(fixture.present(controller))
+        await retryTask.value
+        XCTAssertEqual(sheetPresentations, 1)
+        XCTAssertEqual(fixture.workspace.completions.map(\.removed), [true])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.file.path))
+    }
+
+    func testDuplicateConfirmationReplyResumesOnceAndReleasesReservation() async throws {
+        let fixture = try TrashControllerFixture()
+        defer { fixture.close() }
+        let controller = LibraryFileTrashController(
+            service: fixture.service(),
+            beginSheet: { _, _, completion in
+                completion(.alertFirstButtonReturn)
+                completion(.alertSecondButtonReturn)
+            }
+        )
+
+        let task = try XCTUnwrap(fixture.present(controller))
+        await task.value
+        XCTAssertEqual(fixture.workspace.admissions, 1)
+        XCTAssertEqual(fixture.workspace.completions.map(\.removed), [true])
+        XCTAssertNil(fixture.workspace.active)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.file.path))
+    }
 }
 
 @MainActor

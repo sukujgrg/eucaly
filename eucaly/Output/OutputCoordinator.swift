@@ -37,20 +37,88 @@ final class OutputCoordinator: ObservableObject {
         case deferred(UUID)
         case removed
     }
-    /// A request retains its own successful-removal fences only until its
-    /// asynchronous completion or cancellation releases the returned guard.
-    private final class FileAcquisitionTicket {
-        let knownURL: URL?
-        var completedRemovals: [(URL) -> Bool] = []
-        init(knownURL: URL?) { self.knownURL = knownURL }
-    }
-    private final class WeakFileAcquisitionTicket {
-        weak var value: FileAcquisitionTicket?
-        init(_ value: FileAcquisitionTicket) { self.value = value }
-    }
-    private struct PendingFileRemoval {
-        let reservation: FileRemovalReservation
-        let matches: (URL) -> Bool
+    @MainActor
+    private final class FileRemovalFence {
+        private enum State {
+            case idle
+            case removing(reservation: FileRemovalReservation, matches: (URL) -> Bool)
+        }
+
+        /// A request retains its own successful-removal fences only until its
+        /// asynchronous completion or cancellation releases the returned guard.
+        private final class Ticket {
+            let knownURL: URL?
+            var completedRemovals: [(URL) -> Bool] = []
+            init(knownURL: URL?) { self.knownURL = knownURL }
+        }
+
+        private final class WeakTicket {
+            weak var value: Ticket?
+            init(_ value: Ticket) { self.value = value }
+        }
+
+        private var state: State = .idle
+        private var tickets: [WeakTicket] = []
+
+        var isRemoving: Bool {
+            if case .removing = state { return true }
+            return false
+        }
+
+        var referencedFileURLs: Set<URL> {
+            var urls: Set<URL> = []
+            for ticket in tickets.compactMap(\.value) {
+                if let url = ticket.knownURL { urls.insert(url) }
+            }
+            return urls
+        }
+
+        func admissionProblem(for url: URL) -> String? {
+            guard case .removing(_, let matches) = state, matches(url) else { return nil }
+            return "This file is being moved to the Trash. Wait for that operation to finish."
+        }
+
+        func begin(at url: URL, requesterWorkspaceID: UUID, matches: @escaping (URL) -> Bool) -> FileRemovalReservation? {
+            guard case .idle = state else { return nil }
+            let reservation = FileRemovalReservation(id: UUID(), requesterWorkspaceID: requesterWorkspaceID, url: url)
+            state = .removing(reservation: reservation, matches: matches)
+            return reservation
+        }
+
+        func finish(_ reservation: FileRemovalReservation, removed: Bool, resultingURL: URL?) -> ((URL) -> Bool)? {
+            guard case .removing(let active, let sourceMatches) = state, active == reservation else { return nil }
+            let trashURL = resultingURL?.standardizedFileURL
+            let completedMatches: (URL) -> Bool = { url in
+                sourceMatches(url) || trashURL.map { $0 == url.standardizedFileURL } == true
+            }
+            tickets.removeAll { $0.value == nil }
+            if removed {
+                // Publish to every still-pending request before reopening admission.
+                // Newly created requests afterward inherit no removal history.
+                for ticket in tickets.compactMap(\.value) {
+                    ticket.completedRemovals.append(completedMatches)
+                }
+            }
+            state = .idle
+            return completedMatches
+        }
+
+        func makeAcquisitionGuard(for knownURL: URL? = nil) -> (URL) -> FileAcquisitionAdmission {
+            tickets.removeAll { $0.value == nil }
+            let ticket = Ticket(knownURL: knownURL?.standardizedFileURL)
+            tickets.append(WeakTicket(ticket))
+            return { [weak self, ticket] url in
+                guard let self else { return .removed }
+                if ticket.completedRemovals.contains(where: { matches in
+                    matches(url) || ticket.knownURL.map(matches) == true
+                }) { return .removed }
+                guard case .removing(let reservation, let matches) = self.state else { return .allowed }
+                if ticket.knownURL == nil || matches(url) || ticket.knownURL.map(matches) == true {
+                    return .deferred(reservation.id)
+                }
+                return .allowed
+            }
+        }
     }
     struct FileRemovalOutcome: Equatable {
         let finished: Bool
@@ -215,8 +283,7 @@ final class OutputCoordinator: ObservableObject {
     private var dismissedNetworkPerformance: Set<UUID> = []
     private var dismissedNetworkFailures: [UUID: String] = [:]
     private var workspaceIssues: [UUID: WorkspaceIssue] = [:]
-    private var pendingFileRemoval: PendingFileRemoval?
-    private var fileAcquisitionTickets: [WeakFileAcquisitionTicket] = []
+    private let fileRemovalFence = FileRemovalFence()
     private enum IssueReason: Equatable { case presentation, contentAdmission, outputAction(UUID), background, assignment(UUID, ProjectionMonitorTarget), disconnected, transfer, capture, fileAction, appearanceEdit, backgroundAudioEdit }
     @Published private(set) var focusedWorkspaceID: UUID?
     @Published private(set) var revision: UInt64 = 0
@@ -306,7 +373,27 @@ final class OutputCoordinator: ObservableObject {
     }
     func program(_ id: UUID) -> OutputWorkspaceProgram {
         if let value = programs[id] { return value }
+        objectWillChange.send()
         let value = OutputWorkspaceProgram(id: id); programs[id] = value; return value
+    }
+    /// Passive lookup: never instantiates a program, session, or standby output.
+    func existingProgram(workspace id: UUID) -> OutputWorkspaceProgram? { programs[id] }
+    func programPhase(workspace id: UUID) -> WorkspaceProgramPhase { programs[id]?.phase ?? .stopped }
+    func isDestinationStopping(_ id: UUID) -> Bool {
+        if case .stopping = network.state(id) { return true }
+        return false
+    }
+    func makeControlPlane(
+        badgeProvider: (@MainActor (UUID) -> OutputWorkspaceTabBadge)? = nil,
+        controlsPreviewState: (@MainActor (UUID) -> WorkspaceControlsPreviewState)? = nil,
+        requireSecurityScopeForFilePreview: Bool = false
+    ) -> WorkspaceControlPlane {
+        WorkspaceControlPlane(
+            outputs: self,
+            badgeProvider: badgeProvider,
+            controlsPreviewState: controlsPreviewState,
+            requireSecurityScopeForFilePreview: requireSecurityScopeForFilePreview
+        )
     }
     func session(workspace id: UUID) -> PresentationSession {
         if let value = programs[id]?.session { return value }
@@ -318,10 +405,7 @@ final class OutputCoordinator: ObservableObject {
     /// resolve aliases off-main; asking about a file must never prepare controls,
     /// sessions, media or output destinations.
     var referencedFileURLs: Set<URL> {
-        var urls: Set<URL> = []
-        for ticket in fileAcquisitionTickets.compactMap(\.value) {
-            if let url = ticket.knownURL { urls.insert(url) }
-        }
+        var urls = fileRemovalFence.referencedFileURLs
         for state in programs.values {
             urls.formUnion(state.flow.referencedFileURLs)
             urls.formUnion(acceptedFileURLs(in: state))
@@ -336,7 +420,7 @@ final class OutputCoordinator: ObservableObject {
     /// Preview is removable, but Current, accepted output and selected/retained
     /// backgrounds remain protected even when controls or outputs are closed.
     func fileRemovalProblem(matchingFile matches: (URL) -> Bool) -> String? {
-        if pendingFileRemoval != nil { return "Another file is being moved to the Trash. Wait for it to finish." }
+        if fileRemovalFence.isRemoving { return "Another file is being moved to the Trash. Wait for it to finish." }
         for record in profiles.document.workspaces {
             guard let state = programs[record.id] else { continue }
             if let session = state.session, currentFileURLs(in: session).contains(where: matches) {
@@ -368,34 +452,21 @@ final class OutputCoordinator: ObservableObject {
             return .blocked("This workspace is no longer available.")
         }
         if let problem = fileRemovalProblem(matchingFile: matches) { return .blocked(problem) }
-        let reservation = FileRemovalReservation(id: UUID(), requesterWorkspaceID: requesterWorkspaceID, url: url)
-        pendingFileRemoval = .init(reservation: reservation, matches: matches)
+        guard let reservation = fileRemovalFence.begin(at: url, requesterWorkspaceID: requesterWorkspaceID, matches: matches) else {
+            return .blocked("Another file is being moved to the Trash. Wait for it to finish.")
+        }
         return .admitted(reservation)
     }
     /// Acceptance is fenced throughout the native operation, including while
     /// its requesting controls close or its workspace is deleted.
     func fileAdmissionProblem(for url: URL) -> String? {
-        guard pendingFileRemoval?.matches(url) == true else { return nil }
-        return "This file is being moved to the Trash. Wait for that operation to finish."
+        fileRemovalFence.admissionProblem(for: url)
     }
     /// Create before awaiting bookmark creation/resolution. Unknown sources
     /// defer during an active removal: their resolved path may already be the
     /// eventual Trash path, which is unavailable until that operation finishes.
     func makeFileAcquisitionGuard(for knownURL: URL? = nil) -> (URL) -> FileAcquisitionAdmission {
-        fileAcquisitionTickets.removeAll { $0.value == nil }
-        let ticket = FileAcquisitionTicket(knownURL: knownURL?.standardizedFileURL)
-        fileAcquisitionTickets.append(WeakFileAcquisitionTicket(ticket))
-        return { [weak self, ticket] url in
-            guard let self else { return .removed }
-            if ticket.completedRemovals.contains(where: { matches in
-                matches(url) || ticket.knownURL.map(matches) == true
-            }) { return .removed }
-            guard let pending = self.pendingFileRemoval else { return .allowed }
-            if ticket.knownURL == nil || pending.matches(url) || ticket.knownURL.map(pending.matches) == true {
-                return .deferred(pending.reservation.id)
-            }
-            return .allowed
-        }
+        fileRemovalFence.makeAcquisitionGuard(for: knownURL)
     }
     func reportFileActionIssue(_ message: String, workspace: UUID) {
         guard profiles.document.workspaces.contains(where: { $0.id == workspace }) else { return }
@@ -416,23 +487,9 @@ final class OutputCoordinator: ObservableObject {
         completeFileRemoval(reservation, removed: removed, resultingURL: resultingURL).finished
     }
     func completeFileRemoval(_ reservation: FileRemovalReservation, removed: Bool, resultingURL: URL? = nil) -> FileRemovalOutcome {
-        guard let pending = pendingFileRemoval, pending.reservation == reservation else {
+        guard let completedMatches = fileRemovalFence.finish(reservation, removed: removed, resultingURL: resultingURL) else {
             return FileRemovalOutcome(finished: false, remainingPendingPreviewURLsByWorkspace: [:])
         }
-        let sourceMatches = pending.matches
-        let trashURL = resultingURL?.standardizedFileURL
-        let completedMatches: (URL) -> Bool = { url in
-            sourceMatches(url) || trashURL.map { $0 == url.standardizedFileURL } == true
-        }
-        fileAcquisitionTickets.removeAll { $0.value == nil }
-        if removed {
-            // Publish to every still-pending request before reopening admission.
-            // Newly created requests afterward inherit no removal history.
-            for ticket in fileAcquisitionTickets.compactMap(\.value) {
-                ticket.completedRemovals.append(completedMatches)
-            }
-        }
-        pendingFileRemoval = nil
         var remainingPendingByWorkspace: [UUID: [URL]] = [:]
         for state in Array(programs.values) {
             if removed {
@@ -542,6 +599,7 @@ final class OutputCoordinator: ObservableObject {
     }
     func attach(_ session: PresentationSession) {
         let state = program(session.outputSourceID)
+        if state.session !== session { objectWillChange.send() }
         state.session = session; state.retainedSession = retainsPreparedSessions ? session : nil
         if focusedWorkspaceID == nil { focusedWorkspaceID = state.id }
         session.applyOutputState(running: isPresenting(workspace: state.id), visible: state.snapshot.visible)
@@ -766,7 +824,13 @@ final class OutputCoordinator: ObservableObject {
         if activate { let order = state.ownership.beginAction(); _ = state.ownership.take(state.id, action: order) }
         let slide = session.currentSlide
         let kind: OutputContentSnapshot.Kind = slide.map {
-            $0.videoURL != nil ? .video : $0.pdfURL != nil ? .pdf : $0.imageURL != nil ? .image : $0.captureWindowID != nil ? .capturedWindow : .lyrics
+            switch $0.mediaKind {
+            case .video: .video
+            case .pdf: .pdf
+            case .image: .image
+            case .capturedWindow: .capturedWindow
+            case .lyrics: .lyrics
+            }
         } ?? .empty
         let next = OutputContentSnapshot(source: state.id, kind: kind, current: OutputContentAdapter.text(for: slide),
             next: session.currentSlideID.flatMap { session.slideIndex(for: $0) }.flatMap { session.slide(at: $0 + 1) }.map { OutputContentAdapter.text(for: $0) },
@@ -994,23 +1058,27 @@ final class OutputCoordinator: ObservableObject {
         if let owner = row.workspaceID, case .assignment? = workspaceIssues[owner]?.reason { setIssue(nil, workspace: owner) }
         refreshIssues(); return true
     }
+    func destinationReadiness(_ row: OutputDestinationConfiguration) -> OutputReadiness {
+        guard row.enabled else { return .closed }
+        if profiles.conflictingDestinationIDs.contains(row.id) { return .unavailable }
+        if row.isNetworkDestination {
+            switch network.state(row.id) {
+            case .stopped: return .closed
+            case .starting: return .starting
+            case .stopping: return .stopping
+            case .publishing: return .publishing
+            case .sending: return .sending
+            case .failed: return .unavailable
+            }
+        }
+        if let target = row.monitor, displays.resolve(target) != nil {
+            return openNativeOutputs[row.id] != nil ? .ready : displays.isReserved(target) ? .unavailable : .closed
+        }
+        return .displayMissing
+    }
     func destinationStatuses() -> [OutputDestinationStatus] {
         profiles.document.destinations.filter(\.enabled).map { row in
-            let state: OutputReadiness
-            if profiles.conflictingDestinationIDs.contains(row.id) { state = .unavailable }
-            else if row.isNetworkDestination {
-                switch network.state(row.id) {
-                case .stopped: state = .closed
-                case .starting: state = .starting
-                case .stopping: state = .stopping
-                case .publishing: state = .publishing
-                case .sending: state = .sending
-                case .failed: state = .unavailable
-                }
-            } else if let target = row.monitor, displays.resolve(target) != nil {
-                state = openNativeOutputs[row.id] != nil ? .ready : displays.isReserved(target) ? .unavailable : .closed
-            } else { state = .displayMissing }
-            return .init(id: row.id, name: row.name, profileID: row.profileID, readiness: state)
+            .init(id: row.id, name: row.name, profileID: row.profileID, readiness: destinationReadiness(row))
         }
     }
     private func profilesChanged() {
@@ -1213,11 +1281,13 @@ final class OutputCoordinator: ObservableObject {
     }
     func dismissIssue(workspace: UUID? = nil) {
         let id = workspace ?? focusedProgram.id
+        let previousIssue = workspaceIssue(id)
         for row in destinations(workspace: id) {
             if network.performanceNotice(row.id) != nil { dismissedNetworkPerformance.insert(row.id) }
             if let reason = network.state(row.id).failureReason { dismissedNetworkFailures[row.id] = reason }
         }
         setIssue(nil, workspace: id)
+        if previousIssue != workspaceIssue(id) { objectWillChange.send() }
     }
 
     func managementWorkspaceName(_ id: UUID?) -> String { profiles.managementWorkspaceName(id) }

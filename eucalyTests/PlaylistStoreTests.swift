@@ -235,6 +235,61 @@ final class PlaylistStoreTests: XCTestCase {
                        "Sidebar existence must catch up after a stale cache hit without an explicit refresh")
     }
 
+    func testReloadAndRepublishCancelDeferredMissingFileTask() async throws {
+        let rootA = try makeRoot()
+        let rootB = try makeRoot()
+        defer {
+            try? FileManager.default.removeItem(at: rootA)
+            try? FileManager.default.removeItem(at: rootB)
+        }
+        let songA = rootA.appendingPathComponent("SongA.txt")
+        let songB = rootB.appendingPathComponent("SongB.txt")
+        try "Verse\nA".write(to: songA, atomically: true, encoding: .utf8)
+        try "Verse\nB".write(to: songB, atomically: true, encoding: .utf8)
+
+        let store = PlaylistStore()
+        XCTAssertTrue(store.load(fromRoot: rootA))
+        let sharedID = try XCTUnwrap(store.add(url: songA, after: nil, titleForURL: filenameTitle))
+
+        // Republish cancels any pending deferred missing-file task.
+        try FileManager.default.removeItem(at: songA)
+        XCTAssertNil(store.resolvedURL(for: sharedID))
+        XCTAssertTrue(store.hasPendingMissingSidebarTaskForTests)
+        store.refreshResolvedSidebarItems(titleForURL: filenameTitle)
+        XCTAssertFalse(store.hasPendingMissingSidebarTaskForTests)
+        XCTAssertEqual(store.sidebarItems, [PlaylistSidebarItem(id: sharedID, title: "SongA.txt", exists: false)])
+
+        // Reload cancels a deferred missing-file task so it cannot mutate a newly loaded root.
+        try "Verse\nA restored".write(to: songA, atomically: true, encoding: .utf8)
+        store.refreshResolvedSidebarItems(titleForURL: filenameTitle)
+        XCTAssertEqual(store.sidebarItems, [PlaylistSidebarItem(id: sharedID, title: "SongA.txt", exists: true)])
+
+        let playlistBDir = rootB.appendingPathComponent("Playlist", isDirectory: true)
+        try FileManager.default.createDirectory(at: playlistBDir, withIntermediateDirectories: true)
+        let documentB = """
+        {"version":1,"entries":[{"id":"\(sharedID.uuidString)","relativePath":"SongB.txt","addedAt":0}]}
+        """
+        try Data(documentB.utf8).write(to: playlistBDir.appendingPathComponent("playlist.json"))
+
+        try FileManager.default.removeItem(at: songA)
+        XCTAssertNil(store.resolvedURL(for: sharedID))
+        XCTAssertTrue(store.hasPendingMissingSidebarTaskForTests)
+
+        XCTAssertTrue(store.load(fromRoot: rootB))
+        XCTAssertFalse(store.hasPendingMissingSidebarTaskForTests)
+        store.refreshResolvedSidebarItems(titleForURL: filenameTitle)
+        XCTAssertEqual(store.sidebarItems, [PlaylistSidebarItem(id: sharedID, title: "SongB.txt", exists: true)])
+
+        try FileManager.default.removeItem(at: songB)
+        await Task.yield()
+        await Task.yield()
+        XCTAssertEqual(
+            store.sidebarItems,
+            [PlaylistSidebarItem(id: sharedID, title: "SongB.txt", exists: true)],
+            "A stale deferred missing-file task from rootA must not fire after loading rootB"
+        )
+    }
+
     private func makeRoot() throws -> URL {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("eucaly-playlist-tests-\(UUID().uuidString)", isDirectory: true)

@@ -54,8 +54,17 @@ nonisolated struct OutputDestinationConfiguration: Codable, Equatable, Identifia
             }
         }
         set {
-            guard let newValue else { destination = .none; return }
-            destination = networkTechnology == .omt ? .omt(newValue) : .ndi(newValue)
+            guard let newValue else {
+                if isNetworkDestination { destination = .none }
+                return
+            }
+            switch destination {
+            case .ndi: destination = .ndi(newValue)
+            case .omt: destination = .omt(newValue)
+            case .none, .monitor:
+                // Never silently convert an unassigned or monitor destination into NDI.
+                break
+            }
         }
     }
     var isNetworkDestination: Bool { networkTechnology != nil }
@@ -67,7 +76,15 @@ nonisolated struct OutputDestinationConfiguration: Codable, Equatable, Identifia
     }
     var monitor: ProjectionMonitorTarget? {
         get { if case .monitor(let target) = destination { return target }; return nil }
-        set { destination = newValue.map(OutputDestination.monitor) ?? .none }
+        set {
+            switch destination {
+            case .none, .monitor:
+                destination = newValue.map(OutputDestination.monitor) ?? .none
+            case .ndi, .omt:
+                // Never silently overwrite a network destination via monitor assignment.
+                break
+            }
+        }
     }
     init(id: UUID = UUID(), name: String, profileID: UUID, monitor: ProjectionMonitorTarget?, enabled: Bool = true, workspaceID: UUID? = OutputWorkspaceRecord.primaryID) {
         self.id = id; self.name = name; self.profileID = profileID; self.enabled = enabled; self.workspaceID = workspaceID

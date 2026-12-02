@@ -5,33 +5,197 @@ import Darwin
 /// actual-entry spacing bounds recovery without replaying obsolete opportunities.
 /// Neither SDK calls nor cleanup run on control/UI queues.
 final class NetworkSubmissionWorker: @unchecked Sendable {
-    private static let videoPeriodNanoseconds: UInt64 = 1_000_000_000 / 30
-    private static let minimumVideoSpacingNanoseconds = videoPeriodNanoseconds - 1_000_000
+    #if DEBUG
+    enum DebugFault: String, Sendable {
+        case sdkStall = "sdk-stall"
+        case sdkCrash = "sdk-crash"
+        case audioStall = "audio-stall"
+        case videoQueueDelayOnce = "video-queue-delay-once"
+    }
+    #endif
+
+    private struct LockedState {
+        enum Phase {
+            case idle
+            case running(NetworkHelperRuntime)
+            case stopped
+
+            var isStopped: Bool {
+                if case .stopped = self { return true }
+                return false
+            }
+
+            var runtime: NetworkHelperRuntime? {
+                if case .running(let runtime) = self { return runtime }
+                return nil
+            }
+        }
+
+        var phase: Phase = .idle
+        var contentEpoch: UInt64 = 0
+        var pending: GPUFrameLease?
+        var report = NetworkHelperStatus()
+        var audioInProgress = false
+        var lastAudioSample: Int64? // Reset only by ownership fences.
+        var videoFenceScheduled = false // Coalesces latest epoch only.
+        #if DEBUG
+        var debugFault: DebugFault?
+        var videoInProgress = false
+        #endif
+    }
+
+    /// Confined to the SDK-video queue. Preserves nominal 30 Hz phase while
+    /// bounding minimum entry spacing and monotonic transport timecodes.
+    private struct VideoPacingClock {
+        static let periodNanoseconds: UInt64 = 1_000_000_000 / 30
+        static let minimumSpacingNanoseconds = periodNanoseconds - 1_000_000
+        private var lastTimecodeTick: UInt64 = 0
+        private var lastEntryNanoseconds: UInt64? // Survives owner/empty changes.
+        private var nextOpportunityNanoseconds: UInt64? // Nominal phase, not wake time.
+
+        mutating func anchor(at startNanoseconds: UInt64) {
+            nextOpportunityNanoseconds = startNanoseconds
+        }
+
+        func isEarlyWake(at now: UInt64) -> Bool {
+            let earliestEntry = lastEntryNanoseconds.map { $0 + Self.minimumSpacingNanoseconds } ?? 0
+            return now < max(earliestEntry, nextOpportunityNanoseconds ?? 0)
+        }
+
+        mutating func recordLiveEntry(schedulingEntry: UInt64, transportStartedNanoseconds: UInt64) -> Int64 {
+            lastEntryNanoseconds = schedulingEntry
+            // Consume one current opportunity and skip every nominal slot already
+            // obsolete at this real entry. Ordinary wake lateness does not become
+            // an added offset on every subsequent deadline. There is no replay loop.
+            let opportunity = nextOpportunityNanoseconds ?? schedulingEntry
+            let elapsed = schedulingEntry >= opportunity ? schedulingEntry - opportunity : 0
+            nextOpportunityNanoseconds = opportunity + (elapsed / Self.periodNanoseconds + 1) * Self.periodNanoseconds
+            let tick = transportStartedNanoseconds / 100
+            let timecode = max(tick, lastTimecodeTick + 1)
+            lastTimecodeTick = timecode
+            return Int64(timecode)
+        }
+
+        mutating func nextDeadline(now: UInt64, hasCurrentPicture: Bool) -> UInt64 {
+            let earliest = lastEntryNanoseconds.map { $0 + Self.minimumSpacingNanoseconds } ?? 0
+            if !hasCurrentPicture {
+                // An empty/fenced program has no SDK entry to advance the clock.
+                // Start its next opportunity in the future, retaining the entry
+                // floor while accumulating neither idle debt nor immediate wakes.
+                let future = now + Self.periodNanoseconds
+                nextOpportunityNanoseconds = future
+                return max(earliest, future)
+            }
+            // Keep the nominal phase through ordinary wake lateness. After an
+            // over-budget call, serve one already-due opportunity immediately
+            // if spacing permits, instead of needlessly waiting another slot.
+            // Codec/observation time remains inside the frame period.
+            return max(now, max(earliest, nextOpportunityNanoseconds ?? now))
+        }
+
+        func nextTerminalTimecode(nowNanoseconds: UInt64) -> Int64 {
+            Int64(max(nowNanoseconds / 100, lastTimecodeTick + 1))
+        }
+    }
+
+    /// Confined to the SDK-video queue. Unifies the strict production timer
+    /// and the debug-only controlled logical scheduler behind one lifecycle.
+    private enum VideoTickScheduler {
+        case inactive
+        case timer(DispatchSourceTimer)
+        #if DEBUG
+        case controlled(NetworkSubmissionControlledScheduler)
+        #endif
+
+        var isActive: Bool {
+            switch self {
+            case .inactive: false
+            case .timer: true
+            #if DEBUG
+            case .controlled(let controlled): controlled.isActive
+            #endif
+            }
+        }
+
+        var pendingTimerFirings: UInt64 {
+            switch self {
+            case .timer(let source): UInt64(source.data)
+            case .inactive: 0
+            #if DEBUG
+            case .controlled: 0
+            #endif
+            }
+        }
+
+        func now(fallback: UInt64? = nil) -> UInt64 {
+            #if DEBUG
+            if case .controlled(let controlled) = self { return controlled.now }
+            #endif
+            return fallback ?? DispatchTime.now().uptimeNanoseconds
+        }
+
+        mutating func startTimer(on queue: DispatchQueue, handler: @escaping @Sendable () -> Void) -> UInt64 {
+            // A live frame deadline needs the strict timer's best effort,
+            // rather than ordinary timer coalescing. This grants neither
+            // foreground nor real-time priority; early wakes are guarded.
+            let source = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
+            let start = DispatchTime.now()
+            source.schedule(deadline: start, leeway: .nanoseconds(0))
+            source.setEventHandler(handler: handler)
+            self = .timer(source)
+            source.resume()
+            return start.uptimeNanoseconds
+        }
+
+        #if DEBUG
+        mutating func startControlled(_ controlled: NetworkSubmissionControlledScheduler,
+                                      handler: @escaping @Sendable (@escaping @Sendable () -> Void) -> Void) -> UInt64 {
+            let start = controlled.now
+            controlled.install(handler)
+            self = .controlled(controlled)
+            controlled.schedule(at: start)
+            return start
+        }
+        #endif
+
+        func schedule(at deadline: UInt64) {
+            switch self {
+            case .inactive: break
+            case .timer(let source):
+                source.schedule(deadline: DispatchTime(uptimeNanoseconds: deadline), leeway: .nanoseconds(0))
+            #if DEBUG
+            case .controlled(let controlled):
+                controlled.schedule(at: deadline)
+            #endif
+            }
+        }
+
+        mutating func cancel() {
+            switch self {
+            case .inactive: break
+            case .timer(let source): source.cancel()
+            #if DEBUG
+            case .controlled(let controlled): controlled.cancel()
+            #endif
+            }
+            self = .inactive
+        }
+    }
+
     private let queue = DispatchQueue(label: "com.suku.eucaly.network.sdk-submission", qos: .userInitiated)
     private let fences = DispatchQueue(label: "com.suku.eucaly.network.audio-fences", qos: .userInitiated)
     private let audioCalls = DispatchGroup()
-    private var audioInProgress = false // protected by lock
-    private var lastAudioSample: Int64? // protected by lock; reset only by ownership fences
     private let lock = NSLock()
-    private var contentEpoch: UInt64 = 0
+    private var locked = LockedState()
     private var currentEpoch: UInt64 = 0
-    private var pending: GPUFrameLease?
-    private var report = NetworkHelperStatus()
-    private var fault = ""
-    private var runtime: NetworkHelperRuntime?
-    private var timer: DispatchSourceTimer?
+    private var scheduler: VideoTickScheduler = .inactive
+    private var pacingClock = VideoPacingClock()
     private var current: GPUFrameLease?
     // Held until the NEXT SDK send/flush returns, not just the async call itself.
     private var borrowed: GPUFrameLease?
     private weak var submittedPicture: GPUFrameLease?
-    private var lastTick: UInt64 = 0
-    private var lastVideoEntryNanoseconds: UInt64? // SDK-video queue; survives owner/empty changes.
-    private var nextVideoOpportunityNanoseconds: UInt64? // SDK-video queue; nominal phase, not wake time.
     private var metrics = NetworkSubmissionMetrics()
-    private var stopping = false // protected by lock; blocks late GPU/audio handoffs
-    private var videoFenceScheduled = false // protected by lock; latest epoch only
     #if DEBUG
-    private var videoInProgress = false // protected by lock
     private let recordingAdapter: (any NetworkRuntimeAdapter)?
     private let recordingWakeDelayNanoseconds: UInt64
     private let recordingScheduler: NetworkSubmissionControlledScheduler?
@@ -74,47 +238,47 @@ final class NetworkSubmissionWorker: @unchecked Sendable {
                 runtime = try NetworkHelperRuntime(technology: technology, generation: generation)
                 #endif
                 guard runtime.createSender(name: name), let actual = runtime.sourceName else {
+                    runtime.close()
                     throw NetworkHelperError.message("The \(technology.title) source could not be created.")
                 }
-                lock.lock()
-                self.runtime = runtime
-                report.runtimeVersion = runtime.version; report.sourceName = actual
-                let initial = report
-                lock.unlock()
+                let initial: NetworkHelperStatus? = lock.withLock {
+                    guard case .idle = locked.phase else { return nil }
+                    locked.phase = .running(runtime)
+                    locked.report.runtimeVersion = runtime.version
+                    locked.report.sourceName = actual
+                    return locked.report
+                }
+                guard let initial else {
+                    runtime.close()
+                    completion(nil, "Output helper stopped before startup completed.")
+                    return
+                }
                 #if DEBUG
                 if let recordingScheduler {
-                    nextVideoOpportunityNanoseconds = recordingScheduler.now
-                    recordingScheduler.install { [weak self] completed in
+                    let anchor = scheduler.startControlled(recordingScheduler) { [weak self] completed in
                         guard let self else { completed(); return }
-                        queue.async { [self] in tick(); completed() }
+                        self.queue.async { [self] in self.tick(); completed() }
                     }
-                    recordingScheduler.schedule(at: recordingScheduler.now)
+                    pacingClock.anchor(at: anchor)
                     completion(initial, nil)
                     return
                 }
                 #endif
-                // A live frame deadline needs the strict timer's best effort,
-                // rather than ordinary timer coalescing. This grants neither
-                // foreground nor real-time priority; early wakes are guarded.
-                let timer = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
-                let timerStart = DispatchTime.now()
-                nextVideoOpportunityNanoseconds = timerStart.uptimeNanoseconds
-                timer.schedule(deadline: timerStart, leeway: .nanoseconds(0))
+                let timerAnchor = scheduler.startTimer(on: queue) { [weak self] in self?.tick() }
+                pacingClock.anchor(at: timerAnchor)
                 #if DEBUG
-                videoTrace?.started(runtimeVersion: runtime.version, timerAnchor: timerStart.uptimeNanoseconds)
+                videoTrace?.started(runtimeVersion: runtime.version, timerAnchor: timerAnchor)
                 #endif
-                timer.setEventHandler { [weak self] in self?.tick() }
-                self.timer = timer; timer.resume()
                 completion(initial, nil)
             } catch { completion(nil, error.localizedDescription) }
         }
     }
     func selectContent(epoch: UInt64, completion: @escaping @Sendable () -> Void) {
         lock.lock()
-        if contentEpoch != epoch { lastAudioSample = nil }
-        contentEpoch = epoch; pending = nil
-        let scheduleVideoFence = !videoFenceScheduled
-        videoFenceScheduled = true
+        if locked.contentEpoch != epoch { locked.lastAudioSample = nil }
+        locked.contentEpoch = epoch; locked.pending = nil
+        let scheduleVideoFence = !locked.videoFenceScheduled
+        locked.videoFenceScheduled = true
         lock.unlock()
         // Audio's continuous clock cannot wait behind a codec/async-video
         // synchronization. Finish only admitted old-owner audio before ACK.
@@ -125,8 +289,8 @@ final class NetworkSubmissionWorker: @unchecked Sendable {
         if scheduleVideoFence {
             queue.async { [self] in
                 let epoch = lock.withLock {
-                    videoFenceScheduled = false
-                    return contentEpoch
+                    locked.videoFenceScheduled = false
+                    return locked.contentEpoch
                 }
                 if currentEpoch != epoch { current = nil; currentEpoch = epoch }
             }
@@ -134,20 +298,20 @@ final class NetworkSubmissionWorker: @unchecked Sendable {
     }
     func offer(_ surface: GPUFrameLease, epoch: UInt64 = 0) {
         lock.lock()
-        guard !stopping, epoch == contentEpoch else { lock.unlock(); return }
-        if pending != nil { report.replacedFrames &+= 1 }
-        report.gpuMilliseconds = surface.gpuMilliseconds
-        report.maximumGPUMilliseconds = max(report.maximumGPUMilliseconds, surface.gpuMilliseconds)
-        report.surfacePoolHighWaterMark = max(report.surfacePoolHighWaterMark, surface.poolOccupancy)
-        report.videoFormat = surface.format
-        pending = surface
+        guard !locked.phase.isStopped, epoch == locked.contentEpoch else { lock.unlock(); return }
+        if locked.pending != nil { locked.report.replacedFrames &+= 1 }
+        locked.report.gpuMilliseconds = surface.gpuMilliseconds
+        locked.report.maximumGPUMilliseconds = max(locked.report.maximumGPUMilliseconds, surface.gpuMilliseconds)
+        locked.report.surfacePoolHighWaterMark = max(locked.report.surfacePoolHighWaterMark, surface.poolOccupancy)
+        locked.report.videoFormat = surface.format
+        locked.pending = surface
         lock.unlock()
     }
     func status() -> NetworkHelperStatus {
-        lock.lock(); var value = report
+        lock.lock(); var value = locked.report
         #if DEBUG
-        value.audioCallInProgress = audioInProgress
-        value.videoCallInProgress = videoInProgress
+        value.audioCallInProgress = locked.audioInProgress
+        value.videoCallInProgress = locked.videoInProgress
         #endif
         lock.unlock()
         #if DEBUG
@@ -164,22 +328,24 @@ final class NetworkSubmissionWorker: @unchecked Sendable {
     /// work never runs on the control queue or parks a GCD worker for input.
     func sendAudio(_ block: NetworkAudioBlock, epoch: UInt64) -> AudioResult {
         lock.lock()
-        guard !stopping, contentEpoch == epoch, let runtime else { lock.unlock(); return .superseded }
-        guard !audioInProgress, lastAudioSample.map({ block.sampleTime == $0 + Int64(NetworkAudioBlock.samples) }) ?? true else {
+        guard case .running(let runtime) = locked.phase, locked.contentEpoch == epoch else { lock.unlock(); return .superseded }
+        guard !locked.audioInProgress, locked.lastAudioSample.map({ block.sampleTime == $0 + Int64(NetworkAudioBlock.samples) }) ?? true else {
             lock.unlock(); return .discontinuity
         }
-        audioInProgress = true; lastAudioSample = block.sampleTime
+        locked.audioInProgress = true; locked.lastAudioSample = block.sampleTime
         // Enter under the same lock as Stop's admission fence. The strong
         // runtime reference and group keep destruction behind accepted SDK work.
         audioCalls.enter()
-        let fault = self.fault
+        #if DEBUG
+        let fault = locked.debugFault
+        #endif
         lock.unlock()
         defer {
-            lock.lock(); audioInProgress = false; lock.unlock()
+            lock.lock(); locked.audioInProgress = false; lock.unlock()
             audioCalls.leave()
         }
         #if DEBUG
-        if fault == "audio-stall" { DispatchSemaphore(value: 0).wait() }
+        if fault == .audioStall { DispatchSemaphore(value: 0).wait() }
         #endif
         let started = DispatchTime.now().uptimeNanoseconds
         let age = max(0, Double(started) / 1_000_000 - Double(block.sampleTime) * 1000 / 48000)
@@ -205,23 +371,25 @@ final class NetworkSubmissionWorker: @unchecked Sendable {
         // SDK return/zero remains an observation; raw-buffer ACK is unchanged.
         let observation = runtime.audioSubmissionObservation()
         lock.lock()
-        report.audioBlocks &+= 1; report.lastAudioSample = block.sampleTime
-        report.lastAudioSDKReturnBytes = returnedBytes
-        report.audioSubmissionAgeMilliseconds = age
-        report.maximumAudioSubmissionAgeMilliseconds = max(report.maximumAudioSubmissionAgeMilliseconds, age)
-        report.audioSubmissionMilliseconds = duration
-        report.maximumAudioSubmissionMilliseconds = max(report.maximumAudioSubmissionMilliseconds, duration)
-        observation?.apply(to: &report)
+        locked.report.audioBlocks &+= 1; locked.report.lastAudioSample = block.sampleTime
+        locked.report.lastAudioSDKReturnBytes = returnedBytes
+        locked.report.audioSubmissionAgeMilliseconds = age
+        locked.report.maximumAudioSubmissionAgeMilliseconds = max(locked.report.maximumAudioSubmissionAgeMilliseconds, age)
+        locked.report.audioSubmissionMilliseconds = duration
+        locked.report.maximumAudioSubmissionMilliseconds = max(locked.report.maximumAudioSubmissionMilliseconds, duration)
+        observation?.apply(to: &locked.report)
         lock.unlock()
         return .submitted
     }
     #if DEBUG
-    func injectFault(_ value: String) { lock.lock(); fault = value; lock.unlock() }
+    func injectFault(_ value: String) {
+        lock.withLock { locked.debugFault = DebugFault(rawValue: value) }
+    }
     #endif
     private func tick() {
         defer { scheduleNextVideoTick() }
         #if DEBUG
-        var trace = videoTrace?.tick(firings: UInt64(timer?.data ?? 0))
+        var trace = videoTrace?.tick(firings: scheduler.pendingTimerFirings)
         defer {
             if var trace {
                 trace.tickFinishedNanoseconds = DispatchTime.now().uptimeNanoseconds
@@ -238,60 +406,57 @@ final class NetworkSubmissionWorker: @unchecked Sendable {
         }
         #endif
         lock.lock()
-        guard !stopping else { lock.unlock(); return }
+        guard case .running(let runtime) = locked.phase else { lock.unlock(); return }
         // Dispatch deadlines are not a minimum-spacing guarantee. Re-arm an
         // early wake without taking the pending latest frame or an SDK borrow.
-        let now = videoSchedulingNow()
-        let earliestEntry = lastVideoEntryNanoseconds.map { $0 + Self.minimumVideoSpacingNanoseconds } ?? 0
-        if now < max(earliestEntry, nextVideoOpportunityNanoseconds ?? 0) {
+        let now = scheduler.now()
+        if pacingClock.isEarlyWake(at: now) {
             lock.unlock(); return
         }
-        let next = pending, epoch = contentEpoch; pending = nil; let fault = self.fault
+        let next = locked.pending, epoch = locked.contentEpoch; locked.pending = nil
         #if DEBUG
-        if fault == "video-queue-delay-once" { self.fault = "" }
+        let fault = locked.debugFault
+        if fault == .videoQueueDelayOnce { locked.debugFault = nil }
         #endif
-        let callIndex = report.submittedFrames &+ 1
+        let callIndex = locked.report.submittedFrames &+ 1
         lock.unlock()
         if currentEpoch != epoch { current = nil; currentEpoch = epoch }
         if let next { current = next }
-        guard let current, let runtime else { return }
+        guard let current else { return }
         #if DEBUG
         trace?.contentEpoch = epoch
         trace?.consumption = runtime.videoConsumption.rawValue
         trace?.format = current.format.rawValue
         trace?.rawByteCount = current.format.byteCount
-        lock.withLock { videoInProgress = true }
-        defer { lock.withLock { videoInProgress = false } }
-        if fault == "sdk-stall" { DispatchSemaphore(value: 0).wait() }
-        if fault == "sdk-crash" { _exit(72) }
-        if fault == "video-queue-delay-once" {
+        lock.withLock { locked.videoInProgress = true }
+        defer { lock.withLock { locked.videoInProgress = false } }
+        switch fault {
+        case .sdkStall:
+            DispatchSemaphore(value: 0).wait()
+        case .sdkCrash:
+            _exit(72)
+        case .videoQueueDelayOnce:
             // Opt-in, finite owner-queue delay, deliberately OUTSIDE the timed
             // SDK call. It is never a production pacing policy or retry.
             trace?.injectedDelayStartedNanoseconds = DispatchTime.now().uptimeNanoseconds
             _ = DispatchSemaphore(value: 0).wait(timeout: .now() + .milliseconds(95))
             trace?.injectedDelayFinishedNanoseconds = DispatchTime.now().uptimeNanoseconds
+        case .audioStall, nil:
+            break
         }
         #endif
         // Timecode is monotonic and never follows a source player's seek/loop.
         let started = DispatchTime.now().uptimeNanoseconds
-        let schedulingEntry = videoSchedulingNow(fallback: started)
-        lastVideoEntryNanoseconds = schedulingEntry
-        // Consume one current opportunity and skip every nominal slot already
-        // obsolete at this real entry. Ordinary wake lateness does not become
-        // an added offset on every subsequent deadline. There is no replay loop.
-        let opportunity = nextVideoOpportunityNanoseconds ?? schedulingEntry
-        let elapsed = schedulingEntry >= opportunity ? schedulingEntry - opportunity : 0
-        nextVideoOpportunityNanoseconds = opportunity + (elapsed / Self.videoPeriodNanoseconds + 1) * Self.videoPeriodNanoseconds
-        let tick = started / 100
-        let timecode = max(tick, lastTick + 1); lastTick = timecode
+        let schedulingEntry = scheduler.now(fallback: started)
+        let timecode = pacingClock.recordLiveEntry(schedulingEntry: schedulingEntry, transportStartedNanoseconds: started)
         let previous = borrowed
         #if DEBUG
         trace?.kind = "live"
         trace?.callIndex = callIndex
-        trace?.timecode = Int64(timecode)
+        trace?.timecode = timecode
         trace?.sdkEnteredNanoseconds = started
         #endif
-        let returnedBytes = runtime.sendVideo(current.baseAddress, format: current.format, timecode: Int64(timecode))
+        let returnedBytes = runtime.sendVideo(current.baseAddress, format: current.format, timecode: timecode)
         let finished = DispatchTime.now().uptimeNanoseconds
         #if DEBUG
         trace?.sdkReturnedNanoseconds = finished
@@ -305,63 +470,32 @@ final class NetworkSubmissionWorker: @unchecked Sendable {
         case .borrowedUntilNextSendOrFlush: borrowed = current
         }
         let observation = runtime.videoSubmissionObservation(.init(contentEpoch: epoch, callIndex: callIndex,
-            timecode: Int64(timecode), startedNanoseconds: started, finishedNanoseconds: finished,
+            timecode: timecode, startedNanoseconds: started, finishedNanoseconds: finished,
             format: current.format, returnedBytes: returnedBytes))
         #if DEBUG
         trace?.observationFinishedNanoseconds = DispatchTime.now().uptimeNanoseconds
         #endif
-        lock.lock(); report.submittedFrames &+= 1; report.lastTimecode = Int64(timecode)
-        report.effectiveFramesPerSecond = metrics.framesPerSecond
-        report.slowCadence = metrics.slowCadence; report.frameAgeMilliseconds = metrics.frameAgeMilliseconds
-        report.submissionMilliseconds = Double(finished - started) / 1_000_000
-        observation.transport?.apply(to: &report)
-        report.connections = observation.connections; lock.unlock()
-    }
-    private func videoSchedulingNow(fallback: UInt64? = nil) -> UInt64 {
-        #if DEBUG
-        if let recordingScheduler { return recordingScheduler.now }
-        #endif
-        return fallback ?? DispatchTime.now().uptimeNanoseconds
+        lock.lock(); locked.report.submittedFrames &+= 1; locked.report.lastTimecode = timecode
+        locked.report.effectiveFramesPerSecond = metrics.framesPerSecond
+        locked.report.slowCadence = metrics.slowCadence; locked.report.frameAgeMilliseconds = metrics.frameAgeMilliseconds
+        locked.report.submissionMilliseconds = Double(finished - started) / 1_000_000
+        observation.transport?.apply(to: &locked.report)
+        locked.report.connections = observation.connections; lock.unlock()
     }
     private func scheduleNextVideoTick() {
-        #if DEBUG
-        guard timer != nil || recordingScheduler?.isActive == true else { return }
-        #else
-        guard timer != nil else { return }
-        #endif
-        guard !lock.withLock({ stopping }) else { return }
-        let now = videoSchedulingNow()
-        let earliest = lastVideoEntryNanoseconds.map { $0 + Self.minimumVideoSpacingNanoseconds } ?? 0
-        let deadline: UInt64
-        if current == nil {
-            // An empty/fenced program has no SDK entry to advance the clock.
-            // Start its next opportunity in the future, retaining the entry
-            // floor while accumulating neither idle debt nor immediate wakes.
-            let future = now + Self.videoPeriodNanoseconds
-            nextVideoOpportunityNanoseconds = future
-            deadline = max(earliest, future)
-        } else {
-            // Keep the nominal phase through ordinary wake lateness. After an
-            // over-budget call, serve one already-due opportunity immediately
-            // if spacing permits, instead of needlessly waiting another slot.
-            // Codec/observation time remains inside the frame period.
-            deadline = max(now, max(earliest, nextVideoOpportunityNanoseconds ?? now))
-        }
-        #if DEBUG
-        if let recordingScheduler { recordingScheduler.schedule(at: deadline); return }
-        #endif
-        timer?.schedule(deadline: DispatchTime(uptimeNanoseconds: deadline), leeway: .nanoseconds(0))
+        guard scheduler.isActive, !lock.withLock({ locked.phase.isStopped }) else { return }
+        let deadline = pacingClock.nextDeadline(now: scheduler.now(), hasCurrentPicture: current != nil)
+        scheduler.schedule(at: deadline)
     }
     func stop(colour: OutputColour, completion: @escaping @Sendable (NetworkHelperShutdown) -> Void) {
         queue.async { [self] in
-            timer?.cancel(); timer = nil
-            #if DEBUG
-            recordingScheduler?.cancel()
-            #endif
-            lock.lock()
-            stopping = true; pending = nil
-            let retiring = runtime; runtime = nil
-            lock.unlock()
+            scheduler.cancel()
+            let retiring: NetworkHelperRuntime? = lock.withLock {
+                let active = locked.phase.runtime
+                locked.phase = .stopped
+                locked.pending = nil
+                return active
+            }
             // Finish admitted audio before destroying the shared sender. Both
             // workers remain isolated from control and the parent's UI thread.
             audioCalls.notify(queue: queue) { [self] in
@@ -377,7 +511,7 @@ final class NetworkSubmissionWorker: @unchecked Sendable {
                 if let videoTrace {
                     // Snapshot only on the owner queue. Encoding and file I/O
                     // happen after SDK cleanup on a separate utility queue.
-                    let expected = lock.withLock { self.report.submittedFrames }
+                    let expected = lock.withLock { locked.report.submittedFrames }
                     let shutdown = report
                     videoTrace.exportAfterStop(expectedLiveCalls: expected) { completion(shutdown) }
                     return
@@ -405,13 +539,13 @@ final class NetworkSubmissionWorker: @unchecked Sendable {
                     .initializeMemory(as: UInt8.self, repeating: UInt8(byte(colour.alpha)), count: NetworkHelperWire.width * NetworkHelperWire.height)
             }
         }
-        let timecode = max(DispatchTime.now().uptimeNanoseconds / 100, lastTick + 1)
+        let timecode = pacingClock.nextTerminalTimecode(nowNanoseconds: DispatchTime.now().uptimeNanoseconds)
         pixels.withUnsafeMutableBytes { bytes in
             #if DEBUG
-            var trace = videoTrace?.terminal(consumption: runtime.videoConsumption, format: format, timecode: Int64(timecode))
+            var trace = videoTrace?.terminal(consumption: runtime.videoConsumption, format: format, timecode: timecode)
             trace?.sdkEnteredNanoseconds = DispatchTime.now().uptimeNanoseconds
             #endif
-            let returned = runtime.sendVideo(bytes.baseAddress!, format: format, timecode: Int64(timecode))
+            let returned = runtime.sendVideo(bytes.baseAddress!, format: format, timecode: timecode)
             #if DEBUG
             trace?.sdkReturnedNanoseconds = DispatchTime.now().uptimeNanoseconds
             trace?.returnedBytes = returned

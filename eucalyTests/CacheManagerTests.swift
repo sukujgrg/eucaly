@@ -347,6 +347,56 @@ final class CacheManagerTests: XCTestCase {
         XCTAssertNotNil(newThumbnail)
     }
 
+    func testSupersededMaintenanceTasksDoNotClearReplacementHandles() async throws {
+        let directoryURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("eucaly-cache-task-tokens-\(UUID().uuidString)", isDirectory: true)
+        let cacheURL = directoryURL.appendingPathComponent("Cache", isDirectory: true)
+        try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directoryURL) }
+
+        let fileURL = directoryURL.appendingPathComponent("slide.png")
+        let pngData = try makePNGData(color: .red)
+        try pngData.write(to: fileURL)
+        let image = try XCTUnwrap(NSImage(data: pngData))
+
+        let queue = OperationQueue()
+        queue.isSuspended = true
+        defer { queue.isSuspended = false }
+
+        let cache = CacheManager(diskCacheURL: cacheURL, diskIOQueue: queue)
+        let cleanupQueued = expectation(description: "Initial cleanup entered disk I/O queue")
+        cache.didEnqueueDiskReadForTests = { cleanupQueued.fulfill() }
+        let firstCleanupTask = try XCTUnwrap(cache.cleanupTaskForTests)
+        await fulfillment(of: [cleanupQueued], timeout: 2)
+        cache.didEnqueueDiskReadForTests = nil
+
+        cache.clearAllCaches()
+        cache.cacheThumbnail(image, pngData: pngData, for: fileURL, type: .image)
+        let secondCleanupTask = try XCTUnwrap(cache.cleanupTaskForTests)
+        let firstSaveTask = try XCTUnwrap(cache.modificationDatesSaveTaskForTests)
+
+        queue.isSuspended = false
+        await firstCleanupTask.value
+        XCTAssertTrue(
+            cache.hasActiveCleanupTaskForTests,
+            "A finishing older cleanup task must not clear a replacement cleanup task handle"
+        )
+
+        cache.invalidateThumbnail(for: fileURL, type: .image)
+        let secondSaveTask = try XCTUnwrap(cache.modificationDatesSaveTaskForTests)
+        await firstSaveTask.value
+        XCTAssertTrue(
+            cache.hasActiveModificationDatesSaveTaskForTests,
+            "A cancelled modification-dates save task must not clear its replacement handle"
+        )
+
+        cache.clearAllCaches()
+        await secondCleanupTask.value
+        await secondSaveTask.value
+        XCTAssertFalse(cache.hasActiveCleanupTaskForTests)
+        XCTAssertFalse(cache.hasActiveModificationDatesSaveTaskForTests)
+    }
+
     private static func dateThatRoundsDownThroughUnixEpoch() -> Date? {
         var interval = Date().timeIntervalSinceReferenceDate
         for _ in 0..<100_000 {

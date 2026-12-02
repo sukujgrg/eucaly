@@ -15,18 +15,26 @@ final class LibraryInventoryStore {
         var failure: LibraryLoadFailure?
     }
 
+    private struct RootEntry {
+        struct InFlightRefresh {
+            let generation: UUID
+            let task: Task<Void, Never>
+        }
+
+        var snapshot: Snapshot
+        var inFlight: InFlightRefresh?
+    }
+
     let changes = PassthroughSubject<Snapshot, Never>()
     private let index: LibraryTextSearchIndex
-    private var snapshots: [URL: Snapshot] = [:]
-    private var requests: [URL: Task<Void, Never>] = [:]
-    private var generations: [URL: UUID] = [:]
+    private var entries: [URL: RootEntry] = [:]
 
     init(index: LibraryTextSearchIndex) { self.index = index }
 
-    func snapshot(root: URL) -> Snapshot? { snapshots[root.standardizedFileURL] }
+    func snapshot(root: URL) -> Snapshot? { entries[root.standardizedFileURL]?.snapshot }
 
     func ensureLoaded(root: URL) {
-        guard snapshots[root.standardizedFileURL] == nil else { return }
+        guard entries[root.standardizedFileURL] == nil else { return }
         refresh(root: root)
     }
 
@@ -35,44 +43,72 @@ final class LibraryInventoryStore {
     func refresh(root: URL) {
         let root = root.standardizedFileURL
         let generation = UUID()
-        generations[root] = generation
-        requests[root]?.cancel()
-        publish(Snapshot(root: root, metadata: snapshots[root]?.metadata ?? [],
-                         revision: snapshots[root]?.revision ?? 0, isLoading: true, failure: nil))
+        entries[root]?.inFlight?.task.cancel()
+        let previous = entries[root]?.snapshot
+        publish(Snapshot(
+            root: root,
+            metadata: previous?.metadata ?? [],
+            revision: previous?.revision ?? 0,
+            isLoading: true,
+            failure: nil
+        ))
         let didAccess = root.startAccessingSecurityScopedResource()
-        requests[root] = Task { [self] in
-            defer { if didAccess { root.stopAccessingSecurityScopedResource() } }
-            if snapshots[root]?.metadata.isEmpty == true {
+        let task = Task { [self] in
+            defer {
+                if didAccess { root.stopAccessingSecurityScopedResource() }
+                if entries[root]?.inFlight?.generation == generation {
+                    entries[root]?.inFlight = nil
+                }
+            }
+            if entries[root]?.snapshot.metadata.isEmpty == true {
                 let cached = await index.cachedLibraryMetadata(root: root)
-                guard !Task.isCancelled, generations[root] == generation else { return }
+                guard !Task.isCancelled, entries[root]?.inFlight?.generation == generation else { return }
                 if !cached.isEmpty {
-                    publish(Snapshot(root: root, metadata: cached, revision: snapshots[root]?.revision ?? 0,
-                                     isLoading: true, failure: nil))
+                    publish(Snapshot(
+                        root: root,
+                        metadata: cached,
+                        revision: entries[root]?.snapshot.revision ?? 0,
+                        isLoading: true,
+                        failure: nil
+                    ))
                 }
             }
             do {
                 let result = try await index.refreshLibraryMetadata(root: root)
-                guard !Task.isCancelled, generations[root] == generation else { return }
+                guard !Task.isCancelled, entries[root]?.inFlight?.generation == generation else { return }
                 if case .cancelled = result { return }
-                publish(Snapshot(root: root, metadata: result.metadata,
-                                 revision: (snapshots[root]?.revision ?? 0) &+ 1, isLoading: false,
-                                 failure: result.failure.map { LibraryLoadFailure(url: root, error: $0) }))
+                publish(Snapshot(
+                    root: root,
+                    metadata: result.metadata,
+                    revision: (entries[root]?.snapshot.revision ?? 0) &+ 1,
+                    isLoading: false,
+                    failure: result.failure.map { LibraryLoadFailure(url: root, error: $0) }
+                ))
             } catch is CancellationError {
                 return
             } catch {
-                guard !Task.isCancelled, generations[root] == generation else { return }
-                publish(Snapshot(root: root, metadata: snapshots[root]?.metadata ?? [],
-                                 revision: (snapshots[root]?.revision ?? 0) &+ 1, isLoading: false,
-                                 failure: error as? LibraryLoadFailure ?? LibraryLoadFailure(url: root, error: error)))
+                guard !Task.isCancelled, entries[root]?.inFlight?.generation == generation else { return }
+                publish(Snapshot(
+                    root: root,
+                    metadata: entries[root]?.snapshot.metadata ?? [],
+                    revision: (entries[root]?.snapshot.revision ?? 0) &+ 1,
+                    isLoading: false,
+                    failure: error as? LibraryLoadFailure ?? LibraryLoadFailure(url: root, error: error)
+                ))
             }
-            requests[root] = nil
         }
+        entries[root]?.inFlight = RootEntry.InFlightRefresh(generation: generation, task: task)
     }
 
-    func waitForRefresh(root: URL) async { await requests[root.standardizedFileURL]?.value }
+    func waitForRefresh(root: URL) async { await entries[root.standardizedFileURL]?.inFlight?.task.value }
 
     private func publish(_ snapshot: Snapshot) {
-        snapshots[snapshot.root] = snapshot
+        if var entry = entries[snapshot.root] {
+            entry.snapshot = snapshot
+            entries[snapshot.root] = entry
+        } else {
+            entries[snapshot.root] = RootEntry(snapshot: snapshot, inFlight: nil)
+        }
         changes.send(snapshot)
     }
 }

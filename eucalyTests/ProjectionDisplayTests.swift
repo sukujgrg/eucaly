@@ -54,6 +54,30 @@ final class ProjectionDisplayTests: XCTestCase {
         XCTAssertEqual(restored.resolvedMonitor()?.id, 91)
     }
 
+    func testMonitorTargetIdentityKindParsesAllFormatsAndPreservesCodableWireFormat() throws {
+        let uuid = try XCTUnwrap(UUID(uuidString: leftID))
+        let durable = ProjectionMonitorTarget(identity: leftID, name: "Durable TV")
+        let runtime = ProjectionMonitorTarget.runtime(42, name: "Runtime TV")
+        let legacy = ProjectionMonitorTarget.legacy(7)
+        let legacyInvalid = ProjectionMonitorTarget.legacyInvalid()
+        let unreadable = ProjectionMonitorTarget.unreadable()
+
+        XCTAssertEqual(durable.identityKind, .uuid(uuid))
+        XCTAssertTrue(durable.identityKind.isDurable)
+        XCTAssertEqual(runtime.identityKind, .runtime(42))
+        XCTAssertFalse(runtime.identityKind.isDurable)
+        XCTAssertEqual(legacy.identityKind, .legacy(7))
+        XCTAssertFalse(legacy.identityKind.isDurable)
+        XCTAssertEqual(legacyInvalid.identityKind, .legacyInvalid)
+        XCTAssertEqual(unreadable.identityKind, .unreadable)
+        XCTAssertEqual(ProjectionMonitorTarget(identity: "runtime:not-a-number", name: "Bad").identityKind, .unreadable)
+
+        let data = try JSONEncoder().encode(durable)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: String])
+        XCTAssertEqual(json, ["identity": leftID, "name": "Durable TV"])
+        XCTAssertEqual(try JSONDecoder().decode(ProjectionMonitorTarget.self, from: data), durable)
+    }
+
     func testMissingMonitorNeverResolvesReusedRuntimeIDOrSameModelName() {
         let inventory = MonitorInventory([monitor(10, leftID), monitor(11, rightID)])
         let manager = ProjectionDisplayManager(displays: { inventory.displays })

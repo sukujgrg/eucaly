@@ -228,6 +228,58 @@ final class PresentationSelectionSchedulingTests: XCTestCase {
         withExtendedLifetime(observation) {}
     }
 
+    func testSynchronousSlideStepAndSelectCancelQueuedMovesAndAdvanceActionClock() async {
+        let session = PresentationSession()
+        let slides = makeSlides()
+        session.setSlides(slides)
+        await drainMainQueue()
+
+        session.moveSelection(1)
+        session.moveSelection(1)
+        let clockBefore = session.outputActionClock.current
+
+        XCTAssertTrue(session.selectCurrentSlide(at: 3))
+        XCTAssertEqual(session.currentSlideID, slides[3].id)
+        XCTAssertGreaterThan(session.outputActionClock.current, clockBefore)
+
+        await drainMainQueue()
+        XCTAssertEqual(session.currentSlideID, slides[3].id, "Queued moves must be cancelled by selectCurrentSlide(at:).")
+
+        let clockBeforeStep = session.outputActionClock.current
+        session.moveSelection(-2)
+        XCTAssertTrue(session.stepCurrentSlide(delta: -1))
+        XCTAssertEqual(session.currentSlideID, slides[2].id)
+        XCTAssertGreaterThan(session.outputActionClock.current, clockBeforeStep)
+
+        await drainMainQueue()
+        XCTAssertEqual(session.currentSlideID, slides[2].id, "Queued moves must be cancelled by stepCurrentSlide(delta:).")
+        XCTAssertFalse(session.selectCurrentSlide(at: -1))
+        XCTAssertFalse(session.selectCurrentSlide(at: slides.count))
+    }
+
+    func testOutputPresentationStateIgnoresVisibilityWritesWhileStopped() {
+        let session = PresentationSession()
+        XCTAssertEqual(session.outputPresentationState, .stopped)
+        XCTAssertFalse(session.isPresenting)
+        XCTAssertFalse(session.areSlidesVisible)
+
+        session.areSlidesVisible = true
+        XCTAssertEqual(session.outputPresentationState, .stopped)
+        XCTAssertFalse(session.areSlidesVisible)
+
+        session.isPresenting = true
+        XCTAssertEqual(session.outputPresentationState, .presenting(slidesVisible: true))
+        XCTAssertTrue(session.areSlidesVisible)
+
+        session.areSlidesVisible = false
+        XCTAssertEqual(session.outputPresentationState, .presenting(slidesVisible: false))
+        XCTAssertFalse(session.areSlidesVisible)
+
+        session.isPresenting = false
+        XCTAssertEqual(session.outputPresentationState, .stopped)
+        XCTAssertFalse(session.areSlidesVisible)
+    }
+
     private func drainMainQueue() async {
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async { continuation.resume() }

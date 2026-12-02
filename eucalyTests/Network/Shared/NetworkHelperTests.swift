@@ -494,6 +494,179 @@ final class NetworkHelperTests: XCTestCase {
         }
     }
 
+    func testWithInheritedMachPortRestoresPortsOnReturnThrowAndNullPort() throws {
+        enum SampleError: Error, Equatable { case boom }
+
+        func registeredPorts() throws -> [mach_port_t] {
+            var ports: mach_port_array_t?
+            var count: mach_msg_type_number_t = 0
+            XCTAssertEqual(mach_ports_lookup(mach_task_self_, &ports, &count), KERN_SUCCESS)
+            defer {
+                if let ports {
+                    for index in 0..<Int(count) { eucaly_mach_send_release(ports[index]) }
+                    vm_deallocate(mach_task_self_, vm_address_t(bitPattern: ports), vm_size_t(count) * vm_size_t(MemoryLayout<mach_port_t>.size))
+                }
+            }
+            guard let ports, count > 0 else { return [] }
+            return Array(UnsafeBufferPointer(start: ports, count: Int(count)))
+        }
+
+        let port = eucaly_mach_port_create()
+        XCTAssertNotEqual(port, mach_port_t(MACH_PORT_NULL))
+        defer { eucaly_mach_receive_destroy(port) }
+
+        let baseline = try registeredPorts()
+
+        // Null port must fail fast without deadlocking subsequent calls.
+        XCTAssertThrowsError(try withInheritedMachPort(mach_port_t(MACH_PORT_NULL)) { _ in () })
+
+        // Throwing from body must still restore registered ports and unlock the C mutex.
+        var observedSlotOnThrow: Int32 = -1
+        XCTAssertThrowsError(try withInheritedMachPort(port) { slot in
+            observedSlotOnThrow = slot
+            let active = try registeredPorts()
+            XCTAssertGreaterThan(active.count, Int(slot))
+            XCTAssertEqual(active[Int(slot)], port)
+            throw SampleError.boom
+        }) { error in
+            XCTAssertEqual(error as? SampleError, .boom)
+        }
+        XCTAssertGreaterThanOrEqual(observedSlotOnThrow, 0)
+        let afterThrow = try registeredPorts()
+        XCTAssertEqual(afterThrow.count, baseline.count, "Failed launch scope must restore registered Mach port count")
+        XCTAssertEqual(afterThrow[Int(observedSlotOnThrow)], baseline[Int(observedSlotOnThrow)], "Failed launch scope must vacate the borrowed slot")
+        XCTAssertFalse(afterThrow.contains(port), "Failed launch scope must remove the borrowed port")
+
+        // Normal return succeeds immediately after both error paths and restores ports cleanly.
+        let returnedSlot: Int32 = try withInheritedMachPort(port) { slot in
+            let active = try registeredPorts()
+            XCTAssertGreaterThan(active.count, Int(slot))
+            XCTAssertEqual(active[Int(slot)], port)
+            return slot
+        }
+        XCTAssertEqual(returnedSlot, observedSlotOnThrow)
+        let afterReturn = try registeredPorts()
+        XCTAssertEqual(afterReturn.count, baseline.count)
+        XCTAssertEqual(afterReturn[Int(returnedSlot)], baseline[Int(returnedSlot)])
+        XCTAssertFalse(afterReturn.contains(port))
+    }
+
+    func testSupervisorRoutesInitialEpochZeroAndPreservesPreStartContentEpoch() async throws {
+        // 1. Without selectContent, .unrouted must still route epoch 0 before admitting frames.
+        let firstGeneration = UUID()
+        let firstReady = expectation(description: "first helper ready")
+        let firstFrame = expectation(description: "epoch 0 frame rendered")
+        let firstSupervisor = NetworkHelperSupervisor { event in
+            switch event {
+            case .ready(let id): if id == firstGeneration { firstReady.fulfill() }
+            case .frame(let id, let revision, _):
+                if id == firstGeneration && revision == 1 { firstFrame.fulfill() }
+            case .failed(_, let reason): XCTFail("Epoch 0 helper failed: \(reason)")
+            default: break
+            }
+        }
+        defer { firstSupervisor.stop() }
+        firstSupervisor.start(generation: firstGeneration)
+        await fulfillment(of: [firstReady], timeout: 5)
+        firstSupervisor.renderMedia(.init(
+            request: .init(generation: firstGeneration, revision: 1, contentEpoch: 0),
+            foreground: nil, background: nil))
+        await fulfillment(of: [firstFrame], timeout: 5)
+        await firstSupervisor.stopAndWait()
+
+        // 2. selectContent(epoch: 3) called before start() must survive startup admission.
+        let secondGeneration = UUID()
+        let secondReady = expectation(description: "pre-routed helper ready")
+        let secondFrame = expectation(description: "epoch 3 frame rendered")
+        let secondSupervisor = NetworkHelperSupervisor { event in
+            switch event {
+            case .ready(let id): if id == secondGeneration { secondReady.fulfill() }
+            case .frame(let id, let revision, _):
+                if id == secondGeneration {
+                    XCTAssertEqual(revision, 2, "Stale epoch 0 frame must not supersede pre-start epoch 3")
+                    secondFrame.fulfill()
+                }
+            case .failed(_, let reason): XCTFail("Pre-routed helper failed: \(reason)")
+            default: break
+            }
+        }
+        defer { secondSupervisor.stop() }
+        secondSupervisor.selectContent(epoch: 3)
+        secondSupervisor.start(generation: secondGeneration)
+        await fulfillment(of: [secondReady], timeout: 5)
+        // Stale epoch 0 must be dropped; epoch 3 must be admitted and rendered.
+        secondSupervisor.renderMedia(.init(
+            request: .init(generation: secondGeneration, revision: 1, contentEpoch: 0),
+            foreground: nil, background: nil))
+        secondSupervisor.renderMedia(.init(
+            request: .init(generation: secondGeneration, revision: 2, contentEpoch: 3),
+            foreground: nil, background: nil))
+        await fulfillment(of: [secondFrame], timeout: 5)
+        await secondSupervisor.stopAndWait()
+    }
+
+    func testSupervisorResetsReadinessAndAudioOverflowAcrossRetirementAndRestart() async throws {
+        let firstGeneration = UUID(), secondGeneration = UUID()
+        let firstReady = expectation(description: "first generation ready")
+        let overflowFailed = expectation(description: "audio queue overrun failure")
+        let firstExited = expectation(description: "first generation exited")
+        let secondReady = expectation(description: "second generation ready after restart")
+        let secondRendered = expectation(description: "second generation rendered epoch 0 frame")
+        let secondExited = expectation(description: "second generation exited")
+
+        let supervisor = NetworkHelperSupervisor { event in
+            switch event {
+            case .ready(let id):
+                if id == firstGeneration { firstReady.fulfill() }
+                else if id == secondGeneration { secondReady.fulfill() }
+            case .rendered(let id, let revision):
+                if id == secondGeneration && revision == 1 { secondRendered.fulfill() }
+            case .failed(let id, let reason):
+                if id == firstGeneration && reason.contains("audio queue overran") {
+                    overflowFailed.fulfill()
+                } else {
+                    XCTFail("Unexpected failure for \(id): \(reason)")
+                }
+            case .exited(let id):
+                if id == firstGeneration { firstExited.fulfill() }
+                else if id == secondGeneration { secondExited.fulfill() }
+            default: break
+            }
+        }
+        defer { supervisor.stop() }
+
+        // Generation 1: stall audio in the helper and overrun the bounded 8-block audio queue.
+        supervisor.start(generation: firstGeneration,
+            configuration: .init(purpose: .sender, sourceName: "eucaly overrun-1 \(firstGeneration)", technology: .omt))
+        await fulfillment(of: [firstReady], timeout: 7)
+        let faultArmed = expectation(description: "audio-stall fault armed")
+        supervisor.injectFault("audio-stall") { faultArmed.fulfill() }
+        await fulfillment(of: [faultArmed], timeout: 2)
+
+        let silentPCM = Data(count: NetworkAudioBlock.samples * 2 * 4)
+        for index in 0..<(NetworkHelperWire.maximumAudioBlocks + 3) {
+            supervisor.sendAudio(.init(sampleTime: Int64(index * NetworkAudioBlock.samples), pcm: silentPCM),
+                                 generation: firstGeneration, contentEpoch: 0)
+        }
+        await fulfillment(of: [overflowFailed, firstExited], timeout: 5)
+        await supervisor.stopAndWait()
+
+        // Generation 2: reusing the same supervisor must start clean with reset lifecycle,
+        // fence (.unrouted -> epoch 0), and audioOverflow == false.
+        supervisor.start(generation: secondGeneration,
+            configuration: .init(purpose: .sender, sourceName: "eucaly overrun-2 \(secondGeneration)", technology: .omt))
+        await fulfillment(of: [secondReady], timeout: 7)
+        supervisor.renderMedia(.init(
+            request: .init(generation: secondGeneration, revision: 1, contentEpoch: 0, colour: .chromaGreen),
+            foreground: nil, background: nil))
+        supervisor.sendAudio(.init(sampleTime: 0, pcm: silentPCM), generation: secondGeneration, contentEpoch: 0)
+        let secondPing = expectation(description: "second generation control healthy after audio send")
+        supervisor.ping { secondPing.fulfill() }
+        await fulfillment(of: [secondRendered, secondPing], timeout: 5)
+        await supervisor.stopAndWait()
+        await fulfillment(of: [secondExited], timeout: 3)
+    }
+
     private struct RawHelperLaunch {
         let process: Process
         let control: NetworkMachMailbox
@@ -538,19 +711,14 @@ final class NetworkHelperTests: XCTestCase {
         }
         process.terminationHandler = { _ in log.markExited() }
         do {
-            let slot = eucaly_mach_inherit_begin(control.port)
-            guard slot >= 0 else { throw NetworkHelperWire.Failure.unavailable }
-            let data: Data
-            var restoredPorts = false
-            do {
-                defer { restoredPorts = eucaly_mach_inherit_end() == KERN_SUCCESS }
-                data = try NetworkHelperWire.encode(NetworkHelperBootstrap(
+            let data = try withInheritedMachPort(control.port) { slot in
+                let encoded = try NetworkHelperWire.encode(NetworkHelperBootstrap(
                     portIndex: slot, generation: generation,
                     version: NetworkHelperWire.version, build: NetworkHelperWire.build,
                     parentPID: getpid(), configuration: configuration))
                 try process.run()
+                return encoded
             }
-            guard restoredPorts else { throw NetworkHelperWire.Failure.unavailable }
             try input.fileHandleForWriting.write(contentsOf: data)
             try input.fileHandleForWriting.close()
             return RawHelperLaunch(process: process, control: control, frames: frames, log: log, storage: storage)

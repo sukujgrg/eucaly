@@ -7,12 +7,17 @@ final class LibrarySearchField: NSSearchField {
         set { super.cellClass = newValue }
     }
 
-    weak var focusCompanion: NSView?
-    private(set) var isSearchDismissed = false
+    private enum SearchLifecycle {
+        case awaitingInitialFocus
+        case active
+        case dismissed
+    }
 
-    private var needsInitialFocus = true
-    private weak var previousFocus: NSView?
-    private var previousSelection: [NSValue]?
+    weak var focusCompanion: NSView?
+    var isSearchDismissed: Bool { searchLifecycle == .dismissed }
+
+    private var searchLifecycle: SearchLifecycle = .awaitingInitialFocus
+    private var previousFocus: SavedWindowFocus = .none
     private weak var searchEditor: NSText?
     private var querySelection: [NSValue]?
 
@@ -32,8 +37,8 @@ final class LibrarySearchField: NSSearchField {
     /// End native editing before the palette removes its view hierarchy.
     /// Queued focus requests can no longer reclaim the dismissed field.
     func dismissSearch() {
-        guard !isSearchDismissed else { return }
-        isSearchDismissed = true
+        guard searchLifecycle != .dismissed else { return }
+        searchLifecycle = .dismissed
         restorePreviousFocus()
         isEnabled = false
     }
@@ -51,8 +56,8 @@ final class LibrarySearchField: NSSearchField {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        guard !isSearchDismissed, needsInitialFocus, let window else { return }
-        needsInitialFocus = false
+        guard searchLifecycle == .awaitingInitialFocus, let window else { return }
+        searchLifecycle = .active
         rememberPreviousFocus(in: window)
         let initialResponder = window.firstResponder
         DispatchQueue.main.async { [weak self, weak window, weak initialResponder] in
@@ -77,28 +82,15 @@ final class LibrarySearchField: NSSearchField {
     }
 
     private func rememberPreviousFocus(in window: NSWindow) {
-        guard let previous = window.firstResponder as? NSView, previous !== self else { return }
-        if let editor = previous as? NSTextView, editor.isFieldEditor,
-           let root = window.contentView, let control = editingControl(in: root, editor: editor), control !== self {
-            previousFocus = control
-            previousSelection = editor.selectedRanges
-        } else {
-            previousFocus = previous
+        if let captured = SavedWindowFocus.capture(in: window, excluding: self) {
+            previousFocus = captured
         }
-    }
-
-    private func editingControl(in view: NSView, editor: NSTextView) -> NSTextField? {
-        if let field = view as? NSTextField, field.currentEditor() === editor { return field }
-        for child in view.subviews {
-            if let field = editingControl(in: child, editor: editor) { return field }
-        }
-        return nil
     }
 
     /// Restore synchronously while the native field still has its window. A
     /// result action that already chose another responder keeps that focus.
     func restorePreviousFocus() {
-        defer { previousFocus = nil; previousSelection = nil; searchEditor = nil; focusCompanion = nil }
+        defer { previousFocus = .none; searchEditor = nil; focusCompanion = nil }
         guard let window else { return }
         let editor = currentEditor() ?? searchEditor
         let ownsEditor = editor.map { window.firstResponder === $0 } ?? false
@@ -106,15 +98,7 @@ final class LibrarySearchField: NSSearchField {
             focusCompanion.map { responder === $0 || responder.isDescendant(of: $0) } ?? false
         } ?? false
         guard window.firstResponder === self || ownsEditor || ownsCompanion else { return }
-        guard let previousFocus, previousFocus.window === window,
-              !previousFocus.isHiddenOrHasHiddenAncestor else {
-            window.makeFirstResponder(nil)
-            return
-        }
-        if let previousSelection, let control = previousFocus as? NSTextField {
-            control.selectText(nil)
-            (control.currentEditor() as? NSTextView)?.selectedRanges = previousSelection
-        } else { window.makeFirstResponder(previousFocus) }
+        previousFocus.restore(in: window, requireVisibleInWindow: true)
     }
 }
 

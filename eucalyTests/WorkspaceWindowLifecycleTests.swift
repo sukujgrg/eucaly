@@ -15,6 +15,7 @@ final class WorkspaceWindowLifecycleTests: XCTestCase {
         let window = try XCTUnwrap(windows.open(hub.session.outputSourceID)?.window as? OutputWorkspaceWindow)
         let secondID = try XCTUnwrap(hub.outputs.profiles.addWorkspace())
         let second = hub.outputs.session(workspace: secondID)
+        second.isPresenting = true
         second.areSlidesVisible = true
 
         window.cancelOperation(nil)
@@ -466,6 +467,143 @@ final class WorkspaceWindowLifecycleTests: XCTestCase {
             "Cancelling Quit after restoration completed during confirmation must open the initial workspace")
     }
 
+    func testSecurityScopedAccessReleasesExactlyOnceAndRespectsFailedStart() {
+        let url = URL(fileURLWithPath: "/tmp/security-scoped-raii-test")
+        let counts = SecurityScopedAccessCounter()
+
+        // Explicit release + repeated release + deinit must stop at most once.
+        do {
+            let access = SecurityScopedAccess(
+                url: url,
+                startAccess: { _ in counts.recordStart(); return true },
+                stopAccess: { _ in counts.recordStop() }
+            )
+            XCTAssertTrue(access.didStartAccess)
+            XCTAssertEqual(counts.starts, 1)
+            XCTAssertEqual(counts.stops, 0)
+            access.release()
+            access.release()
+            XCTAssertEqual(counts.stops, 1)
+        }
+        XCTAssertEqual(counts.stops, 1, "deinit must not double-stop an already released lease")
+
+        // Automatic RAII release on deinit when release() was not called explicitly.
+        do {
+            let access = SecurityScopedAccess(
+                url: url,
+                startAccess: { _ in counts.recordStart(); return true },
+                stopAccess: { _ in counts.recordStop() }
+            )
+            XCTAssertTrue(access.didStartAccess)
+            XCTAssertEqual(counts.stops, 1)
+        }
+        XCTAssertEqual(counts.stops, 2, "deinit must release an active security-scoped lease")
+
+        // Failed start must never invoke stopAccess on release or deinit.
+        do {
+            let access = SecurityScopedAccess(
+                url: url,
+                startAccess: { _ in counts.recordStart(); return false },
+                stopAccess: { _ in counts.recordStop() }
+            )
+            XCTAssertFalse(access.didStartAccess)
+            access.release()
+        }
+        XCTAssertEqual(counts.starts, 3)
+        XCTAssertEqual(counts.stops, 2)
+    }
+
+    func testSavedWindowFocusRestoresFieldEditorAndDropsDeallocatedResponder() throws {
+        let window = NSWindow(
+            contentRect: .init(x: -10000, y: -10000, width: 420, height: 220),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.animationBehavior = .none
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+
+        let container = NSView(frame: .init(x: 0, y: 0, width: 420, height: 220))
+        let field = NSTextField(string: "Hello Workspace")
+        field.frame = .init(x: 20, y: 120, width: 200, height: 24)
+        let otherField = NSTextField(string: "Other")
+        otherField.frame = .init(x: 20, y: 70, width: 200, height: 24)
+        container.addSubview(field)
+        container.addSubview(otherField)
+        window.contentView = container
+        window.orderBack(nil)
+
+        // Capture field editor with a custom selection range and restore it.
+        field.selectText(nil)
+        let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        let expectedRange = NSRange(location: 6, length: 4)
+        editor.selectedRange = expectedRange
+        var saved = try XCTUnwrap(SavedWindowFocus.capture(in: window, within: container))
+        XCTAssertTrue(window.makeFirstResponder(otherField))
+        XCTAssertTrue(saved.restore(in: window, requireVisibleInWindow: true))
+        XCTAssertEqual((field.currentEditor() as? NSTextView)?.selectedRange(), expectedRange)
+
+        // Hidden field falls back to clearing focus when requireVisibleInWindow is true.
+        field.isHidden = true
+        XCTAssertFalse(saved.restore(in: window, requireVisibleInWindow: true))
+        XCTAssertTrue(saved.isEmpty)
+
+        // Weak responder reference must restore live views and not retain removed ones.
+        var weakSaved = SavedWindowFocus.none
+        autoreleasepool {
+            let transient = FocusableResponderView(frame: .init(x: 20, y: 20, width: 120, height: 24))
+            container.addSubview(transient)
+            XCTAssertTrue(window.makeFirstResponder(transient))
+            weakSaved = SavedWindowFocus.capture(in: window, within: container) ?? .none
+            XCTAssertTrue(weakSaved.responder === transient)
+            XCTAssertTrue(window.makeFirstResponder(otherField))
+            XCTAssertTrue(weakSaved.restore(in: window, requireVisibleInWindow: true))
+            XCTAssertTrue(window.firstResponder === transient)
+            XCTAssertTrue(window.makeFirstResponder(nil))
+            transient.removeFromSuperview()
+        }
+        XCTAssertNil(weakSaved.responder, "SavedWindowFocus must hold responders weakly")
+        XCTAssertFalse(weakSaved.restore(in: window))
+        XCTAssertTrue(weakSaved.isEmpty)
+    }
+
+    func testWorkspaceSidebarSelectionEnforcesSingleSectionAndPassiveRemovalReconciliation() {
+        let firstURL = URL(fileURLWithPath: "/tmp/first.txt").standardizedFileURL
+        let secondURL = URL(fileURLWithPath: "/tmp/second.txt").standardizedFileURL
+        let firstID = UUID()
+        let secondID = UUID()
+
+        let library = WorkspaceSidebarSelection.from(
+            SidebarSelectionChange(primary: .library(firstURL), libraryURLs: [firstURL, secondURL], playlistEntryIDs: [firstID])
+        )
+        XCTAssertEqual(library.primary, .library(firstURL))
+        XCTAssertEqual(library.libraryURLs, [firstURL, secondURL])
+        XCTAssertTrue(library.playlistEntryIDs.isEmpty)
+        XCTAssertTrue(library.isMultiSelection)
+
+        // Passive removal of primary retains surviving highlight with primary == nil.
+        let libraryAfterPrimaryRemoved = library.reconciledLibrary(availableURLs: [secondURL])
+        XCTAssertEqual(libraryAfterPrimaryRemoved, .library(primary: nil, urls: [secondURL]))
+        XCTAssertNil(libraryAfterPrimaryRemoved.primary)
+        XCTAssertEqual(libraryAfterPrimaryRemoved.reconciledLibrary(availableURLs: []), .none)
+
+        let playlist = WorkspaceSidebarSelection.from(
+            SidebarSelectionChange(primary: .playlist(firstID), libraryURLs: [firstURL], playlistEntryIDs: [firstID, secondID])
+        )
+        XCTAssertEqual(playlist.primary, .playlist(firstID))
+        XCTAssertTrue(playlist.libraryURLs.isEmpty)
+        XCTAssertEqual(playlist.playlistEntryIDs, [firstID, secondID])
+        let playlistAfterPrimaryRemoved = playlist.reconciledPlaylist(orderedAvailableIDs: [secondID])
+        XCTAssertEqual(playlistAfterPrimaryRemoved, .playlist(primary: nil, entryIDs: [secondID]))
+        XCTAssertEqual(playlistAfterPrimaryRemoved.reconciledPlaylist(orderedAvailableIDs: []), .none)
+
+        let window = WorkspaceSidebarSelection.from(SidebarSelectionChange(primary: .window(99)))
+        XCTAssertEqual(window, .window(99))
+        XCTAssertTrue(window.libraryURLs.isEmpty)
+        XCTAssertTrue(window.playlistEntryIDs.isEmpty)
+    }
+
     private func setFittingFrame(_ window: NSWindow, contentSize: NSSize, topLeftOffset: NSPoint) throws {
         let visible = try XCTUnwrap(window.screen).visibleFrame
         let minimum = window.frameRect(forContentRect: .init(origin: .zero, size: window.contentMinSize)).size
@@ -534,4 +672,21 @@ private final class TerminationCleanupProbe {
             replied = continuation
         }
     }
+}
+
+private final class SecurityScopedAccessCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _starts = 0
+    private var _stops = 0
+
+    var starts: Int { lock.withLock { _starts } }
+    var stops: Int { lock.withLock { _stops } }
+
+    func recordStart() { lock.withLock { _starts += 1 } }
+    func recordStop() { lock.withLock { _stops += 1 } }
+}
+
+@MainActor
+private final class FocusableResponderView: NSView {
+    override var acceptsFirstResponder: Bool { true }
 }

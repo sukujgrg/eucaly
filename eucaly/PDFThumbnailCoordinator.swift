@@ -5,22 +5,50 @@ import Foundation
 actor PDFThumbnailCoordinator {
     static let shared = PDFThumbnailCoordinator()
 
+    private nonisolated final class InFlightRequest {
+        let id: UUID
+        let task: Task<Void, Never>
+        let cancelOperation: @Sendable () -> Void
+        var waiters: [UUID: OneShotCompletion<PDFThumbnailRenderOutcome>]
+
+        init(
+            id: UUID,
+            waiterID: UUID,
+            waiterCompletion: OneShotCompletion<PDFThumbnailRenderOutcome>,
+            task: Task<Void, Never>,
+            cancelOperation: @escaping @Sendable () -> Void
+        ) {
+            self.id = id
+            self.waiters = [waiterID: waiterCompletion]
+            self.task = task
+            self.cancelOperation = cancelOperation
+        }
+    }
+
     private let maxConcurrentRequests = 6
     private let maxQueuedRenderCount = 16
     private let renderQueue: OperationQueue
     private let documentCache: PDFThumbnailDocumentCache
-    private var inFlightTasks: [String: Task<PDFThumbnailRenderOutcome, Never>] = [:]
+    private var inFlight: [String: InFlightRequest] = [:]
+    private let beforeRender: (@Sendable (URL, Int) -> Void)?
+    private let onCancel: (@Sendable (URL, Int) -> Void)?
 
-    private init() {
+    init(
+        beforeRender: (@Sendable (URL, Int) -> Void)? = nil,
+        onCancel: (@Sendable (URL, Int) -> Void)? = nil
+    ) {
         let renderQueue = OperationQueue()
         renderQueue.name = "eucaly.pdf-thumbnail-renderer"
         renderQueue.qualityOfService = .userInitiated
         renderQueue.maxConcurrentOperationCount = 1
         self.renderQueue = renderQueue
+        self.beforeRender = beforeRender
+        self.onCancel = onCancel
         documentCache = PDFThumbnailDocumentCache(renderQueue: renderQueue)
     }
 
     func thumbnail(for url: URL, pageIndex: Int, size: CGSize) async -> PDFThumbnailRenderOutcome {
+        guard !Task.isCancelled else { return .busy }
         let requestSize = ThumbnailCacheSizing.quantizedSize(from: size)
         let normalizedURL = url.standardizedFileURL
         let revision = PDFSourceRevision.current(for: normalizedURL)
@@ -31,50 +59,102 @@ actor PDFThumbnailCoordinator {
             revision: revision
         )
 
-        if let existingTask = inFlightTasks[cacheKey] {
-            return await existingTask.value
-        }
+        let waiterID = UUID()
+        let waiterCompletion = OneShotCompletion<PDFThumbnailRenderOutcome>()
+        let requestID: UUID
 
-        guard inFlightTasks.count < maxConcurrentRequests else {
-            return .busy
-        }
+        if let existing = inFlight[cacheKey] {
+            existing.waiters[waiterID] = waiterCompletion
+            requestID = existing.id
+        } else {
+            guard inFlight.count < maxConcurrentRequests else {
+                return .busy
+            }
 
-        guard renderQueue.operationCount < maxQueuedRenderCount else {
-            return .busy
-        }
+            guard renderQueue.operationCount < maxQueuedRenderCount else {
+                return .busy
+            }
 
-        let task = Task.detached(priority: .userInitiated) {
-            let outcome = await self.performThumbnail(
+            let operation = PDFThumbnailRenderOperation(
                 url: normalizedURL,
+                revision: revision,
                 pageIndex: pageIndex,
                 size: requestSize,
-                revision: revision
+                documentCache: documentCache,
+                beforeRender: beforeRender,
+                onCancel: onCancel
             )
-            await self.finishInFlight(cacheKey: cacheKey)
-            return outcome
+            let id = UUID()
+            let task = Task.detached(priority: .userInitiated) { [weak self] in
+                guard let self else {
+                    operation.cancel()
+                    return
+                }
+                let outcome = await self.performThumbnail(
+                    operation: operation,
+                    url: normalizedURL,
+                    revision: revision
+                )
+                await self.finishInFlight(cacheKey: cacheKey, requestID: id, outcome: outcome)
+            }
+            inFlight[cacheKey] = InFlightRequest(
+                id: id,
+                waiterID: waiterID,
+                waiterCompletion: waiterCompletion,
+                task: task,
+                cancelOperation: { operation.cancel() }
+            )
+            requestID = id
         }
-        inFlightTasks[cacheKey] = task
-        return await task.value
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                waiterCompletion.setHandler { outcome in
+                    continuation.resume(returning: outcome)
+                }
+            }
+        } onCancel: {
+            waiterCompletion.resolve(.busy)
+            Task {
+                await self.cancelWaiter(waiterID, cacheKey: cacheKey, requestID: requestID)
+            }
+        }
     }
 
-    private func finishInFlight(cacheKey: String) {
-        inFlightTasks.removeValue(forKey: cacheKey)
+    private func cancelWaiter(_ waiterID: UUID, cacheKey: String, requestID: UUID) {
+        guard let entry = inFlight[cacheKey], entry.id == requestID else { return }
+        entry.waiters.removeValue(forKey: waiterID)?.resolve(.busy)
+        if entry.waiters.isEmpty {
+            inFlight.removeValue(forKey: cacheKey)
+            entry.cancelOperation()
+            entry.task.cancel()
+        }
     }
+
+    private func finishInFlight(cacheKey: String, requestID: UUID, outcome: PDFThumbnailRenderOutcome) {
+        guard let entry = inFlight[cacheKey], entry.id == requestID else { return }
+        inFlight.removeValue(forKey: cacheKey)
+        for waiter in entry.waiters.values {
+            waiter.resolve(outcome)
+        }
+        entry.waiters.removeAll()
+    }
+
+    #if DEBUG
+    func inFlightRequestCountForTests() -> Int {
+        inFlight.count
+    }
+
+    func inFlightWaiterCountForTests() -> Int {
+        inFlight.values.reduce(0) { $0 + $1.waiters.count }
+    }
+    #endif
 
     private func performThumbnail(
+        operation: PDFThumbnailRenderOperation,
         url: URL,
-        pageIndex: Int,
-        size: CGSize,
         revision: PDFSourceRevision
     ) async -> PDFThumbnailRenderOutcome {
-        let operation = PDFThumbnailRenderOperation(
-            url: url,
-            revision: revision,
-            pageIndex: pageIndex,
-            size: size,
-            documentCache: documentCache
-        )
-
         let result = await withCheckedContinuation { continuation in
             operation.setCompletion { image in
                 continuation.resume(returning: image)
@@ -207,53 +287,54 @@ nonisolated private final class PDFThumbnailRenderOperation: Operation, @uncheck
     let pageIndex: Int
     let size: CGSize
     let documentCache: PDFThumbnailDocumentCache
-
-    private let completionLock = NSLock()
-    // Callers and the render queue share this state through completionLock.
-    private var completion: ((PDFThumbnailRenderResult?) -> Void)?
-    private var didFinish = false
-    private var finishedResult: PDFThumbnailRenderResult?
+    private let beforeRender: (@Sendable (URL, Int) -> Void)?
+    private let onCancel: (@Sendable (URL, Int) -> Void)?
+    private let completion = OneShotCompletion<PDFThumbnailRenderResult?>()
 
     init(
         url: URL,
         revision: PDFSourceRevision,
         pageIndex: Int,
         size: CGSize,
-        documentCache: PDFThumbnailDocumentCache
+        documentCache: PDFThumbnailDocumentCache,
+        beforeRender: (@Sendable (URL, Int) -> Void)? = nil,
+        onCancel: (@Sendable (URL, Int) -> Void)? = nil
     ) {
         self.url = url
         self.revision = revision
         self.pageIndex = pageIndex
         self.size = size
         self.documentCache = documentCache
+        self.beforeRender = beforeRender
+        self.onCancel = onCancel
     }
 
-    func setCompletion(_ completion: @escaping (PDFThumbnailRenderResult?) -> Void) {
-        completionLock.lock()
-        if didFinish {
-            let result = finishedResult
-            completionLock.unlock()
-            completion(result)
-            return
-        }
-
-        self.completion = completion
-        completionLock.unlock()
+    func setCompletion(_ handler: @escaping (PDFThumbnailRenderResult?) -> Void) {
+        completion.setHandler(handler)
     }
 
     override func cancel() {
         super.cancel()
-        finish(nil)
+        if completion.resolve(nil) {
+            onCancel?(url, pageIndex)
+        }
     }
 
     override func main() {
         guard !isCancelled else {
-            finish(nil)
+            completion.resolve(nil)
+            return
+        }
+
+        beforeRender?(url, pageIndex)
+
+        guard !isCancelled else {
+            completion.resolve(nil)
             return
         }
 
         guard let document = documentCache.document(for: url, revision: revision) else {
-            finish(nil)
+            completion.resolve(nil)
             return
         }
 
@@ -262,27 +343,11 @@ nonisolated private final class PDFThumbnailRenderOperation: Operation, @uncheck
         }
 
         guard !isCancelled else {
-            finish(nil)
+            completion.resolve(nil)
             return
         }
 
-        finish(image)
-    }
-
-    private func finish(_ result: PDFThumbnailRenderResult?) {
-        completionLock.lock()
-        guard !didFinish else {
-            completionLock.unlock()
-            return
-        }
-
-        didFinish = true
-        finishedResult = result
-        let completion = completion
-        self.completion = nil
-        completionLock.unlock()
-
-        completion?(result)
+        completion.resolve(image)
     }
 
     private func renderThumbnail(document: CGPDFDocument) -> PDFThumbnailRenderResult? {

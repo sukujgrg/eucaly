@@ -608,6 +608,46 @@ final class LibrarySearchModelTests: XCTestCase {
         XCTAssertEqual(model.queryPhase, .completed)
     }
 
+    func testCancelDebounceRetainsCompletedResultsAndIgnoresCancelledResponse() async throws {
+        let (index, directory) = try makeIndex()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("song.txt")
+        let entered = expectation(description: "Refresh search entered")
+        let gate = SearchQueryTestGate()
+        let model = LibrarySearchModel(index: index, debounce: {}, search: { _, files in
+            entered.fulfill()
+            await gate.wait()
+            return files.map { .init(url: $0, snippet: "Stale replacement") }
+        })
+        defer { model.cancelDebounce() }
+
+        model.setScopeFiles([url])
+        model.setQuery("amazing", currentSelectedURL: nil)
+        model.setResultsForTests(
+            [.init(url: url, snippet: "Retained snippet")],
+            query: "amazing",
+            currentSelectedURL: nil,
+            preferFirstResult: true
+        )
+        XCTAssertEqual(model.filteredResults.first?.snippet, "Retained snippet")
+
+        model.refreshSearch(currentSelectedURL: nil)
+        let pendingTask = model.pendingSearchTaskForTests
+        XCTAssertEqual(model.queryPhase, .pending)
+        XCTAssertEqual(model.filteredResults.first?.snippet, "Retained snippet")
+        await fulfillment(of: [entered], timeout: 3)
+
+        model.cancelDebounce()
+        XCTAssertEqual(model.queryPhase, .idle)
+        XCTAssertNil(model.pendingSearchTaskForTests)
+        XCTAssertEqual(model.filteredResults.first?.snippet, "Retained snippet")
+
+        await gate.open()
+        await pendingTask?.value
+        XCTAssertEqual(model.queryPhase, .idle)
+        XCTAssertEqual(model.filteredResults.first?.snippet, "Retained snippet")
+    }
+
     private func makeIndex() throws -> (LibraryTextSearchIndex, URL) {
         let directoryURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("eucaly-search-model-tests-\(UUID().uuidString)", isDirectory: true)

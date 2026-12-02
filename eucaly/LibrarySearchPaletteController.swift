@@ -5,7 +5,16 @@ import Combine
 /// The workspace retains the model; every opening gets fresh native controls.
 @MainActor
 final class LibrarySearchPalettePresenter {
-    private(set) var activeController: LibrarySearchPaletteController?
+    private enum PresentationState {
+        case dismissed
+        case presenting(LibrarySearchPaletteController)
+    }
+
+    private var state: PresentationState = .dismissed
+    var activeController: LibrarySearchPaletteController? {
+        if case .presenting(let controller) = state { return controller }
+        return nil
+    }
 
     var isPresented: Bool { activeController?.isPresented == true }
     var undoManager: UndoManager? {
@@ -31,7 +40,7 @@ final class LibrarySearchPalettePresenter {
             onRunAction: onRunAction, onOpenResult: onOpenResult,
             onAddResultToPlaylist: onAddResultToPlaylist,
             onDismiss: { [weak self] in self?.dismiss() })
-        activeController = controller
+        state = .presenting(controller)
         controller.attach(to: window, parent: parent, layoutGuide: layoutGuide)
         return true
     }
@@ -40,15 +49,44 @@ final class LibrarySearchPalettePresenter {
     func focusExistingSearch() -> Bool { activeController?.focusExistingSearch() ?? false }
 
     func dismiss() {
-        guard let controller = activeController else { return }
+        guard case .presenting(let controller) = state else { return }
         // Keep the query's undo owner installed while AppKit ends its editing.
         controller.retire()
-        if activeController === controller { activeController = nil }
+        if activeController === controller { state = .dismissed }
     }
 }
 
 @MainActor
 final class LibrarySearchPaletteController: NSViewController {
+    enum PalettePhase: Equatable {
+        case prepared
+        case presented
+        case retired
+    }
+
+    private struct PresentedSession {
+        weak var window: NSWindow?
+        weak var previousDefaultButton: NSButtonCell?
+        let handlers: Handlers
+        var subscriptions: Set<AnyCancellable> = []
+        var renderScheduled = false
+        var primaryTask: Task<Void, Never>?
+    }
+
+    private enum PaletteLifecycle {
+        case prepared(Handlers)
+        case presented(PresentedSession)
+        case retired
+
+        var phase: PalettePhase {
+            switch self {
+            case .prepared: return .prepared
+            case .presented: return .presented
+            case .retired: return .retired
+            }
+        }
+    }
+
     let model: LibrarySearchModel
     let queryUndoManager = UndoManager()
     let commandRouter = LibrarySearchCommandRouter()
@@ -61,14 +99,8 @@ final class LibrarySearchPaletteController: NSViewController {
     private let emptyLabel = NSTextField(wrappingLabelWithString: "")
     private let emptySymbol = NSImageView()
     private let emptyState = NSStackView()
-    private var subscriptions = Set<AnyCancellable>()
-    private var renderScheduled = false
-    private var isRetired = false
-    private(set) var primaryTask: Task<Void, Never>?
     private var lastQuery: String
-    private var handlers: Handlers?
-    private weak var previousDefaultButton: NSButtonCell?
-    private(set) weak var presentingWindow: NSWindow?
+    private var lifecycle: PaletteLifecycle
 
     private struct Handlers {
         let currentSelectedURL: () -> URL?
@@ -85,7 +117,21 @@ final class LibrarySearchPaletteController: NSViewController {
         onClose: { [weak self] in self?.requestDismissal() })
     private(set) lazy var resultsController = LibrarySearchResultsController(commandRouter: commandRouter)
     var searchField: LibrarySearchField { fieldController.field }
-    var isPresented: Bool { !isRetired && presentingWindow != nil && viewIfLoaded?.superview != nil }
+    var palettePhase: PalettePhase { lifecycle.phase }
+    var presentingWindow: NSWindow? {
+        if case .presented(let session) = lifecycle { return session.window }
+        return nil
+    }
+    var primaryTask: Task<Void, Never>? {
+        if case .presented(let session) = lifecycle { return session.primaryTask }
+        return nil
+    }
+    var isPresented: Bool {
+        if case .presented(let session) = lifecycle {
+            return session.window != nil && viewIfLoaded?.superview != nil
+        }
+        return false
+    }
     var ownsFirstResponder: Bool {
         guard let window = presentingWindow else { return false }
         if let editor = searchField.currentEditor(), window.firstResponder === editor { return true }
@@ -100,9 +146,9 @@ final class LibrarySearchPaletteController: NSViewController {
          onAddResultToPlaylist: @escaping (URL) -> LibrarySearchPlaylistAddResult,
          onDismiss: @escaping () -> Void) {
         self.model = model; lastQuery = model.query
-        handlers = Handlers(currentSelectedURL: currentSelectedURL,
+        lifecycle = .prepared(Handlers(currentSelectedURL: currentSelectedURL,
             onRunAction: onRunAction, onOpenResult: onOpenResult,
-            onAddResultToPlaylist: onAddResultToPlaylist, onDismiss: onDismiss)
+            onAddResultToPlaylist: onAddResultToPlaylist, onDismiss: onDismiss))
         super.init(nibName: nil, bundle: nil)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -213,8 +259,7 @@ final class LibrarySearchPaletteController: NSViewController {
     }
 
     func attach(to window: NSWindow, parent: NSViewController, layoutGuide: NSLayoutGuide) {
-        guard !isRetired, presentingWindow == nil, let content = window.contentView else { return }
-        presentingWindow = window
+        guard case .prepared(let handlers) = lifecycle, let content = window.contentView else { return }
         parent.addChild(self)
         view.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(view)
@@ -224,11 +269,17 @@ final class LibrarySearchPaletteController: NSViewController {
             view.topAnchor.constraint(equalTo: layoutGuide.topAnchor),
             view.bottomAnchor.constraint(equalTo: layoutGuide.bottomAnchor)
         ])
-        previousDefaultButton = window.defaultButtonCell
+        let previousDefaultButton = window.defaultButtonCell
         window.defaultButtonCell = primaryButton.cell as? NSButtonCell
-        model.objectWillChange.sink { [weak self] in self?.scheduleRender() }.store(in: &subscriptions)
+        var session = PresentedSession(
+            window: window,
+            previousDefaultButton: previousDefaultButton,
+            handlers: handlers
+        )
+        model.objectWillChange.sink { [weak self] in self?.scheduleRender() }.store(in: &session.subscriptions)
         NotificationCenter.default.publisher(for: NSWindow.willCloseNotification, object: window)
-            .sink { [weak self] _ in self?.requestDismissal() }.store(in: &subscriptions)
+            .sink { [weak self] _ in self?.requestDismissal() }.store(in: &session.subscriptions)
+        lifecycle = .presented(session)
         render()
         content.layoutSubtreeIfNeeded()
     }
@@ -240,24 +291,43 @@ final class LibrarySearchPaletteController: NSViewController {
     }
 
     func retire() {
-        guard !isRetired else { return }
-        isRetired = true
-        subscriptions.removeAll()
-        primaryTask?.cancel(); primaryTask = nil
+        let presentedSession: PresentedSession?
+        switch lifecycle {
+        case .retired:
+            return
+        case .prepared:
+            presentedSession = nil
+        case .presented(let session):
+            presentedSession = session
+        }
+        lifecycle = .retired
+        presentedSession?.primaryTask?.cancel()
         // End native focus ownership before detaching its focus-ring geometry.
         commandRouter.dismissSearch()
         fieldController.retire()
         resultsController.retire()
-        if let window = presentingWindow, window.defaultButtonCell === primaryButton.cell {
-            window.defaultButtonCell = previousDefaultButton
+        if let window = presentedSession?.window, window.defaultButtonCell === primaryButton.cell {
+            window.defaultButtonCell = presentedSession?.previousDefaultButton
         }
-        previousDefaultButton = nil
         queryUndoManager.removeAllActions()
         model.cancelDebounce()
-        handlers = nil
-        presentingWindow = nil
-        view.removeFromSuperview()
+        if isViewLoaded {
+            view.removeFromSuperview()
+        }
         removeFromParent()
+    }
+
+    private func updatePresentedSession(_ mutate: (inout PresentedSession) -> Void) {
+        guard case .presented(var session) = lifecycle else { return }
+        mutate(&session)
+        lifecycle = .presented(session)
+    }
+
+    private func cancelPrimaryTask() {
+        updatePresentedSession {
+            $0.primaryTask?.cancel()
+            $0.primaryTask = nil
+        }
     }
 
     override func cancelOperation(_ sender: Any?) { requestDismissal() }
@@ -273,48 +343,49 @@ final class LibrarySearchPaletteController: NSViewController {
     }
 
     private func setQuery(_ query: String) {
-        guard isPresented, let handlers else { return }
-        primaryTask?.cancel(); primaryTask = nil
+        guard isPresented, case .presented(let session) = lifecycle else { return }
+        cancelPrimaryTask()
         clearFeedback()
-        model.setQuery(query, currentSelectedURL: handlers.currentSelectedURL())
+        model.setQuery(query, currentSelectedURL: session.handlers.currentSelectedURL())
         render()
     }
 
     private func commitQuery() {
-        guard isPresented, model.trimmedQuery.count >= LibrarySearchModel.minimumCharacterCount,
-              let handlers else { return }
+        guard isPresented, case .presented(let session) = lifecycle,
+              model.trimmedQuery.count >= LibrarySearchModel.minimumCharacterCount else { return }
         let model = model
-        let selected = handlers.currentSelectedURL()
+        let selected = session.handlers.currentSelectedURL()
         let query = model.query
-        primaryTask?.cancel()
-        primaryTask = Task { [weak self] in
+        cancelPrimaryTask()
+        let task = Task { [weak self] in
             // A task can be queued when its native owner is dismissed or a new
             // query is accepted. Reject it before it can begin another request.
             guard !Task.isCancelled, self?.isPresented == true, model.query == query else { return }
             let url = await model.searchImmediately(currentSelectedURL: selected)
             guard let self, !Task.isCancelled, self.isPresented else { return }
-            self.primaryTask = nil
+            self.updatePresentedSession { $0.primaryTask = nil }
             if let url { self.openResult(url) }
         }
+        updatePresentedSession { $0.primaryTask = task }
     }
 
     private func scheduleRender() {
-        guard isPresented, !renderScheduled else { return }
-        renderScheduled = true
+        guard isPresented, case .presented(let session) = lifecycle, !session.renderScheduled else { return }
+        updatePresentedSession { $0.renderScheduled = true }
         // ObservableObject publishes before mutation. Apply one native snapshot
         // after the model commit, coalescing the related query/result updates.
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.renderScheduled = false
+            self.updatePresentedSession { $0.renderScheduled = false }
             guard self.isPresented else { return }
             self.render()
         }
     }
 
     private func render() {
-        guard isPresented, handlers != nil else { return }
+        guard isPresented, case .presented = lifecycle else { return }
         if model.query != lastQuery {
-            primaryTask?.cancel(); primaryTask = nil
+            cancelPrimaryTask()
             clearFeedback(); lastQuery = model.query
         }
         let state = presentation
@@ -351,11 +422,11 @@ final class LibrarySearchPaletteController: NSViewController {
     }
 
     private func addToPlaylist(_ url: URL) -> LibrarySearchPlaylistAddResult {
-        guard isPresented, let handlers else { return .failed("Library search is closed.") }
+        guard isPresented, case .presented(let session) = lifecycle else { return .failed("Library search is closed.") }
         guard let entry = model.filteredResults.first(where: { $0.url == url }) else {
             return .failed("This search result is no longer available.")
         }
-        let result = handlers.onAddResultToPlaylist(url)
+        let result = session.handlers.onAddResultToPlaylist(url)
         guard isPresented else { return result }
         let title = entry.title
         let announcement: String
@@ -383,21 +454,23 @@ final class LibrarySearchPaletteController: NSViewController {
     }
 
     private func requestDismissal() {
-        guard isPresented else { return }
-        handlers?.onDismiss()
+        guard isPresented, case .presented(let session) = lifecycle else { return }
+        session.handlers.onDismiss()
     }
 
     private func runAction(_ action: LibraryCommandPaletteAction) {
-        guard isPresented, model.matchingActions.contains(action), let handlers else { return }
-        let run = handlers.onRunAction
-        handlers.onDismiss()
+        guard isPresented, case .presented(let session) = lifecycle,
+              model.matchingActions.contains(action) else { return }
+        let run = session.handlers.onRunAction
+        session.handlers.onDismiss()
         run(action)
     }
 
     private func openResult(_ url: URL) {
-        guard isPresented, model.filteredResults.contains(where: { $0.url == url }), let handlers else { return }
-        let open = handlers.onOpenResult
-        handlers.onDismiss()
+        guard isPresented, case .presented(let session) = lifecycle,
+              model.filteredResults.contains(where: { $0.url == url }) else { return }
+        let open = session.handlers.onOpenResult
+        session.handlers.onDismiss()
         open(url)
     }
 

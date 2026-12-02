@@ -271,28 +271,19 @@ nonisolated final class ProjectionImageLoader: @unchecked Sendable {
 
 nonisolated private final class ProjectionImageOperation: Operation, @unchecked Sendable {
     private let work: @Sendable (ProjectionImageOperation) throws -> CGImage
-    private let completionLock = NSLock()
-    private var completion: ((Result<CGImage, Error>) -> Void)?
-    private var result: Result<CGImage, Error>?
+    private let completion = OneShotCompletion<Result<CGImage, Error>>()
 
     init(work: @escaping @Sendable (ProjectionImageOperation) throws -> CGImage) {
         self.work = work
     }
 
-    func setCompletion(_ completion: @escaping (Result<CGImage, Error>) -> Void) {
-        completionLock.lock()
-        if let result {
-            completionLock.unlock()
-            completion(result)
-        } else {
-            self.completion = completion
-            completionLock.unlock()
-        }
+    func setCompletion(_ handler: @escaping (Result<CGImage, Error>) -> Void) {
+        completion.setHandler(handler)
     }
 
     override func cancel() {
         super.cancel()
-        finish(.failure(CancellationError()))
+        completion.resolve(.failure(CancellationError()))
     }
 
     func checkCancellation() throws {
@@ -304,22 +295,9 @@ nonisolated private final class ProjectionImageOperation: Operation, @unchecked 
             try checkCancellation()
             let image = try autoreleasepool { try work(self) }
             try checkCancellation()
-            finish(.success(image))
+            completion.resolve(.success(image))
         } catch {
-            finish(.failure(error))
+            completion.resolve(.failure(error))
         }
-    }
-
-    private func finish(_ result: Result<CGImage, Error>) {
-        completionLock.lock()
-        guard self.result == nil else {
-            completionLock.unlock()
-            return
-        }
-        self.result = result
-        let completion = completion
-        self.completion = nil
-        completionLock.unlock()
-        completion?(result)
     }
 }

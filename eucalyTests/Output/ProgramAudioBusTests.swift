@@ -572,6 +572,74 @@ final class ProgramAudioBusTests: XCTestCase {
                            "Every buffer in a preroll handoff must reach the encoded audio clock")
         }
     }
+
+    func testLifecycleAndConsolidatedSourceStateTeardownRejectPostStopMutations() async throws {
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2))
+        let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 960))
+        pcm.frameLength = 960
+        for channel in 0..<2 { pcm.floatChannelData![channel].initialize(repeating: 0.25, count: 960) }
+
+        let bus = ProgramAudioBus(deliverStems: { _, _, _ in })
+        defer { bus.stop() }
+
+        let initial = await bus.lifecycleSnapshotForTests()
+        XCTAssertEqual(initial.phase, "idle")
+        XCTAssertEqual(initial.sourceCount, 0)
+
+        let fgID = UUID()
+        let bgID = UUID()
+        bus.setBackground(true, id: bgID)
+        bus.setGain(0.5, id: bgID)
+        bus.setGain(1.0, id: fgID)
+        XCTAssertTrue(bus.append([.init(pcm, at: .zero)], id: fgID))
+
+        let populated = await bus.lifecycleSnapshotForTests()
+        XCTAssertEqual(populated.phase, "idle")
+        XCTAssertEqual(populated.sourceCount, 2)
+
+        bus.remove(bgID)
+        let afterRemove = await bus.lifecycleSnapshotForTests()
+        XCTAssertEqual(afterRemove.sourceCount, 1, "Removing a source must clear its consolidated SourceState entry.")
+
+        let callbacks = AtomicBusCounters()
+        bus.setSourceFailureHandler { _, _ in
+            callbacks.recordFailure()
+        }
+        bus.start(at: CMClockGetTime(CMClockGetHostTimeClock()))
+        let running = await bus.lifecycleSnapshotForTests()
+        XCTAssertEqual(running.phase, "running")
+
+        bus.stop()
+        let stopped = await bus.lifecycleSnapshotForTests()
+        XCTAssertEqual(stopped.phase, "stopped")
+        XCTAssertEqual(stopped.sourceCount, 0)
+
+        // Post-stop mutations, failure reports, delivery updates, and start attempts must be ignored.
+        bus.setGain(1.0, id: fgID)
+        bus.setBackground(true, id: bgID)
+        _ = bus.append([.init(pcm, at: .zero)], id: fgID)
+        bus.sourceFailed(fgID, reason: "late failure")
+        bus.updateDelivery { callbacks.recordDeliveryUpdate() }
+        bus.start(at: CMClockGetTime(CMClockGetHostTimeClock()))
+
+        let afterStop = await bus.lifecycleSnapshotForTests()
+        XCTAssertEqual(afterStop.phase, "stopped")
+        XCTAssertEqual(afterStop.sourceCount, 0)
+        XCTAssertEqual(callbacks.failureCount, 0)
+        XCTAssertEqual(callbacks.deliveryUpdateCount, 0)
+    }
+}
+
+nonisolated private final class AtomicBusCounters: @unchecked Sendable {
+    private let lock = NSLock()
+    private var failures = 0
+    private var deliveryUpdates = 0
+
+    var failureCount: Int { lock.withLock { failures } }
+    var deliveryUpdateCount: Int { lock.withLock { deliveryUpdates } }
+
+    func recordFailure() { lock.withLock { failures += 1 } }
+    func recordDeliveryUpdate() { lock.withLock { deliveryUpdates += 1 } }
 }
 
 

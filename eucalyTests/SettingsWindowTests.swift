@@ -80,6 +80,45 @@ final class SettingsWindowTests: XCTestCase {
         XCTAssertFalse(descendants(NSButton.self, in: controller.settings.view).contains { $0.title == "Save" })
     }
 
+    func testSettingsTabsUseUnifiedPresentationModeAndMountedDetailLifecycle() throws {
+        let fixture = NativeSettingsFixture(savedPane: "projection")
+        defer { fixture.close() }
+        let settings = fixture.controller.settings
+
+        XCTAssertEqual(settings.outputs.presentationMode, .hidden)
+        XCTAssertEqual(settings.profiles.presentationMode, .hidden)
+        XCTAssertEqual(settings.workspaces.presentationMode, .hidden)
+
+        fixture.controller.show(pane: .outputs)
+        XCTAssertEqual(settings.outputs.presentationMode, .presented)
+        XCTAssertEqual(settings.profiles.presentationMode, .hidden)
+        XCTAssertEqual(settings.workspaces.presentationMode, .hidden)
+        XCTAssertNotNil(settings.outputs.destinationEditor)
+
+        // Transition Outputs detail: destination -> empty -> destination.
+        let savedDestinations = fixture.store.document.destinations
+        fixture.store.edit { $0.destinations.removeAll() }
+        settings.outputs.reload()
+        XCTAssertNil(settings.outputs.destinationEditor)
+        fixture.store.edit { $0.destinations = savedDestinations }
+        settings.outputs.reload()
+        XCTAssertNotNil(settings.outputs.destinationEditor)
+
+        settings.select(.profiles)
+        XCTAssertEqual(settings.outputs.presentationMode, .hidden)
+        XCTAssertEqual(settings.profiles.presentationMode, .presented)
+        XCTAssertNotNil(settings.profiles.profileEditor)
+
+        settings.select(.workspaces)
+        XCTAssertEqual(settings.profiles.presentationMode, .hidden)
+        XCTAssertEqual(settings.workspaces.presentationMode, .presented)
+
+        fixture.controller.close()
+        XCTAssertEqual(settings.outputs.presentationMode, .hidden)
+        XCTAssertEqual(settings.profiles.presentationMode, .hidden)
+        XCTAssertEqual(settings.workspaces.presentationMode, .hidden)
+    }
+
     func testGeneralControlsApplyPreferencesAndUseTheSharedUpdater() async throws {
         let fixture = NativeSettingsFixture()
         defer { fixture.close() }

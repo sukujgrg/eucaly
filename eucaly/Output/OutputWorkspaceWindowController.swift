@@ -273,61 +273,21 @@ final class OutputWorkspaceControls {
     // The hosting bridge's toolbar belongs to these controls as well. Keeping
     // it with its host prevents reuse of another workspace's native item state.
     var toolbar: NSToolbar?
-    private struct WeakRef<Object: AnyObject> {
-        weak var value: Object?
-    }
-
-    private enum SavedFocus {
-        case none
-        case responder(WeakRef<NSResponder>)
-        case fieldEditor(WeakRef<NSTextField>, NSRange)
-    }
-
     weak var host: OutputWorkspaceWindowController?
     var window: NSWindow? { host?.window }
-    private var savedFocus: SavedFocus = .none
+    private var savedFocus: SavedWindowFocus = .none
 
     init(session: PresentationSession, commands: OutputWorkspaceCommands, content: NSViewController, badge: OutputWorkspaceTabBadge) {
         self.session = session; self.commands = commands; self.content = content; self.badge = badge
         renamer = OutputWorkspaceRenamer(profiles: session.outputCoordinator.profiles)
     }
     func rememberFocus(in window: NSWindow) {
-        if let editor = window.firstResponder as? NSTextView, editor.isFieldEditor,
-           let field = editingField(in: content.view, editor: editor) {
-            savedFocus = .fieldEditor(.init(value: field), editor.selectedRange())
-        } else if let view = window.firstResponder as? NSView, view.isDescendant(of: content.view) {
-            savedFocus = .responder(.init(value: view))
+        if let captured = SavedWindowFocus.capture(in: window, within: content.view) {
+            savedFocus = captured
         }
-    }
-    private func editingField(in view: NSView, editor: NSTextView) -> NSTextField? {
-        if let field = view as? NSTextField, field.currentEditor() === editor { return field }
-        for child in view.subviews {
-            if let field = editingField(in: child, editor: editor) { return field }
-        }
-        return nil
     }
     func restoreFocus(in window: NSWindow) {
-        switch savedFocus {
-        case .none:
-            window.makeFirstResponder(nil)
-        case .responder(let ref):
-            guard let responder = ref.value else {
-                savedFocus = .none
-                window.makeFirstResponder(nil)
-                return
-            }
-            window.makeFirstResponder(responder)
-        case .fieldEditor(let ref, let selection):
-            guard let field = ref.value else {
-                savedFocus = .none
-                window.makeFirstResponder(nil)
-                return
-            }
-            // Begin native field editing synchronously before restoring its
-            // selection; merely assigning firstResponder can defer select-all.
-            field.selectText(nil)
-            field.currentEditor()?.selectedRange = selection
-        }
+        savedFocus.restore(in: window)
     }
 }
 

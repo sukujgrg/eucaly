@@ -16,6 +16,22 @@ extension OutputWorkspaceCommands: LibraryFileTrashWorkspace {}
 
 @MainActor
 final class LibraryFileTrashController {
+    private enum Phase {
+        case preparing
+        case confirming(
+            candidate: LibraryFileActionService.Candidate,
+            alert: NSAlert,
+            continuation: CheckedContinuation<Bool, Never>
+        )
+        case moving(
+            candidate: LibraryFileActionService.Candidate,
+            reservation: OutputCoordinator.FileRemovalReservation,
+            isCancelled: Bool
+        )
+        case cancelled
+        case finished
+    }
+
     private final class Request {
         let url: URL
         let root: URL
@@ -25,9 +41,7 @@ final class LibraryFileTrashController {
         let isCurrent: () -> Bool
         let reportError: (String) -> Void
         let cancellation = LibraryFileActionCancellation()
-        var isCancelled = false
-        var alert: NSAlert?
-        var confirmationReply: ((Bool) -> Void)?
+        var phase: Phase = .preparing
 
         init(url: URL, root: URL, window: NSWindow, workspace: any LibraryFileTrashWorkspace,
              knownFileURLs: Set<URL>, isCurrent: @escaping () -> Bool, reportError: @escaping (String) -> Void) {
@@ -72,36 +86,57 @@ final class LibraryFileTrashController {
 
     func cancel() {
         guard let request = active else { return }
-        request.isCancelled = true
         request.cancellation.cancel()
-        if let sheet = request.alert?.window, let parent = sheet.sheetParent {
-            parent.endSheet(sheet, returnCode: .cancel)
+        switch request.phase {
+        case .preparing:
+            request.phase = .cancelled
+        case .confirming(_, let alert, let continuation):
+            request.phase = .cancelled
+            let sheet = alert.window
+            if let parent = sheet.sheetParent {
+                parent.endSheet(sheet, returnCode: .cancel)
+            }
+            sheet.orderOut(nil)
+            continuation.resume(returning: false)
+        case .moving(let candidate, let reservation, _):
+            request.phase = .moving(candidate: candidate, reservation: reservation, isCancelled: true)
+        case .cancelled, .finished:
+            break
         }
-        request.alert?.window.orderOut(nil)
-        reply(to: request, approved: false)
     }
 
     private func isValid(_ request: Request) -> Bool {
-        active === request && !request.isCancelled && request.window?.isVisible == true && request.isCurrent()
+        guard active === request, request.window?.isVisible == true, request.isCurrent() else { return false }
+        switch request.phase {
+        case .preparing, .confirming:
+            return true
+        case .moving(_, _, let isCancelled):
+            return !isCancelled
+        case .cancelled, .finished:
+            return false
+        }
     }
 
     private func perform(_ request: Request) async {
-        defer { if active === request { active = nil } }
-        var reservation: OutputCoordinator.FileRemovalReservation?
-        var candidate: LibraryFileActionService.Candidate?
         var removed = false
         var resultingURL: URL?
         defer {
-            if let reservation, let candidate {
-                request.workspace.finishFileRemoval(reservation, candidate: candidate, removed: removed, resultingURL: resultingURL)
+            if case .moving(let candidate, let reservation, _) = request.phase {
+                request.workspace.finishFileRemoval(
+                    reservation,
+                    candidate: candidate,
+                    removed: removed,
+                    resultingURL: resultingURL
+                )
             }
+            request.phase = .finished
+            if active === request { active = nil }
         }
         do {
             let prepared = try await service.prepareMoveToTrash(
                 url: request.url, under: request.root,
                 knownFileURLs: request.workspace.referencedFileURLs.union(request.knownFileURLs).union([request.url]),
                 cancellation: request.cancellation)
-            candidate = prepared
             guard isValid(request) else { return }
             guard canRemove(prepared, request: request) else { return }
             guard await confirm(prepared, request: request), isValid(request) else { return }
@@ -113,7 +148,7 @@ final class LibraryFileTrashController {
                 request.reportError(problem)
                 return
             case .admitted(let token):
-                reservation = token
+                request.phase = .moving(candidate: prepared, reservation: token, isCancelled: false)
             }
             let receipt = try await service.moveToTrash(prepared, cancellation: request.cancellation)
             resultingURL = receipt.resultingURL
@@ -149,21 +184,19 @@ final class LibraryFileTrashController {
         alert.addButton(withTitle: "Move to Trash").hasDestructiveAction = true
         alert.addButton(withTitle: "Cancel")
         guard isValid(request), window.attachedSheet == nil else { return false }
-        request.alert = alert
         return await withCheckedContinuation { continuation in
-            request.confirmationReply = { continuation.resume(returning: $0) }
+            request.phase = .confirming(candidate: candidate, alert: alert, continuation: continuation)
             beginSheet(alert, window) { [weak self, weak request] response in
                 guard let self, let request else { return }
-                request.alert?.window.orderOut(nil)
-                self.reply(to: request, approved: response == .alertFirstButtonReturn)
+                self.resolveConfirmation(for: request, approved: response == .alertFirstButtonReturn)
             }
         }
     }
 
-    private func reply(to request: Request, approved: Bool) {
-        let completion = request.confirmationReply
-        request.confirmationReply = nil
-        request.alert = nil
-        completion?(approved)
+    private func resolveConfirmation(for request: Request, approved: Bool) {
+        guard case .confirming(_, let alert, let continuation) = request.phase else { return }
+        request.phase = .preparing
+        alert.window.orderOut(nil)
+        continuation.resume(returning: approved)
     }
 }

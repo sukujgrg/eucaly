@@ -9,13 +9,73 @@ public struct ContentView: View {
     private let workspaceCommands: OutputWorkspaceCommands
     private let workspaceMenu: OutputWorkspaceMenuController
     private let controlPreferences: UserDefaults
+    private struct ImportIntentSnapshot: Equatable {
+        let previewToken: UUID
+        let editorFingerprint: LyricsEditorImportFingerprint
+        let workspaceSelection: WorkspaceSidebarSelection
+        let previewSelection: Slide.ID?
+        let selectedAudio: URL?
+        let activeAudio: URL?
+        let audioPlaybackState: PresentationSession.BackgroundAudioPlaybackState
+    }
+
+    private struct ActiveImport {
+        let id: UUID
+        let cancellation: LibraryImportCancellation
+        let baselineIntent: ImportIntentSnapshot
+        var intentSuperseded = false
+    }
+
+    private enum ImportState {
+        case idle
+        case importing(ActiveImport)
+
+        var isImporting: Bool {
+            if case .importing = self { return true }
+            return false
+        }
+
+        mutating func supersedeIntent() {
+            if case .importing(var active) = self {
+                active.intentSuperseded = true
+                self = .importing(active)
+            }
+        }
+    }
+
+    private struct LibraryProjectionState {
+        var folderURL: URL?
+        var markdownFiles: [URL] = []
+        var previewLibraryFiles: [URL] = []
+        var backgroundAudioLibraryFiles: [URL] = []
+        var backgroundAudioLibraryURLSet: Set<URL> = []
+        var fileDisplayNames: [URL: String] = [:]
+        var appliedInventoryRevision: UInt64?
+        var isLoading = false
+        var loadFailure: LibraryLoadFailure?
+        var revision = 0
+        var displayedRootURL: URL?
+        var rootAccess: SecurityScopedAccess?
+
+        var securityScopedRootURL: URL? { rootAccess?.url }
+
+        mutating func updateRootAccess(_ url: URL?) -> Bool {
+            guard rootAccess?.url != url else { return false }
+            rootAccess?.release()
+            rootAccess = url.map { SecurityScopedAccess(url: $0) }
+            return true
+        }
+
+        mutating func releaseRootAccess() {
+            rootAccess?.release()
+            rootAccess = nil
+        }
+    }
+
     @State private var hasInitializedControls = false
     @State private var importPanel = LibraryImportPanelController()
     @State private var fileTrashController = LibraryFileTrashController()
-    @State private var importRequestID: UUID?
-    @State private var importCancellation: LibraryImportCancellation?
-    @State private var isImporting = false
-    @State private var importSelectionGeneration = UUID()
+    @State private var importState: ImportState = .idle
     @StateObject private var lyricsEditor = LyricsEditorSession()
     @State private var lyricsEditorFocusController = PlainTextEditorFocusController()
     @State private var lyricsCleanupController = LyricsCleanupController()
@@ -24,13 +84,8 @@ public struct ContentView: View {
     @ObservedObject private var backgroundSettings: WorkspaceBackgroundSettings
     @ObservedObject private var projectionDisplays: ProjectionDisplayManager
     @StateObject private var flow: PresentationFlowController
-    @State private var folderURL: URL?
-    @State private var markdownFiles: [URL] = []
-    @State private var previewLibraryFiles: [URL] = []
-    @State private var backgroundAudioLibraryFiles: [URL] = []
-    @State private var backgroundAudioLibraryURLSet: Set<URL> = []
-    @State private var selectedLibraryURLs: [URL] = []
-    @State private var selectedPlaylistEntryIDs: [UUID] = []
+    @State private var libraryProjection = LibraryProjectionState()
+    @State private var workspaceSelection: WorkspaceSidebarSelection = .none
     @StateObject private var playlistStore: PlaylistStore
     @AppStorage("libraryRootPath") private var libraryRootPath: String = ""
     @AppStorage("libraryRootBookmark") private var libraryRootBookmark: String = ""
@@ -38,27 +93,32 @@ public struct ContentView: View {
     @AppStorage("windowCaptureFrameRate") private var windowCaptureFrameRate: Int = 30
     @State private var backgroundAudioVolumeDraft: Double = 1.0
     @State private var backgroundAudioVolumeDebounceToken = UUID()
-    @State private var fileDisplayNames: [URL: String] = [:]
     @State private var newFileWarning: String? = nil
-    @State private var sidebarSelection: SidebarSelection? = nil
     @State private var selectedAudioURL: URL? = nil
     @State private var librarySearch: LibrarySearchModel
     @State private var libraryScrollRequest: LibraryScrollRequest?
     private let libraryInventory: LibraryInventoryStore
-    @State private var appliedInventoryRevision: UInt64?
-    @State private var isLibraryLoading: Bool = false
-    @State private var libraryLoadFailure: LibraryLoadFailure?
-    @State private var libraryRevision: Int = 0
-    @State private var displayedLibraryRootURL: URL? = nil
     @State private var lyricsProjectionSize: CGSize?
     @FocusState private var focusedDetailTarget: DetailFocusTarget?
-    @State private var securityScopedRoot: URL? = nil
     @StateObject private var screenCaptureManager = ScreenCaptureManager.shared
     @EnvironmentObject private var appUpdateViewModel: AppUpdateViewModel
     @State private var isEditorPreviewAreaCollapsed: Bool = false
     private let playlistDirectoryName = "Playlist"
     private let windowCaptureFrameRateOptions = [24, 30, 60]
     private let libraryFileScanner = LibraryFileScannerService()
+
+    private var isImporting: Bool { importState.isImporting }
+    private var sidebarSelection: SidebarSelection? { workspaceSelection.primary }
+    private var selectedLibraryURLs: [URL] { workspaceSelection.libraryURLs }
+    private var selectedPlaylistEntryIDs: [UUID] { workspaceSelection.playlistEntryIDs }
+    private var markdownFiles: [URL] { libraryProjection.markdownFiles }
+    private var previewLibraryFiles: [URL] { libraryProjection.previewLibraryFiles }
+    private var backgroundAudioLibraryFiles: [URL] { libraryProjection.backgroundAudioLibraryFiles }
+    private var backgroundAudioLibraryURLSet: Set<URL> { libraryProjection.backgroundAudioLibraryURLSet }
+    private var isLibraryLoading: Bool { libraryProjection.isLoading }
+    private var libraryLoadFailure: LibraryLoadFailure? { libraryProjection.loadFailure }
+    private var libraryRevision: Int { libraryProjection.revision }
+    private var securityScopedRoot: URL? { libraryProjection.securityScopedRootURL }
 
     init(session: PresentationSession, commands: OutputWorkspaceCommands, workspaceMenu: OutputWorkspaceMenuController,
          librarySearch: LibrarySearchModel? = nil, playlistStore: PlaylistStore? = nil,
@@ -107,8 +167,7 @@ public struct ContentView: View {
 
     /// Editor is only available for a single selected lyrics file.
     private var isCurrentSelectionMediaFile: Bool {
-        if selectedLibraryURLs.count > 1 { return true }
-        if selectedPlaylistEntryIDs.count > 1 { return true }
+        if workspaceSelection.isMultiSelection { return true }
         guard let url = currentSelectedURL else { return false }
         let kind = LibraryFileKind(url: url)
         switch kind {
@@ -159,6 +218,9 @@ public struct ContentView: View {
                                                  willClose: handleControlsWillClose,
                                                  editorFileURL: { lyricsEditor.isEditing ? lyricsEditor.sourceURL : nil },
                                                  canSaveLyrics: { hasActiveEditorPane && canSaveEditorContent },
+                                                 isEditingLyrics: { hasActiveEditorPane },
+                                                 isEditorPreviewSynced: { lyricsEditor.isPreviewSynchronized },
+                                                 hasSecurityScopedAccess: { libraryProjection.rootAccess != nil },
                                                  didRemoveFile: handleRemovedLibraryFile)
                     .frame(width: 0, height: 0)
             )
@@ -223,14 +285,14 @@ public struct ContentView: View {
         .onChange(of: session.backgroundAudioURL) { _, newValue in
             selectedAudioURL = newValue?.standardizedFileURL
         }
-        .onChange(of: libraryRevision) { _, _ in
+        .onChange(of: libraryProjection.revision) { _, _ in
             guard let selected = selectedAudioURL?.standardizedFileURL,
                   !backgroundAudioLibraryURLSet.contains(selected) else { return }
-            importSelectionGeneration = UUID()
+            importState.supersedeIntent()
             selectedAudioURL = session.backgroundAudioURL?.standardizedFileURL
         }
         .onChange(of: session.backgroundAudioPlaybackState) { _, _ in
-            importSelectionGeneration = UUID()
+            importState.supersedeIntent()
         }
         .onChange(of: backgroundAudioVolume) { _, newValue in
             handleBackgroundAudioVolumeChange(newValue)
@@ -254,7 +316,7 @@ public struct ContentView: View {
         cancelFileImport()
         cancelPreviewLoad()
         librarySearch.cancelDebounce()
-        isLibraryLoading = false
+        libraryProjection.isLoading = false
         librarySearch.setIndexing(false)
         releaseSecurityScopedAccess()
         // Capture views release their own streams when removed. The surviving
@@ -320,7 +382,7 @@ public struct ContentView: View {
             onPickWindow: pickWindowForPreview,
             onClearSelectedWindow: clearSelectedWindowFromSidebar,
             setSelectedAudioURL: { selection in
-                importSelectionGeneration = UUID()
+                importState.supersedeIntent()
                 selectedAudioURL = selection
             },
             setBackgroundAudioLoop: { session.setBackgroundAudioLoop($0) },
@@ -406,9 +468,13 @@ public struct ContentView: View {
             sidebarSelection: sidebarSelection
         )
         NewLyricsAction.apply(state: &state, clearPreview: clearPreviewDocument)
-        selectedLibraryURLs = []
-        selectedPlaylistEntryIDs = state.selectedPlaylistEntryIDs
-        setSidebarSelectionWithoutLoading(state.sidebarSelection)
+        if case .playlist(let id) = state.sidebarSelection {
+            workspaceSelection = .playlist(primary: id, entryIDs: state.selectedPlaylistEntryIDs)
+        } else if !state.selectedPlaylistEntryIDs.isEmpty {
+            workspaceSelection = .playlist(primary: nil, entryIDs: state.selectedPlaylistEntryIDs)
+        } else {
+            workspaceSelection = .single(state.sidebarSelection)
+        }
         isEditorPreviewAreaCollapsed = false
         newFileWarning = nil
     }
@@ -464,7 +530,7 @@ public struct ContentView: View {
     }
 
     private func handleEditorAction(_ action: EditorPaneAction) {
-        importSelectionGeneration = UUID()
+        importState.supersedeIntent()
         switch action {
         case .close:
             requestEditorExit(.closeEditor)
@@ -487,7 +553,7 @@ public struct ContentView: View {
     @discardableResult
     private func requestEditorExit(_ action: EditorExitAction) -> Bool {
         lyricsCleanupController.cancel()
-        importSelectionGeneration = UUID()
+        importState.supersedeIntent()
         guard lyricsEditor.isEditing else {
             performEditorExit(action)
             return true
@@ -797,32 +863,37 @@ public struct ContentView: View {
         }
     }
 
+    private func currentImportIntentSnapshot() -> ImportIntentSnapshot {
+        ImportIntentSnapshot(
+            previewToken: previewLoadToken,
+            editorFingerprint: lyricsEditor.importFingerprint,
+            workspaceSelection: workspaceSelection,
+            previewSelection: flow.previewSelectionID,
+            selectedAudio: selectedAudioURL,
+            activeAudio: session.backgroundAudioURL,
+            audioPlaybackState: session.backgroundAudioPlaybackState
+        )
+    }
+
     private func startFileImport(_ urls: [URL], root: URL, source: LibraryImportPanelController.Source) {
         guard !urls.isEmpty, !isImporting else { return }
         let requestID = UUID()
         let cancellation = LibraryImportCancellation()
-        let selectionGeneration = importSelectionGeneration
-        let previewToken = previewLoadToken
-        let editorFingerprint = lyricsEditor.importFingerprint
-        let sidebar = sidebarSelection
-        let previewSelection = flow.previewSelectionID
-        let selectedAudio = selectedAudioURL
-        let activeAudio = session.backgroundAudioURL
-        let audioPlaybackState = session.backgroundAudioPlaybackState
-        importRequestID = requestID
-        importCancellation = cancellation
-        isImporting = true
+        let activeImport = ActiveImport(
+            id: requestID,
+            cancellation: cancellation,
+            baselineIntent: currentImportIntentSnapshot()
+        )
+        importState = .importing(activeImport)
         newFileWarning = nil
         Task {
             let result = await LibraryFileImportService.shared.importFiles(urls, into: root, cancellation: cancellation)
-            guard importRequestID == requestID else { return }
-            importRequestID = nil
-            importCancellation = nil
-            isImporting = false
-            guard !cancellation.isCancelled,
+            guard case .importing(let active) = importState, active.id == requestID else { return }
+            importState = .idle
+            guard !active.cancellation.isCancelled,
                   libraryRootURL?.standardizedFileURL == root.standardizedFileURL else { return }
             if !result.importedURLs.isEmpty {
-                folderURL = root
+                libraryProjection.folderURL = root
                 // The import service already publishes this completed mutation.
                 if let snapshot = libraryInventory.snapshot(root: root) { applyLibraryInventory(snapshot) }
                 loadPlaylists()
@@ -833,12 +904,8 @@ public struct ContentView: View {
                 // Follow-up selection can prompt to save or start audio, so it
                 // additionally requires the requesting controls to remain active.
                 let maySelectImport = workspaceCommands.isActive
-                    && importSelectionGeneration == selectionGeneration
-                    && previewLoadToken == previewToken
-                    && lyricsEditor.importFingerprint == editorFingerprint
-                    && sidebarSelection == sidebar && flow.previewSelectionID == previewSelection
-                    && selectedAudioURL == selectedAudio && session.backgroundAudioURL == activeAudio
-                    && session.backgroundAudioPlaybackState == audioPlaybackState
+                    && !active.intentSuperseded
+                    && currentImportIntentSnapshot() == active.baselineIntent
                 if maySelectImport {
                     switch source {
                     case .library:
@@ -861,10 +928,10 @@ public struct ContentView: View {
     }
 
     private func cancelFileImport() {
-        importCancellation?.cancel()
-        importCancellation = nil
-        importRequestID = nil
-        isImporting = false
+        if case .importing(let active) = importState {
+            active.cancellation.cancel()
+            importState = .idle
+        }
     }
 
     private func moveLibraryFileToTrash(_ url: URL) {
@@ -887,7 +954,7 @@ public struct ContentView: View {
         guard shouldRestartPendingPreview
                 || libraryRootURL?.standardizedFileURL == candidate.rootURL.standardizedFileURL
                 || markdownFiles.contains(where: candidate.matches) else { return }
-        importSelectionGeneration = UUID()
+        importState.supersedeIntent()
         if case .library(let url) = sidebarSelection, candidate.matches(url) {
             setSidebarSelectionWithoutLoading(nil)
         }
@@ -912,14 +979,14 @@ public struct ContentView: View {
 
     private func applyLibraryInventory(_ snapshot: LibraryInventoryStore.Snapshot) {
         guard libraryRootURL?.standardizedFileURL == snapshot.root else { return }
-        let rootChanged = displayedLibraryRootURL != snapshot.root
-        if rootChanged { appliedInventoryRevision = nil }
+        let rootChanged = libraryProjection.displayedRootURL != snapshot.root
+        if rootChanged { libraryProjection.appliedInventoryRevision = nil }
         _ = applyLibraryMetadata(snapshot.metadata, for: snapshot.root)
-        isLibraryLoading = snapshot.isLoading
-        libraryLoadFailure = snapshot.failure
+        libraryProjection.isLoading = snapshot.isLoading
+        libraryProjection.loadFailure = snapshot.failure
         librarySearch.setIndexing(snapshot.isLoading)
-        if !snapshot.isLoading, appliedInventoryRevision != snapshot.revision {
-            appliedInventoryRevision = snapshot.revision
+        if !snapshot.isLoading, libraryProjection.appliedInventoryRevision != snapshot.revision {
+            libraryProjection.appliedInventoryRevision = snapshot.revision
             // Content/title edits can retain identical URLs. Refresh each private
             // query against the newly committed index without resetting it.
             librarySearch.refreshSearch(currentSelectedURL: currentSelectedURL)
@@ -931,27 +998,27 @@ public struct ContentView: View {
         _ metadata: [LibraryTextSearchIndex.FileMetadata],
         for root: URL
     ) -> [URL] {
-        displayedLibraryRootURL = root.standardizedFileURL
+        libraryProjection.displayedRootURL = root.standardizedFileURL
         let state = LibrarySidebarState.make(from: metadata)
         let listsUnchanged = state.listsMatch(
-            markdownFiles: markdownFiles,
-            previewLibraryFiles: previewLibraryFiles,
-            backgroundAudioLibraryFiles: backgroundAudioLibraryFiles
+            markdownFiles: libraryProjection.markdownFiles,
+            previewLibraryFiles: libraryProjection.previewLibraryFiles,
+            backgroundAudioLibraryFiles: libraryProjection.backgroundAudioLibraryFiles
         )
-        let titlesUnchanged = state.titlesMatch(fileDisplayNames)
+        let titlesUnchanged = state.titlesMatch(libraryProjection.fileDisplayNames)
 
         if !listsUnchanged {
-            markdownFiles = state.markdownFiles
-            previewLibraryFiles = state.previewLibraryFiles
-            backgroundAudioLibraryFiles = state.backgroundAudioLibraryFiles
-            backgroundAudioLibraryURLSet = state.backgroundAudioURLs
+            libraryProjection.markdownFiles = state.markdownFiles
+            libraryProjection.previewLibraryFiles = state.previewLibraryFiles
+            libraryProjection.backgroundAudioLibraryFiles = state.backgroundAudioLibraryFiles
+            libraryProjection.backgroundAudioLibraryURLSet = state.backgroundAudioURLs
         }
         librarySearch.setScopeFiles(state.previewLibraryFiles)
         if !titlesUnchanged {
-            fileDisplayNames.merge(state.displayNames) { _, new in new }
+            libraryProjection.fileDisplayNames.merge(state.displayNames) { _, new in new }
         }
         if !listsUnchanged || !titlesUnchanged {
-            libraryRevision &+= 1
+            libraryProjection.revision &+= 1
             playlistStore.refreshResolvedSidebarItems(titleForURL: displayName(for:))
         }
         reconcileLibrarySelection()
@@ -1090,29 +1157,23 @@ public struct ContentView: View {
     }
 
     private func updateLibraryRootAccess(_ url: URL?) {
-        guard securityScopedRoot != url else { return }
+        guard libraryProjection.updateRootAccess(url) else { return }
         fileTrashController.cancel()
-        securityScopedRoot?.stopAccessingSecurityScopedResource()
-        securityScopedRoot = url
-        if let url {
-            _ = url.startAccessingSecurityScopedResource()
-        }
     }
 
     private func releaseSecurityScopedAccess() {
-        securityScopedRoot?.stopAccessingSecurityScopedResource()
-        securityScopedRoot = nil
+        libraryProjection.releaseRootAccess()
     }
 
     private func selectBackgroundAudio(_ url: URL) {
         guard permitFileUse(url) else { return }
-        importSelectionGeneration = UUID()
+        importState.supersedeIntent()
         session.selectBackgroundAudio(url)
     }
 
     @discardableResult
     private func clearBackgroundAudio() -> Bool {
-        importSelectionGeneration = UUID()
+        importState.supersedeIntent()
         return session.clearBackgroundAudio()
     }
 
@@ -1132,7 +1193,7 @@ public struct ContentView: View {
         }
         ensurePlaylistDirectory(in: root)
         playlistStore.load(fromRoot: root)
-        folderURL = root
+        libraryProjection.folderURL = root
         libraryInventory.ensureLoaded(root: root)
         if let snapshot = libraryInventory.snapshot(root: root) { applyLibraryInventory(snapshot) }
         // Load does not publish labels; refresh once after inventory titles are warm.
@@ -1150,7 +1211,7 @@ public struct ContentView: View {
 
     private func displayName(for url: URL) -> String {
         let standardizedURL = url.standardizedFileURL
-        if let name = fileDisplayNames[standardizedURL], !name.isEmpty { return name }
+        if let name = libraryProjection.fileDisplayNames[standardizedURL], !name.isEmpty { return name }
         return standardizedURL.lastPathComponent
     }
 
@@ -1173,8 +1234,8 @@ public struct ContentView: View {
 
     @MainActor
     private func previewLibrarySearchResult(_ url: URL) {
-        if let root = libraryRootURL, folderURL?.standardizedFileURL != root.standardizedFileURL {
-            folderURL = root
+        if let root = libraryRootURL, libraryProjection.folderURL?.standardizedFileURL != root.standardizedFileURL {
+            libraryProjection.folderURL = root
             loadMarkdownFiles(from: root)
         }
 
@@ -1213,7 +1274,7 @@ public struct ContentView: View {
     private func refreshPlaylistSidebarTitles(including urls: [URL] = []) {
         LibraryFileDisplayNames.ensureMissing(
             urls: urls + playlistStore.resolvedURLs,
-            in: &fileDisplayNames,
+            in: &libraryProjection.fileDisplayNames,
             using: libraryFileScanner
         )
         playlistStore.refreshResolvedSidebarItems(titleForURL: displayName(for:))
@@ -1222,7 +1283,7 @@ public struct ContentView: View {
     @discardableResult
     private func commitPlaylistAdd(_ url: URL, after anchorID: UUID?) -> UUID? {
         LibraryFileDisplayNames.ensureMissing(
-            urls: [url], in: &fileDisplayNames, using: libraryFileScanner)
+            urls: [url], in: &libraryProjection.fileDisplayNames, using: libraryFileScanner)
         return playlistStore.add(url: url, after: anchorID, titleForURL: displayName(for:))
     }
 
@@ -1237,38 +1298,17 @@ public struct ContentView: View {
     }
 
     private func reconcilePlaylistSelection() {
-        let ordered = playlistStore.entries.map(\.id)
-        let reconciled = PlaylistSelectionReconciliation(
-            selectedIDs: Set(selectedPlaylistEntryIDs),
-            primaryID: selectedPlaylistEntryID,
-            availableIDs: Set(ordered),
-            orderedAvailableIDs: ordered
-        )
-        // Preserve operator click order among survivors.
-        let nextOrder = selectedPlaylistEntryIDs.filter { reconciled.selectedIDs.contains($0) }
-        if selectedPlaylistEntryIDs != nextOrder {
-            selectedPlaylistEntryIDs = nextOrder
-        }
-        if case .playlist = sidebarSelection, reconciled.primaryID == nil {
-            // Removing a saved row retires its sidebar identity, not its accepted
-            // Preview or an editor draft. Surviving highlights remain selected.
-            sidebarSelection = nil
+        let next = workspaceSelection.reconciledPlaylist(orderedAvailableIDs: playlistStore.entries.map(\.id))
+        if workspaceSelection != next {
+            workspaceSelection = next
         }
     }
 
     private func reconcileLibrarySelection() {
         let available = Set(previewLibraryFiles.map(\.standardizedFileURL))
-        let primaryURL: URL? = if case .library(let url) = sidebarSelection { url } else { nil }
-        let reconciled = LibrarySelectionReconciliation(
-            selectedURLs: selectedLibraryURLs,
-            primaryURL: primaryURL,
-            availableURLs: available
-        )
-        if selectedLibraryURLs != reconciled.selectedURLs {
-            selectedLibraryURLs = reconciled.selectedURLs
-        }
-        if case .library = sidebarSelection, reconciled.primaryURL == nil {
-            sidebarSelection = nil
+        let next = workspaceSelection.reconciledLibrary(availableURLs: available)
+        if workspaceSelection != next {
+            workspaceSelection = next
         }
     }
 
@@ -1358,20 +1398,20 @@ public struct ContentView: View {
     private func refreshLibrary() {
         if let root = libraryRootURL {
             ensurePlaylistDirectory(in: root)
-            folderURL = root
+            libraryProjection.folderURL = root
             loadMarkdownFiles(
                 from: root
             )
             loadPlaylists()
             return
         }
-        isLibraryLoading = false
-        libraryLoadFailure = nil
+        libraryProjection.isLoading = false
+        libraryProjection.loadFailure = nil
         loadPlaylists()
     }
 
     private func toggleBackgroundAudioPlayback() {
-        importSelectionGeneration = UUID()
+        importState.supersedeIntent()
         deferSessionChange {
             if session.isBackgroundAudioPlaying {
                 session.pauseBackgroundAudio()
@@ -1382,14 +1422,14 @@ public struct ContentView: View {
     }
 
     private func stopBackgroundAudioPlayback() {
-        importSelectionGeneration = UUID()
+        importState.supersedeIntent()
         deferSessionChange {
             session.stopBackgroundAudioPlayback()
         }
     }
 
     private func seekBackgroundAudio(to time: Double) {
-        importSelectionGeneration = UUID()
+        importState.supersedeIntent()
         deferSessionChange {
             session.seekBackgroundAudio(to: time)
         }
@@ -1408,15 +1448,11 @@ public struct ContentView: View {
     private func handleSidebarSelectionRequest(_ change: SidebarSelectionChange) -> Bool {
         guard permitSidebarSelection(change) else { return false }
         // An explicit same-file selection also supersedes import auto-opening.
-        importSelectionGeneration = UUID()
+        importState.supersedeIntent()
         let request = SidebarSelectionRequest(change: change)
         let selection = change.primary
 
-        if change.admitsWithoutRecomposingPreview(
-            currentPrimary: sidebarSelection,
-            selectedLibraryURLs: selectedLibraryURLs,
-            selectedPlaylistEntryIDs: selectedPlaylistEntryIDs
-        ) {
+        if change.admitsWithoutRecomposingPreview(against: workspaceSelection) {
             return true
         }
 
@@ -1442,25 +1478,7 @@ public struct ContentView: View {
     }
 
     private func applySidebarSelectionState(_ change: SidebarSelectionChange) {
-        sidebarSelection = change.primary
-        switch change.primary {
-        case .library:
-            selectedLibraryURLs = change.libraryURLs.isEmpty
-                ? change.primary.flatMap { if case .library(let url) = $0 { return [url] }; return nil } ?? []
-                : change.libraryURLs
-            selectedPlaylistEntryIDs = []
-        case .playlist:
-            selectedLibraryURLs = []
-            let ids = change.playlistEntryIDs
-            if ids.isEmpty, case .playlist(let id) = change.primary {
-                selectedPlaylistEntryIDs = [id]
-            } else {
-                selectedPlaylistEntryIDs = ids
-            }
-        case .window, .none:
-            selectedLibraryURLs = []
-            selectedPlaylistEntryIDs = []
-        }
+        workspaceSelection = .from(change)
     }
 
     private func permitSidebarSelection(_ change: SidebarSelectionChange) -> Bool {
@@ -1529,8 +1547,7 @@ public struct ContentView: View {
     }
 
     private var selectedPlaylistEntryID: UUID? {
-        guard case .playlist(let id) = sidebarSelection else { return nil }
-        return id
+        workspaceSelection.primaryPlaylistEntryID
     }
 
     private func saveEditorDraft() -> Bool {
@@ -1581,11 +1598,11 @@ public struct ContentView: View {
             guard permitFileUse(fileURL) else { return false }
             let parentDir = fileURL.deletingLastPathComponent()
             let rootURL = libraryRootURL
-            let didAccessRoot = rootURL?.startAccessingSecurityScopedResource() ?? false
-            let didAccessParent = parentDir.startAccessingSecurityScopedResource()
+            let rootAccess = rootURL.map { SecurityScopedAccess(url: $0) }
+            let parentAccess = SecurityScopedAccess(url: parentDir)
             defer {
-                if didAccessParent { parentDir.stopAccessingSecurityScopedResource() }
-                if didAccessRoot { rootURL?.stopAccessingSecurityScopedResource() }
+                parentAccess.release()
+                rootAccess?.release()
             }
 
             try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
@@ -1594,7 +1611,7 @@ public struct ContentView: View {
             lyricsEditor.markSaved(to: fileURL)
             if let root = libraryRootURL {
                 libraryRootPath = root.path
-                folderURL = root
+                libraryProjection.folderURL = root
             }
             loadPlaylists()
             setSidebarSelectionWithoutLoading(.library(fileURL))
@@ -1742,24 +1759,12 @@ public struct ContentView: View {
     }
 
     private func setSidebarSelectionWithoutLoading(_ selection: SidebarSelection?) {
-        sidebarSelection = selection
-        switch selection {
-        case .playlist(let id):
-            selectedPlaylistEntryIDs = [id]
-            selectedLibraryURLs = []
-        case .library(let url):
-            selectedLibraryURLs = [url.standardizedFileURL]
-            selectedPlaylistEntryIDs = []
-        case .window, .none:
-            selectedLibraryURLs = []
-            selectedPlaylistEntryIDs = []
-        }
+        workspaceSelection = .single(selection)
     }
 
     private func loadWindowPreview(for windowID: CGWindowID) {
         setPreviewSource(.window(windowID))
-        selectedLibraryURLs = []
-        selectedPlaylistEntryIDs = []
+        workspaceSelection = .window(windowID)
         lyricsEditor.endEditing()
 
         guard isWindowCaptureSupported else {
@@ -1812,7 +1817,7 @@ public struct ContentView: View {
     }
 
     private func beginLyricsEditing() {
-        importSelectionGeneration = UUID()
+        importState.supersedeIntent()
         guard canEditSelection, let url = previewLyricsSourceURL() else { return }
         if lyricsEditor.isEditing {
             requestEditorExit(.editLyrics(url))
@@ -1836,7 +1841,7 @@ public struct ContentView: View {
     }
 
     private func beginCurrentLyricsEditing() {
-        importSelectionGeneration = UUID()
+        importState.supersedeIntent()
         guard canEditCurrentLyrics, let url = currentLyricsSourceURL else { return }
         if lyricsEditor.isEditing {
             requestEditorExit(.editCurrentLyrics(url))

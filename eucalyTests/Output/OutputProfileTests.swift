@@ -322,6 +322,30 @@ final class OutputProfileTests: XCTestCase {
         XCTAssertEqual(OutputTypographyOverride(italic: true).resolve(inheriting: base).fontName, base.fontName)
         XCTAssertEqual(OutputTypographyOverride(italic: true).resolve(inheriting: base).size, 70)
     }
+
+    func testOutputDestinationSettersDoNotCrossConvertMonitorAndNetworkTypes() throws {
+        let target = ProjectionMonitorTarget(identity: UUID().uuidString, name: "House")
+        var native = OutputDestinationConfiguration(name: "Native", profileID: OutputProfile.audienceID, monitor: target)
+        native.networkSettings = .init(sourceName: "Accidental NDI")
+        XCTAssertEqual(native.destination, .monitor(target), "networkSettings setter must never convert a monitor destination into NDI.")
+        native.networkSettings = nil
+        XCTAssertEqual(native.destination, .monitor(target), "networkSettings = nil must never wipe a monitor destination.")
+
+        var unassigned = OutputDestinationConfiguration(name: "Unassigned", profileID: OutputProfile.audienceID, monitor: nil)
+        unassigned.networkSettings = .init(sourceName: "Accidental NDI")
+        XCTAssertEqual(unassigned.destination, .none)
+
+        var omt = OutputDestinationConfiguration(name: "OMT", profileID: OutputProfile.audienceID, monitor: nil)
+        omt.omt = .init(sourceName: "Original OMT")
+        let updatedOMT = NetworkOutputSettings(sourceName: "Updated OMT")
+        omt.networkSettings = updatedOMT
+        XCTAssertEqual(omt.destination, .omt(updatedOMT))
+        omt.monitor = target
+        XCTAssertEqual(omt.destination, .omt(updatedOMT), "monitor setter must never overwrite a network destination.")
+
+        let decoded = try JSONDecoder().decode(OutputDestinationConfiguration.self, from: try JSONEncoder().encode(omt))
+        XCTAssertEqual(decoded, omt)
+    }
 }
 
 @MainActor

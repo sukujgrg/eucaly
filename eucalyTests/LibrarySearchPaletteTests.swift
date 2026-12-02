@@ -258,6 +258,47 @@ final class LibrarySearchPaletteTests: XCTestCase {
         }
     }
 
+    func testPaletteLifecycleTransitionsPreparedPresentedAndRetired() async throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        try await fixture.prepareResults()
+
+        let standalone = LibrarySearchPaletteController(
+            model: fixture.model,
+            currentSelectedURL: { nil },
+            onRunAction: { _ in },
+            onOpenResult: { _ in },
+            onAddResultToPlaylist: { _ in .added },
+            onDismiss: {}
+        )
+        XCTAssertEqual(standalone.palettePhase, .prepared)
+        XCTAssertFalse(standalone.isPresented)
+        XCTAssertNil(standalone.presentingWindow)
+
+        let controller = try fixture.present()
+        XCTAssertEqual(controller.palettePhase, .presented)
+        XCTAssertTrue(controller.isPresented)
+        XCTAssertTrue(controller.presentingWindow === fixture.window)
+        XCTAssertTrue(fixture.window.defaultButtonCell === controller.primaryButton.cell)
+
+        fixture.presenter.dismiss()
+        XCTAssertEqual(controller.palettePhase, .retired)
+        XCTAssertFalse(controller.isPresented)
+        XCTAssertNil(controller.presentingWindow)
+        XCTAssertNil(fixture.presenter.activeController)
+        XCTAssertTrue(fixture.window.defaultButtonCell === fixture.previousButton.cell)
+
+        // Post-retire attach and actions remain permanently inert.
+        let layoutGuide = try XCTUnwrap(fixture.window.contentLayoutGuide as? NSLayoutGuide)
+        controller.attach(to: fixture.window, parent: fixture.root, layoutGuide: layoutGuide)
+        XCTAssertEqual(controller.palettePhase, .retired)
+        XCTAssertFalse(controller.isPresented)
+        XCTAssertFalse(controller.focusExistingSearch())
+        controller.performPrimaryAction()
+        XCTAssertTrue(fixture.opened.isEmpty)
+        XCTAssertTrue(fixture.actions.isEmpty)
+    }
+
     private func resultCell(in controller: LibrarySearchPaletteController) throws -> NSTableCellView {
         let table = controller.resultsController.table
         table.layoutSubtreeIfNeeded()

@@ -48,6 +48,7 @@ static void release_saved(void) {
     saved = NULL; saved_count = 0;
 }
 int eucaly_mach_inherit_begin(mach_port_t port) {
+    if (port == MACH_PORT_NULL) return -1;
     pthread_mutex_lock(&inheritance);
     if (mach_ports_lookup(mach_task_self(), &saved, &saved_count) != KERN_SUCCESS || saved_count > 3) {
         release_saved(); pthread_mutex_unlock(&inheritance); return -1;

@@ -26,19 +26,50 @@ final class ManageProfilesController: NSViewController, NSTableViewDataSource, N
     let addProfile = NSButton()
     let removeProfile = NSButton(title: "−", target: nil, action: nil)
     private let profileActions = NSStackView()
-    private(set) var selectedID: UUID?
+    enum PresentationMode: Equatable {
+        case hidden
+        case presented
+    }
+
     private enum DetailKey: Hashable { case profile(UUID), empty, recoveryBlocked }
-    private var detailKey: DetailKey?
-    private var child: NSViewController?
+    private enum MountedDetail {
+        case none
+        case profile(id: UUID, editor: OutputProfileEditor)
+        case recoveryBlocked(NSView)
+        case empty(NSView)
+
+        var key: DetailKey? {
+            switch self {
+            case .none: return nil
+            case .profile(let id, _): return .profile(id)
+            case .recoveryBlocked: return .recoveryBlocked
+            case .empty: return .empty
+            }
+        }
+
+        var editor: OutputProfileEditor? {
+            if case .profile(_, let editor) = self { return editor }
+            return nil
+        }
+
+        var noticeView: NSView? {
+            switch self {
+            case .recoveryBlocked(let view), .empty(let view): return view
+            case .none, .profile: return nil
+            }
+        }
+    }
+
+    private(set) var selectedID: UUID?
+    private var mountedDetail: MountedDetail = .none
     private var profileForm: OutputProfileEditor?
-    private var detailNotice: NSView?
     private var rows: [OutputSettingsListDetailChrome.ListRow] = []
     private var reloadingTable = false
     private var reloadTask: Task<Void, Never>?
     private var subscriptions = Set<AnyCancellable>()
-    private(set) var isPresented = false
-    private var isSuspended = false
-    var profileEditor: OutputProfileEditor? { child as? OutputProfileEditor }
+    private(set) var presentationMode: PresentationMode = .hidden
+    var isPresented: Bool { presentationMode == .presented }
+    var profileEditor: OutputProfileEditor? { mountedDetail.editor }
 
     init(coordinator: OutputCoordinator) {
         self.coordinator = coordinator
@@ -80,9 +111,8 @@ final class ManageProfilesController: NSViewController, NSTableViewDataSource, N
     }
 
     func setPresented(_ value: Bool) {
-        isPresented = value
-        isSuspended = !value
-        if value {
+        presentationMode = value ? .presented : .hidden
+        if presentationMode == .presented {
             reload()
             profileEditor?.render(force: true)
         } else {
@@ -99,7 +129,7 @@ final class ManageProfilesController: NSViewController, NSTableViewDataSource, N
     }
 
     func scheduleReload() {
-        guard !isSuspended, reloadTask == nil else { return }
+        guard presentationMode == .presented, reloadTask == nil else { return }
         reloadTask = Task { @MainActor [weak self] in
             await Task.yield()
             guard let self, !Task.isCancelled else { return }
@@ -137,7 +167,7 @@ final class ManageProfilesController: NSViewController, NSTableViewDataSource, N
         if recovering { key = .recoveryBlocked }
         else if let id = selectedID { key = .profile(id) }
         else { key = .empty }
-        if detailKey != key {
+        if mountedDetail.key != key {
             finishEditing()
             buildDetail(key)
         }
@@ -167,11 +197,8 @@ final class ManageProfilesController: NSViewController, NSTableViewDataSource, N
     }
 
     private func buildDetail(_ key: DetailKey) {
-        detailKey = key
-        let previous = child
-        child = nil
-        detailNotice?.removeFromSuperview()
-        detailNotice = nil
+        let previousEditor = mountedDetail.editor
+        mountedDetail.noticeView?.removeFromSuperview()
         switch key {
         case .profile(let id):
             let editor: OutputProfileEditor
@@ -187,21 +214,26 @@ final class ManageProfilesController: NSViewController, NSTableViewDataSource, N
                 addChild(editor)
                 outputSettingsPin(editor.view, to: chrome.detailHost)
             }
-            child = editor
+            mountedDetail = .profile(id: id, editor: editor)
         case .recoveryBlocked:
             discardForm()
+            var notice: NSView?
             chrome.showEmptyNotice(
                 "Settings recovery is in progress on the Outputs tab. Recover there before editing profiles.",
-                replacing: &detailNotice
+                replacing: &notice
             )
+            mountedDetail = notice.map { .recoveryBlocked($0) } ?? .none
         case .empty:
             discardForm()
-            chrome.showEmptyNotice("Select a profile.", replacing: &detailNotice)
+            var notice: NSView?
+            chrome.showEmptyNotice("Select a profile.", replacing: &notice)
+            mountedDetail = notice.map { .empty($0) } ?? .none
         }
-        if previous !== child {
-            previous?.view.isHidden = true
+        let nextEditor = mountedDetail.editor
+        if previousEditor !== nextEditor {
+            previousEditor?.view.isHidden = true
         }
-        child?.view.isHidden = false
+        nextEditor?.view.isHidden = false
     }
 
     private func discardForm() {

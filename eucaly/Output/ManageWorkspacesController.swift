@@ -14,10 +14,16 @@ final class ManageWorkspacesController: NSViewController, NSTableViewDataSource,
     let capacityLabel = outputSettingsLabel(secondary: true)
     let deletionLabel = outputSettingsLabel(secondary: true)
     let messageLabel = outputSettingsLabel(secondary: true)
+    enum PresentationMode: Equatable {
+        case hidden
+        case presented
+    }
+
     private(set) var selectedID: UUID?
     private let renamer: OutputWorkspaceRenamer
     var renameField: NSTextField? { renamer.field }
-    private(set) var isPresented = false
+    private(set) var presentationMode: PresentationMode = .hidden
+    var isPresented: Bool { presentationMode == .presented }
     private var reloading = false
     private var reloadTask: Task<Void, Never>?
     private var subscriptions = Set<AnyCancellable>()
@@ -74,12 +80,12 @@ final class ManageWorkspacesController: NSViewController, NSTableViewDataSource,
         reload()
     }
     func setPresented(_ value: Bool) {
-        isPresented = value
-        if value { _ = view; reload() }
+        presentationMode = value ? .presented : .hidden
+        if presentationMode == .presented { _ = view; reload() }
         else { reloadTask?.cancel(); reloadTask = nil; playbackSubscriptions.removeAll() }
     }
     private func scheduleReload() {
-        guard isPresented, reloadTask == nil else { return }
+        guard presentationMode == .presented, reloadTask == nil else { return }
         reloadTask = Task { @MainActor [weak self] in
             await Task.yield()
             guard let self, !Task.isCancelled else { return }

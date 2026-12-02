@@ -299,6 +299,58 @@ final class OutputDefaultTests: XCTestCase {
         XCTAssertNotNil(try? item("Manage Outputs…", in: controls.network.menu))
     }
 
+    func testQuickControlsMountingStateTransitionsParkedMountedAndRetired() {
+        let store = OutputProfileStore()
+        let outputs = OutputCoordinator(profiles: store, displays: ProjectionDisplayManager(displays: { [] }), driverFactory: { FakeOutputDriver() })
+        defer { outputs.stop() }
+        let controls = OutputQuickControlsController(outputs: outputs, workspaceID: OutputWorkspaceRecord.primaryID, manageOutputs: {})
+        let window = NSWindow(contentRect: .init(x: -10000, y: -10000, width: 400, height: 200),
+            styleMask: .titled, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let toolbar = NSToolbar(identifier: "eucaly.test.mount.\(UUID())")
+        let otherToolbar = NSToolbar(identifier: "eucaly.test.other.\(UUID())")
+
+        XCTAssertNil(controls.hostWindow)
+        XCTAssertNil(controls.mountedToolbar)
+        XCTAssertFalse(controls.mountingState.isRetired)
+        XCTAssertNil(controls.mountingState.activeWindow)
+
+        window.toolbar = toolbar
+        controls.mount(on: window, toolbar: toolbar)
+        XCTAssertTrue(controls.hostWindow === window)
+        XCTAssertTrue(controls.mountedToolbar === toolbar)
+        XCTAssertTrue(controls.mountingState.activeWindow === window)
+
+        // Swapping another workspace's toolbar onto the window invalidates the live mount.
+        window.toolbar = otherToolbar
+        XCTAssertNil(controls.mountingState.activeWindow)
+
+        // Parking clears hostWindow while retaining toolbar identity.
+        controls.park(toolbar: toolbar)
+        XCTAssertNil(controls.hostWindow)
+        XCTAssertTrue(controls.mountedToolbar === toolbar)
+        XCTAssertFalse(controls.mountingState.isRetired)
+
+        // Retiring transitions permanently to .retired and ignores further mount attempts.
+        controls.retire()
+        XCTAssertTrue(controls.mountingState.isRetired)
+        XCTAssertNil(controls.hostWindow)
+        XCTAssertNil(controls.mountedToolbar)
+        XCTAssertFalse(controls.network.isEnabled)
+        XCTAssertFalse(controls.appearance.isEnabled)
+        XCTAssertFalse(controls.background.isEnabled)
+
+        window.toolbar = toolbar
+        controls.mount(on: window, toolbar: toolbar)
+        controls.hostWindow = window
+        controls.mountedToolbar = toolbar
+        XCTAssertTrue(controls.mountingState.isRetired)
+        XCTAssertNil(controls.hostWindow)
+        XCTAssertNil(controls.mountedToolbar)
+        XCTAssertNil(controls.mountingState.activeWindow)
+    }
+
     func testQuickFontSizesUseProfilePointsAndEditInPlace() throws {
         let store = OutputProfileStore()
         let outputs = OutputCoordinator(profiles: store, displays: ProjectionDisplayManager(displays: { [] }), driverFactory: { FakeOutputDriver() })
