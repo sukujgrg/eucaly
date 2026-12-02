@@ -47,13 +47,93 @@ struct OutputAudioListeningState: Equatable {
 
 @MainActor
 final class OutputQuickControlsController: NSObject, ObservableObject {
+    struct WeakMount {
+        weak var window: NSWindow?
+        weak var toolbar: NSToolbar?
+
+        var isLive: Bool {
+            guard let window, let toolbar else { return false }
+            return window.toolbar === toolbar
+        }
+    }
+
+    enum MountingState {
+        struct WeakToolbar {
+            weak var value: NSToolbar?
+        }
+
+        case parked(toolbar: WeakToolbar)
+        case mounted(WeakMount)
+        case retired
+
+        var isRetired: Bool {
+            if case .retired = self { return true }
+            return false
+        }
+
+        var activeWindow: NSWindow? {
+            guard case .mounted(let mount) = self, mount.isLive else { return nil }
+            return mount.window
+        }
+    }
+
+    private(set) var mountingState: MountingState = .parked(toolbar: .init(value: nil))
+
     /// Window that presents the background open panel. The toolbar installs this
     /// only while its toolbar is the window's mounted toolbar; unit tests set it
     /// when exercising sheet admission.
-    weak var hostWindow: NSWindow?
+    var hostWindow: NSWindow? {
+        get {
+            switch mountingState {
+            case .mounted(let mount): return mount.window
+            case .parked, .retired: return nil
+            }
+        }
+        set {
+            guard !mountingState.isRetired else { return }
+            let toolbar = mountedToolbar
+            if let window = newValue {
+                mountingState = .mounted(WeakMount(window: window, toolbar: toolbar))
+            } else {
+                mountingState = .parked(toolbar: .init(value: toolbar))
+            }
+        }
+    }
+
     /// Mounted toolbar identity used to refuse Choose… after an in-window switch
     /// parks these controls while a stale hostWindow might still point at the window.
-    weak var mountedToolbar: NSToolbar?
+    var mountedToolbar: NSToolbar? {
+        get {
+            switch mountingState {
+            case .parked(let ref): return ref.value
+            case .mounted(let mount): return mount.toolbar
+            case .retired: return nil
+            }
+        }
+        set {
+            guard !mountingState.isRetired else { return }
+            switch mountingState {
+            case .parked:
+                mountingState = .parked(toolbar: .init(value: newValue))
+            case .mounted(var mount):
+                mount.toolbar = newValue
+                mountingState = .mounted(mount)
+            case .retired:
+                break
+            }
+        }
+    }
+
+    func mount(on window: NSWindow, toolbar: NSToolbar) {
+        guard !mountingState.isRetired else { return }
+        mountingState = .mounted(WeakMount(window: window, toolbar: toolbar))
+    }
+
+    func park(toolbar: NSToolbar? = nil) {
+        guard !mountingState.isRetired else { return }
+        mountingState = .parked(toolbar: .init(value: toolbar ?? mountedToolbar))
+    }
+
     private(set) var network = ToolbarMenuChrome()
     private(set) var appearance = ToolbarMenuChrome()
     private(set) var background = ToolbarMenuChrome()
@@ -96,7 +176,7 @@ final class OutputQuickControlsController: NSObject, ObservableObject {
     // Runtime state changes update descriptions on retained native items. Menu
     // identity belongs to the saved routing topology, preserving open menus.
     private var networkMoveActions: [(item: NSMenuItem, destinationID: UUID, workspaceID: UUID)] = []
-    private var isRetired = false
+    private var isRetired: Bool { mountingState.isRetired }
 
     init(outputs: OutputCoordinator, workspaceID: UUID? = nil, manageOutputs: @escaping () -> Void,
          manageProfiles: @escaping () -> Void = {},
@@ -394,15 +474,14 @@ final class OutputQuickControlsController: NSObject, ObservableObject {
         return menu
     }
     private func isMounted(on window: NSWindow) -> Bool {
-        guard let mountedToolbar else { return false }
-        return hostWindow === window && window.toolbar === mountedToolbar
+        guard case .mounted(let mount) = mountingState else { return false }
+        return mount.window === window && mount.isLive
     }
 
     private func chooseBackground(_ target: OutputProfileStore.QuickEditTarget) {
         guard !isRetired,
               let destination = store.enabledDefault(for: target), store.profile(destination.profileID) != nil,
-              let window = hostWindow, window.attachedSheet == nil,
-              isMounted(on: window) else { return }
+              let window = mountingState.activeWindow, window.attachedSheet == nil else { return }
         let store = store
         let outputs = outputs
         let createBackgroundBookmark = createBackgroundBookmark
@@ -491,12 +570,10 @@ final class OutputQuickControlsController: NSObject, ObservableObject {
         return item
     }
     func retire() {
-        isRetired = true
+        mountingState = .retired
         network.isEnabled = false
         appearance.isEnabled = false
         background.isEnabled = false
-        hostWindow = nil
-        mountedToolbar = nil
     }
     @objc private func performCommand(_ sender: NSMenuItem) {
         guard !isRetired else { return }

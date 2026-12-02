@@ -99,4 +99,38 @@ final class LibraryInventoryStoreTests: XCTestCase {
         XCTAssertEqual(inventory.snapshot(root: root)?.metadata.map(\.url), result.importedURLs)
         XCTAssertFalse(inventory.snapshot(root: root)?.isLoading ?? true)
     }
+
+    func testSupersedingRefreshPublishesLatestRevisionAndClearsInFlightState() async throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("eucaly-library-supersede-\(UUID())")
+        let root = base.appendingPathComponent("Library")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let song = root.appendingPathComponent("song.txt")
+        try "#title: First Title\nVerse\nfirsttoken".write(to: song, atomically: true, encoding: .utf8)
+
+        let index = LibraryTextSearchIndex(databaseURL: base.appendingPathComponent("index.sqlite"))
+        let inventory = LibraryInventoryStore(index: index)
+        let firstCommitEntered = expectation(description: "First refresh reached commit")
+        let releaseFirstCommit = DispatchSemaphore(value: 0)
+        defer { releaseFirstCommit.signal() }
+        await index.beforeNextTransactionCommit {
+            firstCommitEntered.fulfill()
+            _ = releaseFirstCommit.wait(timeout: .now() + 5)
+        }
+
+        inventory.refresh(root: root)
+        XCTAssertTrue(inventory.snapshot(root: root)?.isLoading == true)
+        await fulfillment(of: [firstCommitEntered], timeout: 3)
+
+        try "#title: Updated Title\nVerse\nupdatedtoken".write(to: song, atomically: true, encoding: .utf8)
+        inventory.refresh(root: root)
+        releaseFirstCommit.signal()
+        await inventory.waitForRefresh(root: root)
+
+        let snapshot = try XCTUnwrap(inventory.snapshot(root: root))
+        XCTAssertFalse(snapshot.isLoading)
+        XCTAssertNil(snapshot.failure)
+        XCTAssertEqual(snapshot.metadata.map(\.title), ["Updated Title"])
+        XCTAssertEqual(snapshot.revision, 1)
+    }
 }

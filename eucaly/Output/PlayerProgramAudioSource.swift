@@ -403,16 +403,26 @@ nonisolated private final class PlayerAssetAudioDecoder: @unchecked Sendable {
 
 @MainActor
 private final class SharedPlayerProgramAudio {
+    private nonisolated enum Phase {
+        case preparing(task: Task<Void, Never>, prerolling: Bool)
+        case active
+        case stopped
+    }
+
     let source = PlayerAssetAudioDecoder()
     var users = 0
     private weak var player: AVPlayer?
     private let item: AVPlayerItem?
-    private var preparation: Task<Void, Never>?
-    private var prerolling = false
+    private var phase: Phase = .active
     private var observations: [NSKeyValueObservation] = []
     private var observedTimebase: CMTimebase?
     private var timebaseObservers: [NSObjectProtocol] = []
     let programGain: ProgramAudioGain?
+    var isStopped: Bool {
+        if case .stopped = phase { return true }
+        return false
+    }
+
     init(player: AVPlayer, programGain: ProgramAudioGain?) {
         self.player = player; item = player.currentItem; self.programGain = programGain
         let item = item, source = source
@@ -436,36 +446,55 @@ private final class SharedPlayerProgramAudio {
                 Task { @MainActor [weak self] in self?.refresh() }
             })
         }
-        preparation = Task { [weak self] in
+        let preparationTask = Task { [weak self] in
             do {
-                guard let item else { return }
+                guard let item else {
+                    if let self, case .preparing = self.phase { self.phase = .active }
+                    return
+                }
                 let tracks = try await item.asset.loadTracks(withMediaType: .audio)
                 while item.status == .unknown {
                     try Task.checkCancellation()
                     try await Task.sleep(for: .milliseconds(10))
                 }
-                guard !Task.isCancelled, let self else { return }
-                guard item.status == .readyToPlay else { source.fail("The programme player could not load its audio."); return }
+                guard !Task.isCancelled, let self, case .preparing(let task, _) = self.phase else { return }
+                guard item.status == .readyToPlay else {
+                    source.fail("The programme player could not load its audio.")
+                    self.phase = .active
+                    return
+                }
                 if let player = self.player, player.currentItem === item, player.rate == 0 {
                     // Prepare the paused native playback pipeline as well as
                     // asset PCM before reporting readiness. Preroll neither
                     // starts playback nor changes its position or output gain.
-                    self.prerolling = true
+                    self.phase = .preparing(task: task, prerolling: true)
                     _ = await player.preroll(atRate: 1)
-                    self.prerolling = false
-                    guard !Task.isCancelled, self.player === player, player.currentItem === item else { return }
+                    guard !Task.isCancelled, case .preparing = self.phase,
+                          self.player === player, player.currentItem === item else { return }
+                    self.phase = .preparing(task: task, prerolling: false)
                 }
+                guard case .preparing = self.phase else { return }
                 let enabled = Set(item.tracks.filter(\.isEnabled).compactMap { $0.assetTrack?.trackID })
                 source.prepare(asset: item.asset, tracks: tracks.filter { enabled.contains($0.trackID) }, audioMix: item.audioMix)
+                self.phase = .active
                 self.refresh()
             } catch is CancellationError { }
-            catch { source.fail("The media's programme audio tracks could not be loaded.") }
+            catch {
+                if let self, case .preparing = self.phase {
+                    source.fail("The media's programme audio tracks could not be loaded.")
+                    self.phase = .active
+                }
+            }
         }
+        phase = .preparing(task: preparationTask, prerolling: false)
         refresh()
     }
-    func matches(_ value: AVPlayer) -> Bool { player === value && item === value.currentItem }
+    func matches(_ value: AVPlayer) -> Bool {
+        guard !isStopped else { return false }
+        return player === value && item === value.currentItem
+    }
     func refresh() {
-        guard let item, let player else { return }
+        guard !isStopped, let item, let player else { return }
         let timebase = item.timebase
         if observedTimebase !== timebase {
             timebaseObservers.forEach { NotificationCenter.default.removeObserver($0) }
@@ -481,45 +510,93 @@ private final class SharedPlayerProgramAudio {
         source.update(from: player, item: item, programGain: programGain)
     }
     func stop() {
+        guard !isStopped else { return }
+        if case .preparing(let task, let prerolling) = phase {
+            task.cancel()
+            if prerolling, let player, player.currentItem === item { player.cancelPendingPrerolls() }
+        }
+        phase = .stopped
         source.stop()
-        preparation?.cancel(); preparation = nil
-        if prerolling, let player, player.currentItem === item { player.cancelPendingPrerolls() }
-        prerolling = false
         observations.forEach { $0.invalidate() }; observations.removeAll()
         timebaseObservers.forEach { NotificationCenter.default.removeObserver($0) }; timebaseObservers.removeAll()
+        observedTimebase = nil
+    }
+    deinit {
+        if case .preparing(let task, _) = phase {
+            task.cancel()
+        }
+        source.stop()
+        observations.forEach { $0.invalidate() }
+        timebaseObservers.forEach { NotificationCenter.default.removeObserver($0) }
     }
 }
 
 @MainActor
 final class PlayerProgramAudioSource {
+    private nonisolated enum Lease {
+        case active(key: ObjectIdentifier, shared: SharedPlayerProgramAudio, mixer: ProgramAudioBus)
+        case released(shared: SharedPlayerProgramAudio)
+    }
+
     private static var sources: [ObjectIdentifier: SharedPlayerProgramAudio] = [:]
-    private let key: ObjectIdentifier
-    private let shared: SharedPlayerProgramAudio
-    private let mixer: ProgramAudioBus
-    private var stopped = false
+    private var lease: Lease
+    private var shared: SharedPlayerProgramAudio {
+        switch lease {
+        case .active(_, let shared, _), .released(let shared):
+            return shared
+        }
+    }
     var isPrepared: Bool { shared.source.isPrepared }
     var trackCount: Int { shared.source.trackCount }
     var sourceID: UUID { shared.source.id }
     var failureReason: String? { shared.source.failureReason }
     init(player: AVPlayer, mixer: ProgramAudioBus, background: Bool = false, programGain: ProgramAudioGain? = nil) {
-        key = ObjectIdentifier(player); self.mixer = mixer
+        let key = ObjectIdentifier(player)
+        let shared: SharedPlayerProgramAudio
         if let existing = Self.sources[key], existing.matches(player) {
             precondition(existing.programGain === programGain)
             shared = existing
-        } else { shared = SharedPlayerProgramAudio(player: player, programGain: programGain); Self.sources[key] = shared }
-        shared.users += 1; shared.source.add(mixer, background: background); shared.refresh()
+        } else {
+            shared = SharedPlayerProgramAudio(player: player, programGain: programGain)
+            Self.sources[key] = shared
+        }
+        shared.users += 1
+        shared.source.add(mixer, background: background)
+        lease = .active(key: key, shared: shared, mixer: mixer)
+        shared.refresh()
     }
-    func matches(_ player: AVPlayer) -> Bool { !stopped && shared.matches(player) }
-    func refresh() { if !stopped { shared.refresh() } }
+    func matches(_ player: AVPlayer) -> Bool {
+        guard case .active(_, let shared, _) = lease else { return false }
+        return shared.matches(player)
+    }
+    func refresh() {
+        guard case .active(_, let shared, _) = lease else { return }
+        shared.refresh()
+    }
     func stop() {
-        guard !stopped else { return }; stopped = true
-        shared.source.remove(mixer); shared.users -= 1
+        guard case .active(let key, let shared, let mixer) = lease else { return }
+        lease = .released(shared: shared)
+        Self.release(key: key, shared: shared, mixer: mixer)
+    }
+    private static func release(key: ObjectIdentifier, shared: SharedPlayerProgramAudio, mixer: ProgramAudioBus) {
+        shared.source.remove(mixer)
+        shared.users -= 1
         if shared.users == 0 {
             shared.stop()
             if Self.sources[key] === shared { Self.sources[key] = nil }
         }
     }
+    deinit {
+        guard case .active(let key, let shared, let mixer) = lease else { return }
+        // Release the shared player reference safely on MainActor if a caller
+        // drops this lease without calling stop() explicitly.
+        Task { @MainActor in
+            Self.release(key: key, shared: shared, mixer: mixer)
+        }
+    }
     #if DEBUG
+    static var activeSharedSourceCountForTests: Int { sources.count }
+    var isSharedStoppedForTests: Bool { shared.isStopped }
     func simulateFailureForTests(_ reason: String) {
         shared.source.simulateFailureForTests(reason)
     }

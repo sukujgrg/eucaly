@@ -1,6 +1,26 @@
 import Foundation
 import Darwin
 
+/// Borrows a vacant registered Mach port slot across a synchronous `Process.run()`
+/// and always restores the task's original registered ports before returning or
+/// throwing. Never cross threads or suspend inside `body`.
+nonisolated func withInheritedMachPort<T>(_ port: mach_port_t, _ body: (Int32) throws -> T) throws -> T {
+    let slot = eucaly_mach_inherit_begin(port)
+    guard slot >= 0 else { throw NetworkHelperWire.Failure.unavailable }
+    var bodyError: Error?
+    let result: T?
+    do {
+        result = try body(slot)
+    } catch {
+        bodyError = error
+        result = nil
+    }
+    let restored = eucaly_mach_inherit_end() == KERN_SUCCESS
+    if let bodyError { throw bodyError }
+    guard restored, let result else { throw NetworkHelperWire.Failure.unavailable }
+    return result
+}
+
 nonisolated final class NetworkMachMessage: @unchecked Sendable {
     let packet: NetworkHelperPacket
     let first: mach_port_t

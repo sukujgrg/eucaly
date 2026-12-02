@@ -1,0 +1,1060 @@
+import Combine
+import Foundation
+
+// MARK: - Discrete Remote-Control Snapshots (Codable, Sendable, Zero 4 Hz Flood)
+
+nonisolated enum WorkspaceProgramPhaseSnapshot: Codable, Equatable, Sendable {
+    enum PresentationState: Codable, Equatable, Sendable {
+        case live
+        case hidden
+        case cleared(slidesVisible: Bool)
+    }
+
+    case stopped
+    case standby
+    case backgroundOnly
+    case presenting(PresentationState)
+
+    init(_ phase: WorkspaceProgramPhase) {
+        switch phase {
+        case .stopped: self = .stopped
+        case .standby: self = .standby
+        case .backgroundOnly: self = .backgroundOnly
+        case .presenting(.live): self = .presenting(.live)
+        case .presenting(.hidden): self = .presenting(.hidden)
+        case .presenting(.cleared(let slidesVisible)):
+            self = .presenting(.cleared(slidesVisible: slidesVisible))
+        }
+    }
+}
+
+nonisolated struct ControlPlaneSnapshot: Codable, Equatable, Sendable {
+    let workspaces: [WorkspaceStatusSnapshot]
+    let isInRecoveryMode: Bool
+    let recoveryNotice: String?
+    let globalBackgroundAudioDestinationID: UUID?
+    let isAnyOutputRunning: Bool
+}
+
+nonisolated struct WorkspaceStatusSnapshot: Codable, Equatable, Identifiable, Sendable {
+    struct CurrentDeck: Codable, Equatable, Sendable {
+        let isPrepared: Bool
+        let slideCount: Int
+        let currentSlideIndex: Int?
+        let currentSlideTitle: String?
+        let currentSlideMediaKind: Slide.MediaKind?
+        let isPresenting: Bool
+        let areSlidesVisible: Bool
+        let matchesAcceptedProgram: Bool
+    }
+
+    struct Preview: Codable, Equatable, Sendable {
+        let slideCount: Int
+        let selectedSlideIndex: Int?
+        let isLoading: Bool
+        let canLoadToCurrent: Bool
+        let error: String?
+        let notice: String?
+    }
+
+    struct Video: Codable, Equatable, Sendable {
+        enum PlaybackState: Codable, Equatable, Sendable {
+            case stopped
+            case waiting
+            case playing
+            case paused
+            case ended
+            case failed(String)
+
+            init(_ state: VideoPlaybackState) {
+                switch state {
+                case .stopped: self = .stopped
+                case .waiting: self = .waiting
+                case .playing: self = .playing
+                case .paused: self = .paused
+                case .ended: self = .ended
+                case .failed(let message): self = .failed(message)
+                }
+            }
+        }
+
+        let isActive: Bool
+        let state: PlaybackState
+        let isPaused: Bool
+        let isMuted: Bool
+        let isLooping: Bool
+        let isFill: Bool
+        let actionTitle: String
+    }
+
+    struct BackgroundVisual: Codable, Equatable, Sendable {
+        let hasAvailableVisual: Bool
+        let isVisible: Bool
+    }
+
+    struct BackgroundAudio: Codable, Equatable, Sendable {
+        enum PlaybackState: String, Codable, Equatable, Sendable {
+            case stopped
+            case paused
+            case playing
+        }
+
+        let hasSource: Bool
+        let sourceName: String?
+        let state: PlaybackState
+        let isLooping: Bool
+        let volume: Double
+    }
+
+    struct OutputDestination: Codable, Equatable, Identifiable, Sendable {
+        enum Kind: String, Codable, Equatable, Sendable {
+            case native
+            case ndi
+            case omt
+        }
+
+        let id: UUID
+        let name: String
+        let kind: Kind
+        let profileID: UUID
+        let profileKind: OutputProfile.Kind?
+        let enabled: Bool
+        let isOpen: Bool
+        let readiness: OutputReadiness
+        let monitorName: String?
+        let networkSourceName: String?
+    }
+
+    var id: UUID { workspaceID }
+    let workspaceID: UUID
+    let name: String
+    let badge: String
+    let programPhase: WorkspaceProgramPhaseSnapshot
+    let tabStatus: String
+    let monitorAudioLocally: Bool
+    let currentDeck: CurrentDeck
+    let preview: Preview
+    let video: Video
+    let backgroundVisual: BackgroundVisual
+    let backgroundAudio: BackgroundAudio
+    let outputs: [OutputDestination]
+    let issue: String?
+}
+
+/// Opt-in integer-second progress snapshot (never bundled into discrete tally snapshots).
+nonisolated struct WorkspacePlaybackProgress: Codable, Equatable, Sendable {
+    let workspaceID: UUID
+    let videoCurrentSeconds: Int
+    let videoDurationSeconds: Int
+    let backgroundAudioCurrentSeconds: Int
+    let backgroundAudioDurationSeconds: Int
+}
+
+/// Optional controls-window state supplied by the host UI layer so
+/// `WorkspaceControlPlane` enforces Preview Option A without depending on AppKit windows.
+nonisolated struct WorkspaceControlsPreviewState: Equatable, Sendable {
+    let isControlsOpen: Bool
+    let isEditorPreviewSource: Bool
+    let isEditorPreviewSynced: Bool
+    let hasSecurityScopedAccess: Bool
+
+    static let closed = Self(
+        isControlsOpen: false,
+        isEditorPreviewSource: false,
+        isEditorPreviewSynced: true,
+        hasSecurityScopedAccess: false
+    )
+}
+
+// MARK: - Typed Commands & Results
+
+nonisolated enum WorkspaceCommand: Codable, Equatable, Sendable {
+    // Program lifecycle (Show, Start, Stop, Hide, Clear remain strictly distinct)
+    case show(workspaceID: UUID)
+    case startNetworkOutput(destinationID: UUID)
+    case stop(workspaceID: UUID)
+    case stopAllOutputs
+    case hide(workspaceID: UUID)
+    case clear(workspaceID: UUID)
+    case toggleSlides(workspaceID: UUID)
+
+    // Current navigation & Preview -> Current
+    case nextSlide(workspaceID: UUID)
+    case previousSlide(workspaceID: UUID)
+    case selectSlide(workspaceID: UUID, index: Int)
+    case loadPreviewToCurrent(workspaceID: UUID)
+
+    // Program video controls
+    case toggleVideoPlayback(workspaceID: UUID)
+    case playVideo(workspaceID: UUID)
+    case pauseVideo(workspaceID: UUID)
+    case seekVideo(workspaceID: UUID, seconds: Double)
+    case setVideoMuted(workspaceID: UUID, muted: Bool)
+    case setVideoLooping(workspaceID: UUID, looping: Bool)
+    case setVideoFillMode(workspaceID: UUID, fill: Bool)
+
+    // Background visual controls
+    case toggleBackgroundVisual(workspaceID: UUID)
+    case setBackgroundVisualVisible(workspaceID: UUID, visible: Bool)
+    case clearBackgroundVisual(workspaceID: UUID)
+
+    // Background audio controls
+    case toggleBackgroundAudio(workspaceID: UUID)
+    case playBackgroundAudio(workspaceID: UUID)
+    case pauseBackgroundAudio(workspaceID: UUID)
+    case stopBackgroundAudio(workspaceID: UUID)
+    case setBackgroundAudioLooping(workspaceID: UUID, looping: Bool)
+    case seekBackgroundAudio(workspaceID: UUID, seconds: Double)
+    case setBackgroundAudioVolume(workspaceID: UUID, volume: Double)
+    case clearBackgroundAudio(workspaceID: UUID)
+
+    // Layers, audio routing & output management
+    case clearAllLayers(workspaceID: UUID)
+    case setMonitorAudioLocally(workspaceID: UUID, enabled: Bool)
+    case setGlobalBackgroundAudioDestination(destinationID: UUID?)
+    case openNativeOutput(destinationID: UUID)
+    case openConfidence(destinationID: UUID)
+    case moveOutput(destinationID: UUID, toWorkspaceID: UUID)
+    case dismissIssue(workspaceID: UUID)
+}
+
+nonisolated enum WorkspaceCommandRejection: Codable, Equatable, Sendable {
+    case unknownWorkspace(UUID)
+    case unknownDestination(UUID)
+    case invalidArgument(String)
+    case recoveryModeActive
+    case emptyCurrent
+    case notPresenting
+    case notVideoSlide
+    case noBackgroundVisual
+    case noBackgroundAudio
+    case noRunningOutputs
+    case destinationTypeMismatch
+    case destinationDisabled
+    case destinationStopping
+    case appearanceEditRejected(String)
+    case controlsClosed
+    case editorPreviewOutOfSync
+    case previewUnavailable
+    case operationFailed(String)
+}
+
+nonisolated enum WorkspaceCommandResult: Codable, Equatable, Sendable {
+    case executed(ControlPlaneSnapshot)
+    case rejected(WorkspaceCommandRejection)
+
+    var isExecuted: Bool {
+        if case .executed = self { return true }
+        return false
+    }
+
+    var rejection: WorkspaceCommandRejection? {
+        if case .rejected(let reason) = self { return reason }
+        return nil
+    }
+}
+
+// MARK: - WorkspaceControlPlane
+
+/// Pure-Swift, UUID-addressed control plane shared by native macOS menus/shortcuts
+/// and future remote-control adapters (Stream Deck, Companion, OSC/WebSocket/MIDI).
+///
+/// Passive invariants:
+/// - `snapshot()`, `snapshotStream()`, `playbackProgress(workspace:)`,
+///   `playbackProgressStream(workspace:)`, and `preflight(_:)` NEVER instantiate a
+///   `PresentationSession`, NEVER prepare an unopened workspace, and NEVER trigger
+///   Confidence standby.
+@MainActor
+final class WorkspaceControlPlane {
+    let outputs: OutputCoordinator
+    private let badgeProvider: (@MainActor (UUID) -> OutputWorkspaceTabBadge)?
+    private let controlsPreviewState: (@MainActor (UUID) -> WorkspaceControlsPreviewState)?
+    private let requireSecurityScopeForFilePreview: Bool
+
+    init(
+        outputs: OutputCoordinator,
+        badgeProvider: (@MainActor (UUID) -> OutputWorkspaceTabBadge)? = nil,
+        controlsPreviewState: (@MainActor (UUID) -> WorkspaceControlsPreviewState)? = nil,
+        requireSecurityScopeForFilePreview: Bool = false
+    ) {
+        self.outputs = outputs
+        self.badgeProvider = badgeProvider
+        self.controlsPreviewState = controlsPreviewState
+        self.requireSecurityScopeForFilePreview = requireSecurityScopeForFilePreview
+    }
+
+    // MARK: - Passive Snapshots & Streams
+
+    func snapshot() -> ControlPlaneSnapshot {
+        let document = outputs.profiles.document
+        let workspaces = document.workspaces.enumerated().map { index, record in
+            workspaceSnapshot(record: record, fallbackIndex: index)
+        }
+        return ControlPlaneSnapshot(
+            workspaces: workspaces,
+            isInRecoveryMode: !outputs.profiles.isEditable,
+            recoveryNotice: outputs.profiles.recoveryNotice,
+            globalBackgroundAudioDestinationID: document.backgroundAudioDestinationID,
+            isAnyOutputRunning: outputs.isRunning
+        )
+    }
+
+    func workspaceSnapshot(workspace workspaceID: UUID) -> WorkspaceStatusSnapshot? {
+        guard let index = outputs.profiles.document.workspaces.firstIndex(where: { $0.id == workspaceID }) else {
+            return nil
+        }
+        return workspaceSnapshot(record: outputs.profiles.document.workspaces[index], fallbackIndex: index)
+    }
+
+    /// Opt-in discrete tally stream. Never emits 4 Hz playback progress ticks and
+    /// never instantiates sessions for unopened workspaces.
+    func snapshotStream() -> AsyncStream<ControlPlaneSnapshot> {
+        AsyncStream { continuation in
+            let subscription = DiscreteSnapshotSubscription(controlPlane: self, continuation: continuation)
+            continuation.onTermination = { _ in
+                Task { @MainActor in subscription.cancel() }
+            }
+        }
+    }
+
+    /// Passive on-demand integer-second playback progress query.
+    func playbackProgress(workspace workspaceID: UUID) -> WorkspacePlaybackProgress? {
+        guard workspaceExists(workspaceID) else { return nil }
+        guard let session = outputs.preparedSession(workspace: workspaceID) else {
+            return WorkspacePlaybackProgress(
+                workspaceID: workspaceID,
+                videoCurrentSeconds: 0,
+                videoDurationSeconds: 0,
+                backgroundAudioCurrentSeconds: 0,
+                backgroundAudioDurationSeconds: 0
+            )
+        }
+        return WorkspacePlaybackProgress(
+            workspaceID: workspaceID,
+            videoCurrentSeconds: Self.integerSeconds(session.videoCurrentTime),
+            videoDurationSeconds: Self.integerSeconds(session.videoDuration),
+            backgroundAudioCurrentSeconds: Self.integerSeconds(session.backgroundAudioCurrentTime),
+            backgroundAudioDurationSeconds: Self.integerSeconds(session.backgroundAudioDuration)
+        )
+    }
+
+    /// Opt-in 1 Hz integer-second playback progress stream (emits initial value, then on change).
+    func playbackProgressStream(
+        workspace workspaceID: UUID,
+        interval: Duration = .seconds(1)
+    ) -> AsyncStream<WorkspacePlaybackProgress> {
+        AsyncStream { continuation in
+            let task = Task { @MainActor [weak self] in
+                guard let self, var last = self.playbackProgress(workspace: workspaceID) else {
+                    continuation.finish()
+                    return
+                }
+                continuation.yield(last)
+                while !Task.isCancelled {
+                    do {
+                        try await Task.sleep(for: interval)
+                    } catch {
+                        break
+                    }
+                    guard !Task.isCancelled, let current = self.playbackProgress(workspace: workspaceID) else {
+                        break
+                    }
+                    if current != last {
+                        last = current
+                        continuation.yield(current)
+                    }
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    // MARK: - Side-Effect-Free Preflight
+
+    func preflight(_ command: WorkspaceCommand) -> WorkspaceCommandRejection? {
+        switch command {
+        case .show(let workspaceID), .toggleSlides(let workspaceID):
+            return requireNonEmptyCurrent(workspaceID)
+
+        case .hide(let workspaceID):
+            guard workspaceExists(workspaceID) else { return .unknownWorkspace(workspaceID) }
+            guard let session = outputs.preparedSession(workspace: workspaceID) else { return .emptyCurrent }
+            guard session.isPresenting else { return .notPresenting }
+            return nil
+
+        case .clear(let workspaceID):
+            guard workspaceExists(workspaceID) else { return .unknownWorkspace(workspaceID) }
+            guard let session = outputs.preparedSession(workspace: workspaceID) else { return .emptyCurrent }
+            guard !session.isEmpty || outputs.isPresenting(workspace: workspaceID) else { return .emptyCurrent }
+            return nil
+
+        case .stop(let workspaceID):
+            return workspaceExists(workspaceID) ? nil : .unknownWorkspace(workspaceID)
+
+        case .stopAllOutputs:
+            return outputs.isRunning ? nil : .noRunningOutputs
+
+        case .nextSlide(let workspaceID), .previousSlide(let workspaceID):
+            return requireNonEmptyCurrent(workspaceID)
+
+        case .selectSlide(let workspaceID, let index):
+            guard workspaceExists(workspaceID) else { return .unknownWorkspace(workspaceID) }
+            guard let session = outputs.preparedSession(workspace: workspaceID), !session.isEmpty else {
+                return .emptyCurrent
+            }
+            guard (0..<session.slideCount).contains(index) else {
+                return .invalidArgument("Slide index \(index) is out of range 0..<\(session.slideCount).")
+            }
+            return nil
+
+        case .loadPreviewToCurrent(let workspaceID):
+            return preflightLoadPreviewToCurrent(workspaceID)
+
+        case .toggleVideoPlayback(let workspaceID),
+             .playVideo(let workspaceID),
+             .pauseVideo(let workspaceID),
+             .setVideoMuted(let workspaceID, _),
+             .setVideoLooping(let workspaceID, _),
+             .setVideoFillMode(let workspaceID, _):
+            return requireVideoSlide(workspaceID)
+
+        case .seekVideo(let workspaceID, let seconds):
+            if let rejection = requireVideoSlide(workspaceID) { return rejection }
+            guard seconds.isFinite, seconds >= 0 else {
+                return .invalidArgument("Video seek position must be finite and non-negative.")
+            }
+            return nil
+
+        case .toggleBackgroundVisual(let workspaceID),
+             .setBackgroundVisualVisible(let workspaceID, _):
+            guard workspaceExists(workspaceID) else { return .unknownWorkspace(workspaceID) }
+            guard let session = outputs.preparedSession(workspace: workspaceID) else { return .emptyCurrent }
+            guard session.hasAvailableBackgroundVisual else { return .noBackgroundVisual }
+            guard outputs.profiles.isEditable else { return .recoveryModeActive }
+            return nil
+
+        case .clearBackgroundVisual(let workspaceID):
+            guard workspaceExists(workspaceID) else { return .unknownWorkspace(workspaceID) }
+            guard outputs.preparedSession(workspace: workspaceID) != nil else { return .emptyCurrent }
+            guard outputs.profiles.isEditable else { return .recoveryModeActive }
+            return nil
+
+        case .toggleBackgroundAudio(let workspaceID),
+             .playBackgroundAudio(let workspaceID),
+             .pauseBackgroundAudio(let workspaceID),
+             .stopBackgroundAudio(let workspaceID):
+            return requireBackgroundAudioSource(workspaceID)
+
+        case .setBackgroundAudioLooping(let workspaceID, _):
+            if let rejection = requireBackgroundAudioSource(workspaceID) { return rejection }
+            guard outputs.profiles.isEditable else { return .recoveryModeActive }
+            return nil
+
+        case .seekBackgroundAudio(let workspaceID, let seconds):
+            if let rejection = requireBackgroundAudioSource(workspaceID) { return rejection }
+            guard seconds.isFinite, seconds >= 0 else {
+                return .invalidArgument("Background audio seek position must be finite and non-negative.")
+            }
+            return nil
+
+        case .setBackgroundAudioVolume(let workspaceID, let volume):
+            guard workspaceExists(workspaceID) else { return .unknownWorkspace(workspaceID) }
+            guard outputs.preparedSession(workspace: workspaceID) != nil else { return .emptyCurrent }
+            guard volume.isFinite, (0...1).contains(volume) else {
+                return .invalidArgument("Background audio volume must be between 0 and 1.")
+            }
+            guard outputs.profiles.isEditable else { return .recoveryModeActive }
+            return nil
+
+        case .clearBackgroundAudio(let workspaceID):
+            guard workspaceExists(workspaceID) else { return .unknownWorkspace(workspaceID) }
+            guard outputs.preparedSession(workspace: workspaceID) != nil else { return .emptyCurrent }
+            guard outputs.profiles.isEditable else { return .recoveryModeActive }
+            return nil
+
+        case .clearAllLayers(let workspaceID):
+            guard workspaceExists(workspaceID) else { return .unknownWorkspace(workspaceID) }
+            guard outputs.preparedSession(workspace: workspaceID) != nil else { return .emptyCurrent }
+            guard outputs.profiles.isEditable else { return .recoveryModeActive }
+            return nil
+
+        case .setMonitorAudioLocally(let workspaceID, _):
+            guard workspaceExists(workspaceID) else { return .unknownWorkspace(workspaceID) }
+            guard outputs.profiles.isEditable else { return .recoveryModeActive }
+            return nil
+
+        case .setGlobalBackgroundAudioDestination(let destinationID):
+            guard outputs.profiles.isEditable else { return .recoveryModeActive }
+            if let destinationID {
+                guard let row = outputs.destination(destinationID) else { return .unknownDestination(destinationID) }
+                guard row.isNetworkDestination else { return .destinationTypeMismatch }
+            }
+            return nil
+
+        case .startNetworkOutput(let destinationID):
+            guard let row = outputs.destination(destinationID) else { return .unknownDestination(destinationID) }
+            guard row.isNetworkDestination else { return .destinationTypeMismatch }
+            guard row.enabled else { return .destinationDisabled }
+            guard row.workspaceID != nil else { return .invalidArgument("Destination has no assigned workspace.") }
+            guard !outputs.isDestinationStopping(destinationID) else { return .destinationStopping }
+            return nil
+
+        case .openNativeOutput(let destinationID):
+            guard outputs.profiles.isEditable else { return .recoveryModeActive }
+            guard let row = outputs.destination(destinationID) else { return .unknownDestination(destinationID) }
+            guard row.isMonitorDestination else { return .destinationTypeMismatch }
+            guard row.enabled else { return .destinationDisabled }
+            guard row.workspaceID != nil else { return .invalidArgument("Destination has no assigned workspace.") }
+            return nil
+
+        case .openConfidence(let destinationID):
+            guard outputs.profiles.isEditable else { return .recoveryModeActive }
+            guard let row = outputs.destination(destinationID) else { return .unknownDestination(destinationID) }
+            guard row.isMonitorDestination, outputs.profile(for: destinationID)?.kind == .confidence else {
+                return .destinationTypeMismatch
+            }
+            guard row.enabled else { return .destinationDisabled }
+            guard row.workspaceID != nil else { return .invalidArgument("Destination has no assigned workspace.") }
+            return nil
+
+        case .moveOutput(let destinationID, let toWorkspaceID):
+            guard outputs.profiles.isEditable else { return .recoveryModeActive }
+            guard outputs.destination(destinationID) != nil else { return .unknownDestination(destinationID) }
+            guard workspaceExists(toWorkspaceID) else { return .unknownWorkspace(toWorkspaceID) }
+            return nil
+
+        case .dismissIssue(let workspaceID):
+            return workspaceExists(workspaceID) ? nil : .unknownWorkspace(workspaceID)
+        }
+    }
+
+    // MARK: - Execution
+
+    @discardableResult
+    func execute(_ command: WorkspaceCommand) -> WorkspaceCommandResult {
+        if let rejection = preflight(command) {
+            return .rejected(rejection)
+        }
+
+        switch command {
+        case .show(let workspaceID):
+            guard let session = outputs.preparedSession(workspace: workspaceID) else { return .rejected(.emptyCurrent) }
+            if session.currentSlide == nil { session.currentSlideID = session.firstSlideID }
+            guard outputs.presentLocal(session, activation: .show) else {
+                return .rejected(.operationFailed(outputs.outputIssue(workspace: workspaceID) ?? "Unable to show slides."))
+            }
+            return .executed(snapshot())
+
+        case .startNetworkOutput(let destinationID):
+            let owner = outputs.destination(destinationID)?.workspaceID
+            outputs.startNetworkOutput(destinationID)
+            guard outputs.isOpen(destinationID) else {
+                let reason = owner.flatMap { outputs.outputIssue(workspace: $0) } ?? "Unable to start network output."
+                return .rejected(.operationFailed(reason))
+            }
+            return .executed(snapshot())
+
+        case .stop(let workspaceID):
+            outputs.stop(workspace: workspaceID)
+            return .executed(snapshot())
+
+        case .stopAllOutputs:
+            outputs.stopAllOutputs()
+            return .executed(snapshot())
+
+        case .hide(let workspaceID):
+            guard let session = outputs.preparedSession(workspace: workspaceID) else { return .rejected(.emptyCurrent) }
+            session.hideSlides()
+            return .executed(snapshot())
+
+        case .clear(let workspaceID):
+            guard let session = outputs.preparedSession(workspace: workspaceID) else { return .rejected(.emptyCurrent) }
+            session.clearSlides()
+            return .executed(snapshot())
+
+        case .toggleSlides(let workspaceID):
+            guard let session = outputs.preparedSession(workspace: workspaceID) else { return .rejected(.emptyCurrent) }
+            if session.isPresenting && session.areSlidesVisible {
+                session.hideSlides()
+            } else {
+                if session.currentSlide == nil { session.currentSlideID = session.firstSlideID }
+                guard outputs.presentLocal(session, activation: .show) else {
+                    return .rejected(.operationFailed(outputs.outputIssue(workspace: workspaceID) ?? "Unable to show slides."))
+                }
+            }
+            return .executed(snapshot())
+
+        case .nextSlide(let workspaceID):
+            guard let session = outputs.preparedSession(workspace: workspaceID),
+                  session.stepCurrentSlide(delta: 1) else { return .rejected(.emptyCurrent) }
+            return .executed(snapshot())
+
+        case .previousSlide(let workspaceID):
+            guard let session = outputs.preparedSession(workspace: workspaceID),
+                  session.stepCurrentSlide(delta: -1) else { return .rejected(.emptyCurrent) }
+            return .executed(snapshot())
+
+        case .selectSlide(let workspaceID, let index):
+            guard let session = outputs.preparedSession(workspace: workspaceID),
+                  session.selectCurrentSlide(at: index) else {
+                return .rejected(.invalidArgument("Slide index \(index) could not be selected."))
+            }
+            return .executed(snapshot())
+
+        case .loadPreviewToCurrent(let workspaceID):
+            guard let flow = outputs.existingProgram(workspace: workspaceID)?.flow,
+                  let document = flow.previewDocument, !document.isEmpty else {
+                return .rejected(.previewUnavailable)
+            }
+            let session = outputs.session(workspace: workspaceID)
+            session.cancelPendingProjection()
+            _ = session.outputActionClock.next()
+            let lyricsURL = flow.previewEditableLyricsURL()
+            guard flow.setCurrentDocument(
+                document,
+                in: session,
+                lyricsSourceURL: lyricsURL,
+                preferredSelection: flow.previewSelectionID
+            ) else {
+                return .rejected(.operationFailed("Could not load Preview into Current."))
+            }
+            if session.isPresenting && session.areSlidesVisible {
+                session.requestCurrentProjection()
+            }
+            return .executed(snapshot())
+
+        case .toggleVideoPlayback(let workspaceID):
+            guard let session = outputs.preparedSession(workspace: workspaceID) else { return .rejected(.emptyCurrent) }
+            session.toggleVideoPlayback()
+            return .executed(snapshot())
+
+        case .playVideo(let workspaceID):
+            guard let session = outputs.preparedSession(workspace: workspaceID) else { return .rejected(.emptyCurrent) }
+            if session.playbackProgress.videoPlaybackState == .ended {
+                session.toggleVideoPlayback()
+            } else {
+                session.videoPaused = false
+            }
+            return .executed(snapshot())
+
+        case .pauseVideo(let workspaceID):
+            guard let session = outputs.preparedSession(workspace: workspaceID) else { return .rejected(.emptyCurrent) }
+            session.videoPaused = true
+            return .executed(snapshot())
+
+        case .seekVideo(let workspaceID, let seconds):
+            guard let session = outputs.preparedSession(workspace: workspaceID) else { return .rejected(.emptyCurrent) }
+            session.seekVideo(to: seconds)
+            return .executed(snapshot())
+
+        case .setVideoMuted(let workspaceID, let muted):
+            guard let session = outputs.preparedSession(workspace: workspaceID) else { return .rejected(.emptyCurrent) }
+            session.videoMuted = muted
+            return .executed(snapshot())
+
+        case .setVideoLooping(let workspaceID, let looping):
+            guard let session = outputs.preparedSession(workspace: workspaceID) else { return .rejected(.emptyCurrent) }
+            session.videoLoop = looping
+            return .executed(snapshot())
+
+        case .setVideoFillMode(let workspaceID, let fill):
+            guard let session = outputs.preparedSession(workspace: workspaceID) else { return .rejected(.emptyCurrent) }
+            session.videoFill = fill
+            return .executed(snapshot())
+
+        case .toggleBackgroundVisual(let workspaceID):
+            guard let session = outputs.preparedSession(workspace: workspaceID) else { return .rejected(.emptyCurrent) }
+            if !session.isPresenting && !outputs.hasOpenAudienceOutput(workspace: workspaceID) {
+                guard outputs.setAudienceBackgroundVisibility(true, for: session) else {
+                    return .rejected(.appearanceEditRejected(outputs.outputIssue(workspace: workspaceID) ?? "Appearance edit could not be saved."))
+                }
+                guard outputs.openBackgroundOutputs(for: session) else {
+                    return .rejected(.operationFailed(outputs.outputIssue(workspace: workspaceID) ?? "Background visuals need an available native output."))
+                }
+                return .executed(snapshot())
+            }
+            let visible = outputs.backgroundVisualVisibility(workspace: workspaceID) ?? session.isBackgroundVisualVisible
+            guard outputs.setAudienceBackgroundVisibility(!visible, for: session) else {
+                return .rejected(.appearanceEditRejected(outputs.outputIssue(workspace: workspaceID) ?? "Appearance edit could not be saved."))
+            }
+            return .executed(snapshot())
+
+        case .setBackgroundVisualVisible(let workspaceID, let visible):
+            guard let session = outputs.preparedSession(workspace: workspaceID) else { return .rejected(.emptyCurrent) }
+            guard outputs.setAudienceBackgroundVisibility(visible, for: session) else {
+                return .rejected(.appearanceEditRejected(outputs.outputIssue(workspace: workspaceID) ?? "Appearance edit could not be saved."))
+            }
+            if visible && !session.isPresenting && !outputs.hasOpenAudienceOutput(workspace: workspaceID) {
+                guard outputs.openBackgroundOutputs(for: session) else {
+                    return .rejected(.operationFailed(outputs.outputIssue(workspace: workspaceID) ?? "Background visuals need an available native output."))
+                }
+            }
+            return .executed(snapshot())
+
+        case .clearBackgroundVisual(let workspaceID):
+            guard let session = outputs.preparedSession(workspace: workspaceID) else { return .rejected(.emptyCurrent) }
+            guard outputs.clearBackgrounds(for: session) else {
+                return .rejected(.appearanceEditRejected(outputs.outputIssue(workspace: workspaceID) ?? "Appearance edit could not be saved."))
+            }
+            return .executed(snapshot())
+
+        case .toggleBackgroundAudio(let workspaceID):
+            guard let session = outputs.preparedSession(workspace: workspaceID) else { return .rejected(.emptyCurrent) }
+            if session.isBackgroundAudioPlaying {
+                session.pauseBackgroundAudio()
+            } else {
+                session.playBackgroundAudio()
+            }
+            return .executed(snapshot())
+
+        case .playBackgroundAudio(let workspaceID):
+            guard let session = outputs.preparedSession(workspace: workspaceID) else { return .rejected(.emptyCurrent) }
+            session.playBackgroundAudio()
+            return .executed(snapshot())
+
+        case .pauseBackgroundAudio(let workspaceID):
+            guard let session = outputs.preparedSession(workspace: workspaceID) else { return .rejected(.emptyCurrent) }
+            session.pauseBackgroundAudio()
+            return .executed(snapshot())
+
+        case .stopBackgroundAudio(let workspaceID):
+            guard let session = outputs.preparedSession(workspace: workspaceID) else { return .rejected(.emptyCurrent) }
+            session.stopBackgroundAudioPlayback()
+            return .executed(snapshot())
+
+        case .setBackgroundAudioLooping(let workspaceID, let looping):
+            guard let session = outputs.preparedSession(workspace: workspaceID) else { return .rejected(.emptyCurrent) }
+            guard session.setBackgroundAudioLoop(looping) else {
+                return .rejected(.operationFailed(outputs.outputIssue(workspace: workspaceID) ?? "Background audio loop setting could not be saved."))
+            }
+            return .executed(snapshot())
+
+        case .seekBackgroundAudio(let workspaceID, let seconds):
+            guard let session = outputs.preparedSession(workspace: workspaceID) else { return .rejected(.emptyCurrent) }
+            session.seekBackgroundAudio(to: seconds)
+            return .executed(snapshot())
+
+        case .setBackgroundAudioVolume(let workspaceID, let volume):
+            guard let session = outputs.preparedSession(workspace: workspaceID) else { return .rejected(.emptyCurrent) }
+            guard session.setBackgroundAudioVolume(volume) else {
+                return .rejected(.operationFailed(outputs.outputIssue(workspace: workspaceID) ?? "Background audio volume could not be saved."))
+            }
+            return .executed(snapshot())
+
+        case .clearBackgroundAudio(let workspaceID):
+            guard let session = outputs.preparedSession(workspace: workspaceID) else { return .rejected(.emptyCurrent) }
+            guard session.clearBackgroundAudio() else {
+                return .rejected(.operationFailed(outputs.outputIssue(workspace: workspaceID) ?? "Background audio could not be cleared."))
+            }
+            return .executed(snapshot())
+
+        case .clearAllLayers(let workspaceID):
+            guard let session = outputs.preparedSession(workspace: workspaceID) else { return .rejected(.emptyCurrent) }
+            guard outputs.clearAllLayers(for: session) else {
+                return .rejected(.appearanceEditRejected(outputs.outputIssue(workspace: workspaceID) ?? "Appearance edit could not be saved."))
+            }
+            return .executed(snapshot())
+
+        case .setMonitorAudioLocally(let workspaceID, let enabled):
+            outputs.setMonitorAudioLocally(enabled, workspace: workspaceID)
+            return .executed(snapshot())
+
+        case .setGlobalBackgroundAudioDestination(let destinationID):
+            guard outputs.profiles.edit({ $0.backgroundAudioDestinationID = destinationID }) else {
+                return .rejected(.operationFailed("Background audio destination could not be updated."))
+            }
+            return .executed(snapshot())
+
+        case .openNativeOutput(let destinationID):
+            let owner = outputs.destination(destinationID)?.workspaceID
+            outputs.openNativeOutput(destinationID)
+            guard outputs.isOpen(destinationID) else {
+                let reason = owner.flatMap { outputs.outputIssue(workspace: $0) } ?? "Unable to open native output."
+                return .rejected(.operationFailed(reason))
+            }
+            return .executed(snapshot())
+
+        case .openConfidence(let destinationID):
+            let owner = outputs.destination(destinationID)?.workspaceID
+            outputs.openConfidence(destinationID)
+            guard outputs.isOpen(destinationID) else {
+                let reason = owner.flatMap { outputs.outputIssue(workspace: $0) } ?? "Unable to open Confidence output."
+                return .rejected(.operationFailed(reason))
+            }
+            return .executed(snapshot())
+
+        case .moveOutput(let destinationID, let toWorkspaceID):
+            guard outputs.moveOutput(destinationID, toWorkspace: toWorkspaceID) else {
+                return .rejected(.operationFailed(outputs.outputIssue(workspace: toWorkspaceID) ?? "Unable to move output."))
+            }
+            return .executed(snapshot())
+
+        case .dismissIssue(let workspaceID):
+            outputs.dismissIssue(workspace: workspaceID)
+            return .executed(snapshot())
+        }
+    }
+
+    // MARK: - Private Helpers
+
+    private func workspaceExists(_ id: UUID) -> Bool {
+        outputs.profiles.document.workspaces.contains { $0.id == id }
+    }
+
+    private func requireNonEmptyCurrent(_ workspaceID: UUID) -> WorkspaceCommandRejection? {
+        guard workspaceExists(workspaceID) else { return .unknownWorkspace(workspaceID) }
+        guard let session = outputs.preparedSession(workspace: workspaceID), !session.isEmpty else {
+            return .emptyCurrent
+        }
+        return nil
+    }
+
+    private func requireVideoSlide(_ workspaceID: UUID) -> WorkspaceCommandRejection? {
+        guard workspaceExists(workspaceID) else { return .unknownWorkspace(workspaceID) }
+        guard let session = outputs.preparedSession(workspace: workspaceID), !session.isEmpty else {
+            return .emptyCurrent
+        }
+        guard session.currentSlide?.mediaKind == .video else { return .notVideoSlide }
+        return nil
+    }
+
+    private func requireBackgroundAudioSource(_ workspaceID: UUID) -> WorkspaceCommandRejection? {
+        guard workspaceExists(workspaceID) else { return .unknownWorkspace(workspaceID) }
+        guard let session = outputs.preparedSession(workspace: workspaceID) else { return .emptyCurrent }
+        guard session.backgroundAudioURL != nil else { return .noBackgroundAudio }
+        return nil
+    }
+
+    private func preflightLoadPreviewToCurrent(_ workspaceID: UUID) -> WorkspaceCommandRejection? {
+        guard workspaceExists(workspaceID) else { return .unknownWorkspace(workspaceID) }
+        let flow = outputs.existingProgram(workspace: workspaceID)?.flow
+        let controls = controlsPreviewState?(workspaceID)
+
+        // Option A: editor-backed Preview requires open controls and an in-sync preview.
+        if let controls, controls.isEditorPreviewSource {
+            guard controls.isControlsOpen else { return .controlsClosed }
+            guard controls.isEditorPreviewSynced else { return .editorPreviewOutOfSync }
+        } else if flow?.previewSource == .lyrics {
+            if let controls {
+                guard controls.isControlsOpen else { return .controlsClosed }
+                guard controls.isEditorPreviewSynced else { return .editorPreviewOutOfSync }
+            }
+        }
+
+        guard let flow, flow.canLoadPreview, let document = flow.previewDocument, !document.isEmpty else {
+            return .previewUnavailable
+        }
+
+        var sourceURLs = document.sourceURLs
+        if let lyricsURL = flow.previewEditableLyricsURL() {
+            sourceURLs.append(lyricsURL)
+        }
+        if !sourceURLs.isEmpty, let controls, !controls.isControlsOpen, !controls.hasSecurityScopedAccess {
+            if requireSecurityScopeForFilePreview
+                || !sourceURLs.allSatisfy({ FileManager.default.isReadableFile(atPath: $0.path) }) {
+                return .controlsClosed
+            }
+        }
+        for url in sourceURLs {
+            if let problem = outputs.fileAdmissionProblem(for: url) {
+                return .operationFailed(problem)
+            }
+        }
+        return nil
+    }
+
+    private func workspaceSnapshot(record: OutputWorkspaceRecord, fallbackIndex: Int) -> WorkspaceStatusSnapshot {
+        let workspaceID = record.id
+        let program = outputs.existingProgram(workspace: workspaceID)
+        let session = program?.session
+        let flow = program?.flow
+        let badge = badgeProvider?(workspaceID)
+            ?? OutputWorkspaceTabBadge.allCases[fallbackIndex % OutputWorkspaceTabBadge.allCases.count]
+
+        let currentSlide = session?.currentSlide
+        let currentIndex = session.flatMap { s in s.currentSlideID.flatMap { s.slideIndex(for: $0) } }
+        let currentDeck = WorkspaceStatusSnapshot.CurrentDeck(
+            isPrepared: session != nil,
+            slideCount: session?.slideCount ?? 0,
+            currentSlideIndex: currentIndex,
+            currentSlideTitle: currentSlide?.title,
+            currentSlideMediaKind: currentSlide?.mediaKind,
+            isPresenting: session?.isPresenting ?? false,
+            areSlidesVisible: session?.areSlidesVisible ?? false,
+            matchesAcceptedProgram: outputs.currentMatchesAcceptedProgram(workspace: workspaceID)
+        )
+
+        let previewSelectedIndex = flow.flatMap { f in f.previewSelectionID.flatMap { f.previewSlideIndex(for: $0) } }
+        let preview = WorkspaceStatusSnapshot.Preview(
+            slideCount: flow?.previewSlideCount ?? 0,
+            selectedSlideIndex: previewSelectedIndex,
+            isLoading: flow?.isPreviewLoading ?? false,
+            canLoadToCurrent: flow?.canLoadPreview ?? false,
+            error: flow?.previewLoadError,
+            notice: flow?.previewLoadNotice
+        )
+
+        let video = WorkspaceStatusSnapshot.Video(
+            isActive: currentSlide?.mediaKind == .video,
+            state: .init(session?.playbackProgress.videoPlaybackState ?? .stopped),
+            isPaused: session?.videoPaused ?? false,
+            isMuted: session?.videoMuted ?? false,
+            isLooping: session?.videoLoop ?? false,
+            isFill: session?.videoFill ?? false,
+            actionTitle: session?.videoPlaybackActionTitle ?? "Pause"
+        )
+
+        let profileVisualVisibility = outputs.backgroundVisualVisibility(workspace: workspaceID)
+        let backgroundVisual = WorkspaceStatusSnapshot.BackgroundVisual(
+            hasAvailableVisual: session?.hasAvailableBackgroundVisual ?? (profileVisualVisibility != nil),
+            isVisible: profileVisualVisibility ?? (session?.isBackgroundVisualVisible ?? false)
+        )
+
+        let audioState: WorkspaceStatusSnapshot.BackgroundAudio.PlaybackState = {
+            switch session?.backgroundAudioPlaybackState ?? .stopped {
+            case .stopped: .stopped
+            case .paused: .paused
+            case .playing: .playing
+            }
+        }()
+        let backgroundAudio = WorkspaceStatusSnapshot.BackgroundAudio(
+            hasSource: session?.backgroundAudioURL != nil,
+            sourceName: session?.backgroundAudioURL?.lastPathComponent,
+            state: audioState,
+            isLooping: session?.backgroundAudioLoop ?? true,
+            volume: session?.backgroundAudioVolume ?? 1.0
+        )
+
+        let destinationSnapshots = outputs.destinations(workspace: workspaceID).map { row in
+            let kind: WorkspaceStatusSnapshot.OutputDestination.Kind = {
+                switch row.networkTechnology {
+                case .ndi: .ndi
+                case .omt: .omt
+                case nil: .native
+                }
+            }()
+            return WorkspaceStatusSnapshot.OutputDestination(
+                id: row.id,
+                name: row.name,
+                kind: kind,
+                profileID: row.profileID,
+                profileKind: outputs.profile(for: row.id)?.kind,
+                enabled: row.enabled,
+                isOpen: outputs.isOpen(row.id),
+                readiness: outputs.destinationReadiness(row),
+                monitorName: row.monitor.map { outputs.displays.label(for: $0) },
+                networkSourceName: row.networkSettings?.sourceName
+            )
+        }
+
+        return WorkspaceStatusSnapshot(
+            workspaceID: workspaceID,
+            name: record.name,
+            badge: badge.rawValue,
+            programPhase: WorkspaceProgramPhaseSnapshot(outputs.programPhase(workspace: workspaceID)),
+            tabStatus: outputs.tabStatus(workspace: workspaceID),
+            monitorAudioLocally: record.monitorAudioLocally,
+            currentDeck: currentDeck,
+            preview: preview,
+            video: video,
+            backgroundVisual: backgroundVisual,
+            backgroundAudio: backgroundAudio,
+            outputs: destinationSnapshots,
+            issue: outputs.outputIssue(workspace: workspaceID)
+        )
+    }
+
+    private static func integerSeconds(_ value: Double) -> Int {
+        guard value.isFinite, value > 0 else { return 0 }
+        return Int(floor(value))
+    }
+}
+
+// MARK: - Discrete Snapshot Stream Subscription
+
+@MainActor
+private final class DiscreteSnapshotSubscription {
+    private weak var controlPlane: WorkspaceControlPlane?
+    private let continuation: AsyncStream<ControlPlaneSnapshot>.Continuation
+    private var coordinatorCancellables: Set<AnyCancellable> = []
+    private var workspaceCancellables: [UUID: Set<AnyCancellable>] = [:]
+    private var observedSessions: [UUID: ObjectIdentifier] = [:]
+    private var lastSnapshot: ControlPlaneSnapshot?
+    private var refreshScheduled = false
+    private var cancelled = false
+
+    init(
+        controlPlane: WorkspaceControlPlane,
+        continuation: AsyncStream<ControlPlaneSnapshot>.Continuation
+    ) {
+        self.controlPlane = controlPlane
+        self.continuation = continuation
+        let outputs = controlPlane.outputs
+
+        outputs.objectWillChange.sink { [weak self] _ in self?.scheduleRefresh() }.store(in: &coordinatorCancellables)
+        outputs.profiles.$document.dropFirst().sink { [weak self] _ in self?.scheduleRefresh() }.store(in: &coordinatorCancellables)
+        outputs.profiles.$mode.dropFirst().sink { [weak self] _ in self?.scheduleRefresh() }.store(in: &coordinatorCancellables)
+
+        refresh()
+    }
+
+    private func scheduleRefresh() {
+        guard !cancelled, !refreshScheduled else { return }
+        refreshScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.refreshScheduled = false
+            self.refresh()
+        }
+    }
+
+    private func refresh() {
+        guard !cancelled, let controlPlane else { return }
+        reconcileWorkspaceObservers(outputs: controlPlane.outputs)
+        let next = controlPlane.snapshot()
+        guard next != lastSnapshot else { return }
+        lastSnapshot = next
+        continuation.yield(next)
+    }
+
+    private func reconcileWorkspaceObservers(outputs: OutputCoordinator) {
+        let validIDs = Set(outputs.profiles.document.workspaces.map(\.id))
+        for staleID in Array(workspaceCancellables.keys) where !validIDs.contains(staleID) {
+            workspaceCancellables.removeValue(forKey: staleID)
+            observedSessions.removeValue(forKey: staleID)
+        }
+        for id in validIDs {
+            // Strictly passive: only observe programs/sessions that already exist.
+            guard let program = outputs.existingProgram(workspace: id) else { continue }
+            let sessionID = program.session.map(ObjectIdentifier.init)
+            if workspaceCancellables[id] != nil && observedSessions[id] == sessionID { continue }
+
+            var bag: Set<AnyCancellable> = []
+            program.flow.objectWillChange.sink { [weak self] _ in
+                self?.scheduleRefresh()
+            }.store(in: &bag)
+            program.flow.previewSelection.objectWillChange.sink { [weak self] _ in
+                self?.scheduleRefresh()
+            }.store(in: &bag)
+            if let session = program.session {
+                session.objectWillChange.sink { [weak self] _ in
+                    self?.scheduleRefresh()
+                }.store(in: &bag)
+                // Subscribe ONLY to discrete video playback state, never 4 Hz videoCurrentTime!
+                session.playbackProgress.$videoPlaybackState.dropFirst().sink { [weak self] _ in
+                    self?.scheduleRefresh()
+                }.store(in: &bag)
+            }
+            workspaceCancellables[id] = bag
+            observedSessions[id] = sessionID
+        }
+    }
+
+    func cancel() {
+        cancelled = true
+        coordinatorCancellables.removeAll()
+        workspaceCancellables.removeAll()
+        observedSessions.removeAll()
+    }
+}

@@ -1,0 +1,660 @@
+import AppKit
+import CoreGraphics
+import Foundation
+import XCTest
+@testable import eucaly
+
+@MainActor
+final class WorkspaceControlPlaneTests: XCTestCase {
+    func testSlideMediaKindClassifiesAllFiveMediaKinds() {
+        let lyrics = Slide(index: 0, lines: [SlideLine(kind: .verse, languageTag: "", text: "Grace")],
+                           label: "Verse", videoURL: nil, pdfURL: nil, pdfPageIndex: nil, imageURL: nil)
+        let video = Slide(index: 1, lines: [], label: "Video",
+                          videoURL: URL(fileURLWithPath: "/tmp/video.mov"), pdfURL: nil, pdfPageIndex: nil, imageURL: nil)
+        let pdf = Slide(index: 2, lines: [], label: "PDF",
+                        videoURL: nil, pdfURL: URL(fileURLWithPath: "/tmp/doc.pdf"), pdfPageIndex: 0, imageURL: nil)
+        let image = Slide(index: 3, lines: [], label: "Image",
+                          videoURL: nil, pdfURL: nil, pdfPageIndex: nil, imageURL: URL(fileURLWithPath: "/tmp/img.png"))
+        let window = Slide(index: 4, lines: [], label: "Window",
+                           videoURL: nil, pdfURL: nil, pdfPageIndex: nil, imageURL: nil, captureWindowID: 99)
+
+        XCTAssertEqual(lyrics.mediaKind, .lyrics)
+        XCTAssertEqual(video.mediaKind, .video)
+        XCTAssertEqual(pdf.mediaKind, .pdf)
+        XCTAssertEqual(image.mediaKind, .image)
+        XCTAssertEqual(window.mediaKind, .capturedWindow)
+    }
+
+    func testDiscreteSnapshotCodableRoundTripAndZeroProgressFlood() async throws {
+        let f = try Fixture(); defer { f.tearDown() }
+        let plane = f.outputs.makeControlPlane()
+        let session = f.outputs.session(workspace: f.homeID)
+        session.setSlides(LyricsParser.parseDocument("Verse\nDiscrete tally fixture").slides)
+        session.showSlides()
+
+        let initial = plane.snapshot()
+        let encoded = try JSONEncoder().encode(initial)
+        let decoded = try JSONDecoder().decode(ControlPlaneSnapshot.self, from: encoded)
+        XCTAssertEqual(decoded, initial)
+
+        let command = WorkspaceCommand.selectSlide(workspaceID: f.homeID, index: 0)
+        let decodedCommand = try JSONDecoder().decode(WorkspaceCommand.self, from: try JSONEncoder().encode(command))
+        XCTAssertEqual(decodedCommand, command)
+
+        let result = plane.execute(.hide(workspaceID: f.homeID))
+        let decodedResult = try JSONDecoder().decode(WorkspaceCommandResult.self, from: try JSONEncoder().encode(result))
+        XCTAssertEqual(decodedResult, result)
+        XCTAssertTrue(result.isExecuted)
+
+        // Drain prior command notifications before subscribing so initial state is settled.
+        await drainMainQueue()
+
+        // Discrete snapshotStream() must NOT flood when 4 Hz playback time ticks change.
+        var snapshots: [ControlPlaneSnapshot] = []
+        let stream = plane.snapshotStream()
+        let reader = Task { @MainActor in
+            for await snap in stream {
+                snapshots.append(snap)
+            }
+        }
+        defer { reader.cancel() }
+
+        await waitUntil { !snapshots.isEmpty }
+        let countAfterInitial = snapshots.count
+        XCTAssertEqual(countAfterInitial, 1)
+
+        // Simulate 4 Hz video & background audio currentTime ticks without discrete state changes.
+        session.playbackProgress.updateVideo(currentTime: 0.25, duration: 12.0)
+        session.playbackProgress.updateVideo(currentTime: 0.50, duration: 12.0)
+        session.playbackProgress.updateVideo(currentTime: 1.75, duration: 12.0)
+        session.playbackProgress.updateBackgroundAudio(currentTime: 0.5, duration: 60.0)
+        session.playbackProgress.updateBackgroundAudio(currentTime: 1.5, duration: 60.0)
+        await drainMainQueue()
+        await Task.yield()
+        XCTAssertEqual(snapshots.count, countAfterInitial, "Discrete tally stream must not emit on ticking playback time.")
+
+        // Discrete state change (mute) MUST emit a new snapshot.
+        session.videoMuted = true
+        await waitUntil { snapshots.count > countAfterInitial }
+        XCTAssertEqual(snapshots.count, countAfterInitial + 1)
+        XCTAssertEqual(snapshots.last?.workspaces.first?.video.isMuted, true)
+    }
+
+    func testSnapshotStreamObservesLateAttachedSessionAndStoppedDiscreteMutations() async throws {
+        let f = try Fixture(); defer { f.tearDown() }
+        let plane = f.outputs.makeControlPlane()
+        XCTAssertNil(f.outputs.preparedSession(workspace: f.unopenedID))
+
+        var snapshots: [ControlPlaneSnapshot] = []
+        let stream = plane.snapshotStream()
+        let reader = Task { @MainActor in
+            for await snap in stream {
+                snapshots.append(snap)
+            }
+        }
+        defer { reader.cancel() }
+
+        await waitUntil { !snapshots.isEmpty }
+        XCTAssertEqual(
+            snapshots.last?.workspaces.first(where: { $0.workspaceID == f.unopenedID })?.currentDeck.isPrepared,
+            false
+        )
+
+        // Attach a session to the previously unopened workspace after snapshotStream() started.
+        let lateSession = f.outputs.session(workspace: f.unopenedID)
+        await waitUntil {
+            snapshots.last?.workspaces.first(where: { $0.workspaceID == f.unopenedID })?.currentDeck.isPrepared == true
+        }
+        let afterAttach = try XCTUnwrap(snapshots.last?.workspaces.first(where: { $0.workspaceID == f.unopenedID }))
+        XCTAssertTrue(afterAttach.currentDeck.isPrepared, "snapshotStream() must observe late session attachment.")
+
+        // Stopped discrete mutations on the late-attached session must also emit on snapshotStream().
+        lateSession.setSlides(LyricsParser.parseDocument("Verse\nOne\n\nChorus\nTwo").slides)
+        await waitUntil {
+            snapshots.last?.workspaces.first(where: { $0.workspaceID == f.unopenedID })?.currentDeck.slideCount == 2
+        }
+        XCTAssertEqual(
+            snapshots.last?.workspaces.first(where: { $0.workspaceID == f.unopenedID })?.currentDeck.slideCount,
+            2
+        )
+
+        lateSession.videoMuted = true
+        await waitUntil {
+            snapshots.last?.workspaces.first(where: { $0.workspaceID == f.unopenedID })?.video.isMuted == true
+        }
+        XCTAssertEqual(
+            snapshots.last?.workspaces.first(where: { $0.workspaceID == f.unopenedID })?.video.isMuted,
+            true
+        )
+
+        f.outputs.program(f.unopenedID).flow.setPreviewSlides(LyricsParser.parseDocument("Verse\nLate Preview").slides)
+        await waitUntil {
+            snapshots.last?.workspaces.first(where: { $0.workspaceID == f.unopenedID })?.preview.slideCount == 1
+        }
+        XCTAssertEqual(
+            snapshots.last?.workspaces.first(where: { $0.workspaceID == f.unopenedID })?.preview.slideCount,
+            1
+        )
+    }
+
+    func testSnapshotStreamEmitsNonFocusedUnopenedWorkspaceIssueAndDismissal() async throws {
+        let f = try Fixture(); defer { f.tearDown() }
+        let plane = f.outputs.makeControlPlane()
+        let home = f.outputs.session(workspace: f.homeID)
+        f.outputs.focusWorkspace(home)
+        XCTAssertEqual(f.outputs.focusedWorkspaceID, f.homeID)
+        XCTAssertNil(f.outputs.preparedSession(workspace: f.unopenedID))
+
+        var snapshots: [ControlPlaneSnapshot] = []
+        let stream = plane.snapshotStream()
+        let reader = Task { @MainActor in
+            for await snap in stream {
+                snapshots.append(snap)
+            }
+        }
+        defer { reader.cancel() }
+
+        await waitUntil { !snapshots.isEmpty }
+        XCTAssertNil(snapshots.last?.workspaces.first(where: { $0.workspaceID == f.unopenedID })?.issue)
+
+        // Setting an issue on a non-focused unopened workspace must emit on snapshotStream() without opening it.
+        f.outputs.reportFileActionIssue("Unopened workspace file error", workspace: f.unopenedID)
+        await waitUntil {
+            snapshots.last?.workspaces.first(where: { $0.workspaceID == f.unopenedID })?.issue == "Unopened workspace file error"
+        }
+        XCTAssertEqual(
+            snapshots.last?.workspaces.first(where: { $0.workspaceID == f.unopenedID })?.issue,
+            "Unopened workspace file error"
+        )
+        XCTAssertNil(f.outputs.preparedSession(workspace: f.unopenedID))
+
+        // Dismissing that issue must also emit on snapshotStream().
+        XCTAssertTrue(plane.execute(.dismissIssue(workspaceID: f.unopenedID)).isExecuted)
+        await waitUntil {
+            snapshots.last?.workspaces.first(where: { $0.workspaceID == f.unopenedID })?.issue == nil
+        }
+        XCTAssertNil(snapshots.last?.workspaces.first(where: { $0.workspaceID == f.unopenedID })?.issue)
+        XCTAssertNil(f.outputs.preparedSession(workspace: f.unopenedID))
+    }
+
+    private func waitUntil(_ condition: () -> Bool) async {
+        let deadline = ProcessInfo.processInfo.systemUptime + 2
+        while !condition(), ProcessInfo.processInfo.systemUptime < deadline {
+            await drainMainQueue()
+            await Task.yield()
+        }
+    }
+
+    func testPassiveSnapshotAndPlaybackProgressNeverInstantiateSessionOrOpenConfidenceStandby() async throws {
+        let confidenceMonitor = ProjectionMonitor(
+            id: 2,
+            identity: UUID().uuidString,
+            name: "Stage",
+            frame: CGRect(x: 1920, y: 0, width: 1920, height: 1080)
+        )
+        let f = try Fixture(extraMonitors: [confidenceMonitor], configureStore: { store, _, unopenedID in
+            let confidence = OutputDestinationConfiguration(
+                name: "Confidence",
+                profileID: OutputProfile.confidenceID,
+                monitor: confidenceMonitor.target,
+                workspaceID: unopenedID
+            )
+            store.edit { $0.destinations.append(confidence) }
+        })
+        defer { f.tearDown() }
+        let confidence = try XCTUnwrap(f.store.document.destinations.first { $0.workspaceID == f.unopenedID && $0.profileID == OutputProfile.confidenceID })
+
+        let plane = f.outputs.makeControlPlane()
+
+        XCTAssertNil(f.outputs.preparedSession(workspace: f.unopenedID))
+        XCTAssertFalse(f.outputs.isOpen(confidence.id), "Persisted unopened Confidence destination must stay closed before workspace activation.")
+        let snapshot = plane.snapshot()
+        let unopened = try XCTUnwrap(snapshot.workspaces.first { $0.workspaceID == f.unopenedID })
+        XCTAssertFalse(unopened.currentDeck.isPrepared)
+        XCTAssertEqual(unopened.programPhase, .stopped)
+
+        let progress = try XCTUnwrap(plane.playbackProgress(workspace: f.unopenedID))
+        XCTAssertEqual(progress.videoCurrentSeconds, 0)
+        XCTAssertEqual(progress.backgroundAudioCurrentSeconds, 0)
+
+        let stream = plane.snapshotStream()
+        let streamTask = Task { @MainActor in
+            for await _ in stream { break }
+        }
+        await streamTask.value
+
+        let progressStream = plane.playbackProgressStream(workspace: f.unopenedID, interval: .milliseconds(5))
+        let progressTask = Task { @MainActor in
+            for await _ in progressStream { break }
+        }
+        await progressTask.value
+
+        XCTAssertEqual(plane.preflight(.show(workspaceID: f.unopenedID)), .emptyCurrent)
+        XCTAssertEqual(plane.preflight(.nextSlide(workspaceID: f.unopenedID)), .emptyCurrent)
+        await drainMainQueue()
+
+        XCTAssertNil(f.outputs.preparedSession(workspace: f.unopenedID), "Passive inspection must never instantiate a PresentationSession.")
+        XCTAssertFalse(f.outputs.isOpen(confidence.id), "Passive inspection must never open Confidence standby.")
+    }
+
+    func testNeverOpenedWorkspaceRejectsRemoteSlideAndPlaybackCommandsWithoutOpeningControls() throws {
+        let f = try Fixture(); defer { f.tearDown() }
+        let plane = f.outputs.makeControlPlane()
+
+        let commands: [WorkspaceCommand] = [
+            .show(workspaceID: f.unopenedID),
+            .toggleSlides(workspaceID: f.unopenedID),
+            .hide(workspaceID: f.unopenedID),
+            .clear(workspaceID: f.unopenedID),
+            .nextSlide(workspaceID: f.unopenedID),
+            .previousSlide(workspaceID: f.unopenedID),
+            .selectSlide(workspaceID: f.unopenedID, index: 0),
+            .toggleVideoPlayback(workspaceID: f.unopenedID),
+            .playVideo(workspaceID: f.unopenedID),
+            .pauseVideo(workspaceID: f.unopenedID),
+            .seekVideo(workspaceID: f.unopenedID, seconds: 1),
+            .setVideoMuted(workspaceID: f.unopenedID, muted: true),
+            .toggleBackgroundVisual(workspaceID: f.unopenedID),
+            .playBackgroundAudio(workspaceID: f.unopenedID),
+            .clearAllLayers(workspaceID: f.unopenedID)
+        ]
+
+        for command in commands {
+            XCTAssertEqual(plane.preflight(command), .emptyCurrent, "Expected .emptyCurrent for \(command)")
+            XCTAssertEqual(plane.execute(command), .rejected(.emptyCurrent), "Expected rejection for \(command)")
+        }
+        XCTAssertNil(f.outputs.preparedSession(workspace: f.unopenedID))
+        XCTAssertFalse(f.outputs.isRunning)
+    }
+
+    func testPlaybackProgressQueryAndOptInStreamEmitIntegerSecondUpdates() async throws {
+        let f = try Fixture(); defer { f.tearDown() }
+        let plane = f.outputs.makeControlPlane()
+        let session = f.outputs.session(workspace: f.homeID)
+        session.playbackProgress.updateVideo(currentTime: 1.2, duration: 10.9)
+        session.playbackProgress.updateBackgroundAudio(currentTime: 3.8, duration: 45.4)
+
+        let progress = try XCTUnwrap(plane.playbackProgress(workspace: f.homeID))
+        XCTAssertEqual(progress, WorkspacePlaybackProgress(
+            workspaceID: f.homeID,
+            videoCurrentSeconds: 1,
+            videoDurationSeconds: 10,
+            backgroundAudioCurrentSeconds: 3,
+            backgroundAudioDurationSeconds: 45
+        ))
+        XCTAssertNil(plane.playbackProgress(workspace: UUID()))
+
+        let encoded = try JSONEncoder().encode(progress)
+        XCTAssertEqual(try JSONDecoder().decode(WorkspacePlaybackProgress.self, from: encoded), progress)
+
+        let stream = plane.playbackProgressStream(workspace: f.homeID, interval: .milliseconds(5))
+        var received: [WorkspacePlaybackProgress] = []
+        for await item in stream {
+            received.append(item)
+            if received.count == 1 {
+                // Fractional change inside the same integer second should not emit; crossing to 2s emits.
+                session.playbackProgress.updateVideo(currentTime: 1.9, duration: 10.9)
+                session.playbackProgress.updateVideo(currentTime: 2.1, duration: 10.9)
+            } else {
+                break
+            }
+        }
+        XCTAssertEqual(received.map(\.videoCurrentSeconds), [1, 2])
+    }
+
+    func testShowStartStopHideClearRemainStrictlyDistinctAndValidated() throws {
+        let f = try Fixture(); defer { f.tearDown() }
+        let plane = f.outputs.makeControlPlane()
+        let session = f.outputs.session(workspace: f.homeID)
+        session.setSlides(LyricsParser.parseDocument("Verse\nOne\n\nChorus\nTwo").slides)
+
+        let unknown = UUID()
+        XCTAssertEqual(plane.preflight(.show(workspaceID: unknown)), .unknownWorkspace(unknown))
+        XCTAssertEqual(plane.preflight(.stop(workspaceID: unknown)), .unknownWorkspace(unknown))
+        XCTAssertEqual(plane.preflight(.dismissIssue(workspaceID: unknown)), .unknownWorkspace(unknown))
+        XCTAssertEqual(plane.preflight(.startNetworkOutput(destinationID: unknown)), .unknownDestination(unknown))
+        XCTAssertEqual(plane.preflight(.openNativeOutput(destinationID: unknown)), .unknownDestination(unknown))
+        XCTAssertEqual(plane.preflight(.openConfidence(destinationID: unknown)), .unknownDestination(unknown))
+        XCTAssertEqual(plane.preflight(.stopAllOutputs), .noRunningOutputs)
+        XCTAssertEqual(plane.preflight(.hide(workspaceID: f.homeID)), .notPresenting)
+
+        // Destination type mismatches
+        XCTAssertEqual(plane.preflight(.startNetworkOutput(destinationID: f.houseID)), .destinationTypeMismatch)
+        XCTAssertEqual(plane.preflight(.openNativeOutput(destinationID: f.ndiID)), .destinationTypeMismatch)
+        XCTAssertEqual(plane.preflight(.openConfidence(destinationID: f.houseID)), .destinationTypeMismatch)
+        XCTAssertEqual(plane.preflight(.setGlobalBackgroundAudioDestination(destinationID: f.houseID)), .destinationTypeMismatch)
+
+        // Disabled & stopping checks
+        XCTAssertNil(f.store.setEnabled(false, for: f.ndiID))
+        XCTAssertEqual(plane.preflight(.startNetworkOutput(destinationID: f.ndiID)), .destinationDisabled)
+        XCTAssertNil(f.store.setEnabled(true, for: f.ndiID))
+
+        f.network.stoppingIDs.insert(f.ndiID)
+        XCTAssertEqual(plane.preflight(.startNetworkOutput(destinationID: f.ndiID)), .destinationStopping)
+        f.network.stoppingIDs.remove(f.ndiID)
+
+        // Start network output only opens NDI (not native house monitor).
+        XCTAssertTrue(plane.execute(.startNetworkOutput(destinationID: f.ndiID)).isExecuted)
+        XCTAssertTrue(f.outputs.isOpen(f.ndiID))
+        XCTAssertFalse(f.outputs.isOpen(f.houseID))
+
+        // Show opens remaining assigned destinations and presents Live.
+        let shown = plane.execute(.show(workspaceID: f.homeID))
+        XCTAssertTrue(shown.isExecuted)
+        XCTAssertTrue(f.outputs.isOpen(f.houseID))
+        XCTAssertEqual(plane.workspaceSnapshot(workspace: f.homeID)?.programPhase, .presenting(.live))
+
+        // Hide keeps Current & outputs open, transitioning to .hidden.
+        XCTAssertTrue(plane.execute(.hide(workspaceID: f.homeID)).isExecuted)
+        XCTAssertEqual(plane.workspaceSnapshot(workspace: f.homeID)?.programPhase, .presenting(.hidden))
+        XCTAssertFalse(session.isEmpty)
+
+        // Clear removes foreground while keeping outputs open and reporting .cleared.
+        XCTAssertTrue(plane.execute(.clear(workspaceID: f.homeID)).isExecuted)
+        XCTAssertEqual(plane.workspaceSnapshot(workspace: f.homeID)?.programPhase, .presenting(.cleared(slidesVisible: false)))
+        XCTAssertTrue(session.isEmpty)
+        XCTAssertTrue(f.outputs.isOpen(f.houseID))
+
+        // Stop closes workspace outputs without affecting other workspaces.
+        XCTAssertTrue(plane.execute(.stop(workspaceID: f.homeID)).isExecuted)
+        XCTAssertEqual(plane.workspaceSnapshot(workspace: f.homeID)?.programPhase, .stopped)
+        XCTAssertFalse(f.outputs.isRunning)
+
+        // Open native output opens standby without starting a program.
+        XCTAssertTrue(plane.execute(.openNativeOutput(destinationID: f.houseID)).isExecuted)
+        XCTAssertTrue(f.outputs.isOpen(f.houseID))
+        XCTAssertEqual(plane.workspaceSnapshot(workspace: f.homeID)?.programPhase, .standby)
+
+        // Global stopAllOutputs closes everything.
+        XCTAssertTrue(plane.execute(.stopAllOutputs).isExecuted)
+        XCTAssertFalse(f.outputs.isRunning)
+
+        // Audio routing & moveOutput
+        XCTAssertTrue(plane.execute(.setMonitorAudioLocally(workspaceID: f.homeID, enabled: false)).isExecuted)
+        XCTAssertFalse(f.outputs.monitorAudioLocally(workspace: f.homeID))
+        XCTAssertTrue(plane.execute(.setGlobalBackgroundAudioDestination(destinationID: f.ndiID)).isExecuted)
+        XCTAssertEqual(f.store.document.backgroundAudioDestinationID, f.ndiID)
+        XCTAssertTrue(plane.execute(.moveOutput(destinationID: f.ndiID, toWorkspaceID: f.unopenedID)).isExecuted)
+        XCTAssertEqual(f.outputs.destination(f.ndiID)?.workspaceID, f.unopenedID)
+        XCTAssertTrue(plane.execute(.dismissIssue(workspaceID: f.homeID)).isExecuted)
+    }
+
+    func testSynchronousNavigationClockCancelsQueuedSwiftUIMoves() async throws {
+        let f = try Fixture(); defer { f.tearDown() }
+        let plane = f.outputs.makeControlPlane()
+        let session = f.outputs.session(workspace: f.homeID)
+        let slides = LyricsParser.parseDocument("One\n\nTwo\n\nThree\n\nFour").slides
+        session.setSlides(slides)
+        session.showSlides()
+        await drainMainQueue()
+
+        XCTAssertEqual(plane.preflight(.selectSlide(workspaceID: f.homeID, index: -1)), .invalidArgument("Slide index -1 is out of range 0..<4."))
+        XCTAssertEqual(plane.preflight(.selectSlide(workspaceID: f.homeID, index: 4)), .invalidArgument("Slide index 4 is out of range 0..<4."))
+
+        // Queue SwiftUI navigation moves, then invoke synchronous control-plane selectSlide before main drains.
+        session.moveSelection(1)
+        session.moveSelection(1)
+        let clockBefore = session.outputActionClock.current
+
+        let result = plane.execute(.selectSlide(workspaceID: f.homeID, index: 3))
+        XCTAssertTrue(result.isExecuted)
+        XCTAssertGreaterThan(session.outputActionClock.current, clockBefore)
+        XCTAssertEqual(session.currentSlideID, slides[3].id)
+
+        // Drain queued SwiftUI moves; they must be cancelled and must not overwrite index 3.
+        await drainMainQueue()
+        XCTAssertEqual(session.currentSlideID, slides[3].id)
+        XCTAssertEqual(f.outputs.snapshot(for: f.houseID).current.components.first?.text, "Four")
+
+        // previousSlide & nextSlide work synchronously too.
+        XCTAssertTrue(plane.execute(.previousSlide(workspaceID: f.homeID)).isExecuted)
+        XCTAssertEqual(session.currentSlideID, slides[2].id)
+        XCTAssertTrue(plane.execute(.nextSlide(workspaceID: f.homeID)).isExecuted)
+        XCTAssertEqual(session.currentSlideID, slides[3].id)
+    }
+
+    func testLoadPreviewToCurrentFollowsOptionAContract() throws {
+        let f = try Fixture(); defer { f.tearDown() }
+        var controlsState = WorkspaceControlsPreviewState.closed
+        let plane = f.outputs.makeControlPlane(
+            controlsPreviewState: { _ in controlsState },
+            requireSecurityScopeForFilePreview: true
+        )
+        let flow = f.outputs.program(f.homeID).flow
+        XCTAssertEqual(plane.preflight(.loadPreviewToCurrent(workspaceID: f.homeID)), .previewUnavailable)
+
+        // 1. Admitted in-memory Preview succeeds even when controls are closed.
+        let slides = LyricsParser.parseDocument("Verse\nAdmitted Preview").slides
+        flow.setPreviewSlides(slides)
+        XCTAssertNil(plane.preflight(.loadPreviewToCurrent(workspaceID: f.homeID)))
+        XCTAssertTrue(plane.execute(.loadPreviewToCurrent(workspaceID: f.homeID)).isExecuted)
+        let session = try XCTUnwrap(f.outputs.preparedSession(workspace: f.homeID))
+        XCTAssertEqual(session.slides.first?.lines.first?.text, "Admitted Preview")
+
+        // 2. Editor is preview source + controls closed -> .controlsClosed.
+        controlsState = WorkspaceControlsPreviewState(
+            isControlsOpen: false,
+            isEditorPreviewSource: true,
+            isEditorPreviewSynced: true,
+            hasSecurityScopedAccess: false
+        )
+        XCTAssertEqual(plane.preflight(.loadPreviewToCurrent(workspaceID: f.homeID)), .controlsClosed)
+
+        // 3. Editor is preview source + controls open + out of sync -> .editorPreviewOutOfSync.
+        controlsState = WorkspaceControlsPreviewState(
+            isControlsOpen: true,
+            isEditorPreviewSource: true,
+            isEditorPreviewSynced: false,
+            hasSecurityScopedAccess: true
+        )
+        XCTAssertEqual(plane.preflight(.loadPreviewToCurrent(workspaceID: f.homeID)), .editorPreviewOutOfSync)
+
+        // 4. Editor is NOT preview source (even if unsynced) -> allowed!
+        controlsState = WorkspaceControlsPreviewState(
+            isControlsOpen: true,
+            isEditorPreviewSource: false,
+            isEditorPreviewSynced: false,
+            hasSecurityScopedAccess: true
+        )
+        XCTAssertNil(plane.preflight(.loadPreviewToCurrent(workspaceID: f.homeID)))
+
+        // 5. File-backed Preview with controls closed & released security scope -> .controlsClosed.
+        let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("cp-preview-\(UUID()).txt")
+        try "Verse\nFile Preview".write(to: fileURL, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        flow.setPreviewSource(.file(fileURL))
+        flow.setPreviewSlides(LyricsParser.parseDocument("Verse\nFile Preview").slides)
+        controlsState = WorkspaceControlsPreviewState(
+            isControlsOpen: false,
+            isEditorPreviewSource: false,
+            isEditorPreviewSynced: true,
+            hasSecurityScopedAccess: false
+        )
+        XCTAssertEqual(plane.preflight(.loadPreviewToCurrent(workspaceID: f.homeID)), .controlsClosed)
+
+        // 6. With security scope active and live output presenting, Load immediately updates live output!
+        controlsState = WorkspaceControlsPreviewState(
+            isControlsOpen: true,
+            isEditorPreviewSource: false,
+            isEditorPreviewSynced: true,
+            hasSecurityScopedAccess: true
+        )
+        session.showSlides()
+        XCTAssertTrue(plane.execute(.loadPreviewToCurrent(workspaceID: f.homeID)).isExecuted)
+        XCTAssertEqual(f.outputs.snapshot(for: f.houseID).current.components.first?.text, "File Preview")
+    }
+
+    func testVideoAndBackgroundLayerCommandsAndRejections() throws {
+        let f = try Fixture(); defer { f.tearDown() }
+        let plane = f.outputs.makeControlPlane()
+        let session = f.outputs.session(workspace: f.homeID)
+        session.setSlides(LyricsParser.parseDocument("Verse\nLyrics only").slides)
+
+        // Video commands rejected on non-video slide.
+        XCTAssertEqual(plane.preflight(.playVideo(workspaceID: f.homeID)), .notVideoSlide)
+        XCTAssertEqual(plane.preflight(.seekVideo(workspaceID: f.homeID, seconds: 1)), .notVideoSlide)
+
+        // Load video slide -> video commands work & invalid seek rejected.
+        session.setSlides([
+            Slide(index: 0, lines: [], label: "Clip",
+                  videoURL: URL(fileURLWithPath: "/tmp/cp-clip.mov"), pdfURL: nil, pdfPageIndex: nil, imageURL: nil)
+        ])
+        XCTAssertEqual(
+            plane.preflight(.seekVideo(workspaceID: f.homeID, seconds: -1)),
+            .invalidArgument("Video seek position must be finite and non-negative.")
+        )
+        XCTAssertEqual(
+            plane.preflight(.seekVideo(workspaceID: f.homeID, seconds: .nan)),
+            .invalidArgument("Video seek position must be finite and non-negative.")
+        )
+        XCTAssertTrue(plane.execute(.pauseVideo(workspaceID: f.homeID)).isExecuted)
+        XCTAssertTrue(session.videoPaused)
+        XCTAssertTrue(plane.execute(.playVideo(workspaceID: f.homeID)).isExecuted)
+        XCTAssertFalse(session.videoPaused)
+        XCTAssertTrue(plane.execute(.setVideoMuted(workspaceID: f.homeID, muted: true)).isExecuted)
+        XCTAssertTrue(session.videoMuted)
+        XCTAssertTrue(plane.execute(.setVideoLooping(workspaceID: f.homeID, looping: true)).isExecuted)
+        XCTAssertTrue(session.videoLoop)
+        XCTAssertTrue(plane.execute(.setVideoFillMode(workspaceID: f.homeID, fill: true)).isExecuted)
+        XCTAssertTrue(session.videoFill)
+
+        // Background visual commands & .noBackgroundVisual
+        XCTAssertEqual(plane.preflight(.toggleBackgroundVisual(workspaceID: f.homeID)), .noBackgroundVisual)
+        f.store.editDestinationProfile(f.houseID) { $0.background.bookmark = "visual-bookmark" }
+        XCTAssertTrue(plane.execute(.toggleBackgroundVisual(workspaceID: f.homeID)).isExecuted)
+        XCTAssertTrue(f.outputs.isOpen(f.houseID))
+        XCTAssertEqual(plane.workspaceSnapshot(workspace: f.homeID)?.programPhase, .backgroundOnly)
+        XCTAssertTrue(plane.execute(.setBackgroundVisualVisible(workspaceID: f.homeID, visible: false)).isExecuted)
+        XCTAssertEqual(f.outputs.backgroundVisualVisibility(workspace: f.homeID), false)
+        XCTAssertTrue(plane.execute(.clearBackgroundVisual(workspaceID: f.homeID)).isExecuted)
+        XCTAssertNil(f.outputs.profile(for: f.houseID)?.background.bookmark)
+
+        // Background audio commands & validation
+        XCTAssertEqual(plane.preflight(.playBackgroundAudio(workspaceID: f.homeID)), .noBackgroundAudio)
+        XCTAssertEqual(
+            plane.preflight(.setBackgroundAudioVolume(workspaceID: f.homeID, volume: 1.5)),
+            .invalidArgument("Background audio volume must be between 0 and 1.")
+        )
+        let audioURL = FileManager.default.temporaryDirectory.appendingPathComponent("cp-audio-\(UUID()).mov")
+        FileManager.default.createFile(atPath: audioURL.path, contents: Data([0x00]))
+        defer { try? FileManager.default.removeItem(at: audioURL) }
+        XCTAssertTrue(session.setBackgroundAudio(url: audioURL, autoplay: false))
+        XCTAssertEqual(
+            plane.preflight(.seekBackgroundAudio(workspaceID: f.homeID, seconds: -2)),
+            .invalidArgument("Background audio seek position must be finite and non-negative.")
+        )
+        XCTAssertTrue(plane.execute(.setBackgroundAudioLooping(workspaceID: f.homeID, looping: false)).isExecuted)
+        XCTAssertFalse(session.backgroundAudioLoop)
+        XCTAssertTrue(plane.execute(.setBackgroundAudioVolume(workspaceID: f.homeID, volume: 0.4)).isExecuted)
+        XCTAssertEqual(session.backgroundAudioVolume, 0.4, accuracy: 0.001)
+        XCTAssertTrue(plane.execute(.playBackgroundAudio(workspaceID: f.homeID)).isExecuted)
+        XCTAssertTrue(session.isBackgroundAudioPlaying)
+        XCTAssertTrue(plane.execute(.pauseBackgroundAudio(workspaceID: f.homeID)).isExecuted)
+        XCTAssertEqual(session.backgroundAudioPlaybackState, .paused)
+        XCTAssertTrue(plane.execute(.stopBackgroundAudio(workspaceID: f.homeID)).isExecuted)
+        XCTAssertEqual(session.backgroundAudioPlaybackState, .stopped)
+
+        // clearAllLayers hides slides + clears backgrounds + clears audio
+        session.showSlides()
+        f.store.editDestinationProfile(f.houseID) { $0.background.bookmark = "visual-again" }
+        XCTAssertTrue(plane.execute(.clearAllLayers(workspaceID: f.homeID)).isExecuted)
+        XCTAssertFalse(session.areSlidesVisible)
+        XCTAssertNil(session.backgroundAudioURL)
+        XCTAssertNil(f.outputs.profile(for: f.houseID)?.background.bookmark)
+    }
+
+    private func drainMainQueue() async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+    }
+
+    @MainActor
+    private final class ControlPlaneNetworkStub: NetworkOutputDriving {
+        private let inner = RecordingNetworkOutput()
+        var stoppingIDs: Set<UUID> = []
+        var stateChanged: ((UUID, NetworkOutputState) -> Void)? {
+            get { inner.stateChanged }
+            set { inner.stateChanged = newValue }
+        }
+        var activeIDs: Set<UUID> { inner.activeIDs }
+        func state(_ id: UUID) -> NetworkOutputState {
+            stoppingIDs.contains(id) ? .stopping(nil) : inner.state(id)
+        }
+        func performanceNotice(_ id: UUID) -> String? { inner.performanceNotice(id) }
+        func start(_ destination: OutputDestinationConfiguration) -> Bool { inner.start(destination) }
+        func stop(_ id: UUID) { inner.stop(id) }
+        func reconcile(_ document: OutputProfileDocument) { inner.reconcile(document) }
+        func publish(_ snapshot: OutputContentSnapshot, document: OutputProfileDocument, media: OutputMediaRuntime,
+                     audioSession: PresentationSession?) {
+            inner.publish(snapshot, document: document, media: media, audioSession: audioSession)
+        }
+    }
+
+    @MainActor
+    private final class Fixture {
+        let suite = "WorkspaceControlPlaneTests.\(UUID())"
+        let defaults: UserDefaults
+        let monitorBox: MonitorBox
+        var monitors: [ProjectionMonitor] {
+            get { monitorBox.monitors }
+            set { monitorBox.monitors = newValue }
+        }
+        let displays: ProjectionDisplayManager
+        let store: OutputProfileStore
+        let network = ControlPlaneNetworkStub()
+        let outputs: OutputCoordinator
+        let homeID = OutputWorkspaceRecord.primaryID
+        let unopenedID: UUID
+        let houseID: UUID
+        let ndiID: UUID
+
+        init(
+            extraMonitors: [ProjectionMonitor] = [],
+            configureStore: ((OutputProfileStore, UUID, UUID) -> Void)? = nil
+        ) throws {
+            defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            let houseMonitor = ProjectionMonitor(
+                id: 1,
+                identity: UUID().uuidString,
+                name: "House",
+                frame: CGRect(x: 0, y: 0, width: 1920, height: 1080)
+            )
+            let box = MonitorBox(monitors: [houseMonitor] + extraMonitors)
+            monitorBox = box
+            displays = ProjectionDisplayManager(displays: { box.monitors })
+            store = OutputProfileStore(defaults: defaults, monitor: houseMonitor.target)
+            houseID = try XCTUnwrap(store.document.destinations.first?.id)
+            var ndi = OutputDestinationConfiguration(
+                name: "Stream NDI",
+                profileID: OutputProfile.audienceID,
+                monitor: nil,
+                workspaceID: homeID
+            )
+            ndi.ndi = .init(sourceName: "ControlPlane NDI")
+            ndiID = ndi.id
+            store.edit { $0.destinations.append(ndi) }
+            unopenedID = try XCTUnwrap(store.addWorkspace(name: "Unopened"))
+            configureStore?(store, homeID, unopenedID)
+            outputs = OutputCoordinator(
+                profiles: store,
+                displays: displays,
+                retainsPreparedSessions: true,
+                network: network,
+                driverFactory: { FakeOutputDriver() }
+            )
+        }
+
+        func tearDown() {
+            outputs.stopAllOutputs()
+            store.flush()
+            defaults.removePersistentDomain(forName: suite)
+        }
+
+        @MainActor
+        final class MonitorBox {
+            var monitors: [ProjectionMonitor]
+            init(monitors: [ProjectionMonitor]) { self.monitors = monitors }
+        }
+    }
+}

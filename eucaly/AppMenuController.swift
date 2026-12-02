@@ -144,16 +144,42 @@ final class AppMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation {
             menuItem.state = listening.isListening ? .on : .off
             listening.applyHelp(to: menuItem)
             return listening.canChange
+                && app.controlPlane.preflight(.setMonitorAudioLocally(
+                    workspaceID: listening.workspace.id,
+                    enabled: !listening.workspace.monitorAudioLocally)) == nil
         case .newLyrics, .searchLibrary, .refresh: return app.workspaceWindows.activeWorkspaceID != nil
         case .save:
             guard let id = app.workspaceWindows.activeWorkspaceID else { return false }
             return app.workspaceWindows.controllers[id]?.commands.canSaveLyrics == true
-        case .slides: return WorkspacePresentationCommand.toggleSlides.isEnabled(in: app.outputs.commandWindow, outputs: app.outputs)
-        case .stop: return WorkspacePresentationCommand.stopOutputs.isEnabled(in: app.outputs.commandWindow, outputs: app.outputs)
-        case .audio: return app.outputs.commandSession?.backgroundAudioURL != nil
-        case .background, .clearBackground, .clearAudio, .clearAll:
-            return app.outputs.commandSession != nil
-        case .stopAll: return app.outputs.isRunning
+        case .slides:
+            return WorkspacePresentationCommand.toggleSlides.isEnabled(
+                in: app.outputs.commandWindow, outputs: app.outputs, controlPlane: app.controlPlane)
+        case .stop:
+            return WorkspacePresentationCommand.stopOutputs.isEnabled(
+                in: app.outputs.commandWindow, outputs: app.outputs, controlPlane: app.controlPlane)
+        case .audio:
+            guard let id = app.outputs.commandWorkspaceID else { return false }
+            return app.controlPlane.preflight(.toggleBackgroundAudio(workspaceID: id)) == nil
+        case .background:
+            guard let id = app.outputs.commandWorkspaceID else { return false }
+            // Keep Show/Hide Background enabled for any prepared workspace so
+            // existing menus stay consistent even before a visual is configured.
+            switch app.controlPlane.preflight(.toggleBackgroundVisual(workspaceID: id)) {
+            case nil, .noBackgroundVisual:
+                return app.outputs.profiles.isEditable
+            default:
+                return false
+            }
+        case .clearBackground:
+            guard let id = app.outputs.commandWorkspaceID else { return false }
+            return app.controlPlane.preflight(.clearBackgroundVisual(workspaceID: id)) == nil
+        case .clearAudio:
+            guard let id = app.outputs.commandWorkspaceID else { return false }
+            return app.controlPlane.preflight(.clearBackgroundAudio(workspaceID: id)) == nil
+        case .clearAll:
+            guard let id = app.outputs.commandWorkspaceID else { return false }
+            return app.controlPlane.preflight(.clearAllLayers(workspaceID: id)) == nil
+        case .stopAll: return app.controlPlane.preflight(.stopAllOutputs) == nil
         case .settings, .notices, .support, .manageOutputs, .manageProfiles: return true
         }
     }
@@ -171,23 +197,42 @@ final class AppMenuController: NSObject, NSMenuDelegate, NSMenuItemValidation {
         case .manageProfiles: app.showSettings(pane: .profiles)
         case .monitorAudioLocally:
             if let listening = OutputAudioListeningState(outputs: app.outputs, workspaceID: app.outputs.commandWorkspaceID), listening.canChange {
-                app.outputs.setMonitorAudioLocally(!listening.workspace.monitorAudioLocally, workspace: listening.workspace.id)
+                _ = app.controlPlane.execute(.setMonitorAudioLocally(
+                    workspaceID: listening.workspace.id,
+                    enabled: !listening.workspace.monitorAudioLocally))
             }
         case .newLyrics: post(.newLyrics)
         case .searchLibrary: post(.showLibrarySearch)
         case .refresh: post(.refreshLibrary)
         case .save: post(.saveLyrics)
-        case .stop: WorkspacePresentationCommand.stopOutputs.perform(in: app.outputs.commandWindow, outputs: app.outputs)
-        case .stopAll: app.outputs.stopAllOutputs()
-        case .slides: WorkspacePresentationCommand.toggleSlides.perform(in: app.outputs.commandWindow, outputs: app.outputs)
-        case .background: app.outputs.commandSession?.toggleBackgroundVisualVisibility()
-        case .audio:
-            if let session = app.outputs.commandSession {
-                if session.isBackgroundAudioPlaying { session.pauseBackgroundAudio() } else { session.playBackgroundAudio() }
+        case .stop:
+            WorkspacePresentationCommand.stopOutputs.perform(
+                in: app.outputs.commandWindow, outputs: app.outputs, controlPlane: app.controlPlane)
+        case .stopAll:
+            _ = app.controlPlane.execute(.stopAllOutputs)
+        case .slides:
+            WorkspacePresentationCommand.toggleSlides.perform(
+                in: app.outputs.commandWindow, outputs: app.outputs, controlPlane: app.controlPlane)
+        case .background:
+            if let id = app.outputs.commandWorkspaceID {
+                _ = app.controlPlane.execute(.toggleBackgroundVisual(workspaceID: id))
             }
-        case .clearBackground: app.outputs.clearBackgrounds()
-        case .clearAudio: app.outputs.clearAudio()
-        case .clearAll: app.outputs.clearAllLayers()
+        case .audio:
+            if let id = app.outputs.commandWorkspaceID {
+                _ = app.controlPlane.execute(.toggleBackgroundAudio(workspaceID: id))
+            }
+        case .clearBackground:
+            if let id = app.outputs.commandWorkspaceID {
+                _ = app.controlPlane.execute(.clearBackgroundVisual(workspaceID: id))
+            }
+        case .clearAudio:
+            if let id = app.outputs.commandWorkspaceID {
+                _ = app.controlPlane.execute(.clearBackgroundAudio(workspaceID: id))
+            }
+        case .clearAll:
+            if let id = app.outputs.commandWorkspaceID {
+                _ = app.controlPlane.execute(.clearAllLayers(workspaceID: id))
+            }
         }
     }
     private func post(_ name: Notification.Name) { NotificationCenter.default.post(name: name, object: nil) }

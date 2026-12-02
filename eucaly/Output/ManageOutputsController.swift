@@ -38,14 +38,45 @@ final class ManageOutputsController: NSViewController, NSTableViewDataSource, NS
     let undoRemoveOutput = NSButton(title: "Undo Remove", target: nil, action: nil)
     let removalNotice = outputSettingsLabel(secondary: true)
     private let outputActions = NSStackView()
+    enum PresentationMode: Equatable {
+        case hidden
+        case presented
+    }
+
+    private enum DetailKey: Hashable { case output(UUID), recovery, empty }
+    private enum MountedDetail {
+        case none
+        case output(id: UUID, editor: OutputDestinationEditor)
+        case recovery(NSView)
+        case empty(NSView)
+
+        var key: DetailKey? {
+            switch self {
+            case .none: return nil
+            case .output(let id, _): return .output(id)
+            case .recovery: return .recovery
+            case .empty: return .empty
+            }
+        }
+
+        var editor: OutputDestinationEditor? {
+            if case .output(_, let editor) = self { return editor }
+            return nil
+        }
+
+        var noticeView: NSView? {
+            switch self {
+            case .recovery(let view), .empty(let view): return view
+            case .none, .output: return nil
+            }
+        }
+    }
+
     private(set) var selectedID: UUID?
     private var removedConfiguration: OutputProfileStore.RemovedOutput?
     private var managementProblem: String?
-    private enum DetailKey: Hashable { case output(UUID), recovery, empty }
-    private var detailKey: DetailKey?
-    private var child: NSViewController?
-    private var destinationForms: [DetailKey: OutputDestinationEditor] = [:]
-    private var detailNotice: NSView?
+    private var mountedDetail: MountedDetail = .none
+    private var destinationForms: [UUID: OutputDestinationEditor] = [:]
     private var rows: [OutputSettingsListDetailChrome.ListRow] = []
     private var reloadingTable = false
     private var reloadTask: Task<Void, Never>?
@@ -54,9 +85,9 @@ final class ManageOutputsController: NSViewController, NSTableViewDataSource, NS
     private var readabilityHost: NSHostingView<OutputSettingsReadabilityView>?
     private var readabilityInput: OutputSettingsReadabilityInput?
     private var readabilityTask: Task<Void, Never>?
-    private(set) var isPresented = false
-    private var isSuspended = false
-    var destinationEditor: OutputDestinationEditor? { child as? OutputDestinationEditor }
+    private(set) var presentationMode: PresentationMode = .hidden
+    var isPresented: Bool { presentationMode == .presented }
+    var destinationEditor: OutputDestinationEditor? { mountedDetail.editor }
 
     init(coordinator: OutputCoordinator) {
         self.coordinator = coordinator
@@ -114,9 +145,8 @@ final class ManageOutputsController: NSViewController, NSTableViewDataSource, NS
     }
 
     func setPresented(_ value: Bool) {
-        isPresented = value
-        isSuspended = !value
-        if value {
+        presentationMode = value ? .presented : .hidden
+        if presentationMode == .presented {
             coordinator.displays.refresh()
             reload()
         } else {
@@ -138,7 +168,7 @@ final class ManageOutputsController: NSViewController, NSTableViewDataSource, NS
     }
 
     func scheduleReload() {
-        guard !isSuspended, reloadTask == nil else { return }
+        guard presentationMode == .presented, reloadTask == nil else { return }
         reloadTask = Task { @MainActor [weak self] in
             await Task.yield()
             guard let self, !Task.isCancelled else { return }
@@ -193,7 +223,7 @@ final class ManageOutputsController: NSViewController, NSTableViewDataSource, NS
         if store.recoveryNotice != nil { key = .recovery }
         else if let id = selectedID { key = .output(id) }
         else { key = .empty }
-        if detailKey != key {
+        if mountedDetail.key != key {
             finishEditing()
             buildDetail(key)
         }
@@ -225,24 +255,21 @@ final class ManageOutputsController: NSViewController, NSTableViewDataSource, NS
     }
 
     private func buildDetail(_ key: DetailKey) {
-        detailKey = key
-        let previous = child
-        child = nil
-        detailNotice?.removeFromSuperview()
-        detailNotice = nil
+        let previousEditor = mountedDetail.editor
+        mountedDetail.noticeView?.removeFromSuperview()
         switch key {
         case .output(let id):
             let editor: OutputDestinationEditor
-            if let cached = destinationForms[key] {
+            if let cached = destinationForms[id] {
                 editor = cached
             } else {
                 editor = OutputDestinationEditor(coordinator: coordinator, destinationID: id)
                 editor.onEditProfile = { [weak self] profileID in self?.onEditProfile?(profileID) }
-                destinationForms[key] = editor
+                destinationForms[id] = editor
                 addChild(editor)
                 outputSettingsPin(editor.view, to: chrome.detailHost)
             }
-            child = editor
+            mountedDetail = .output(id: id, editor: editor)
         case .recovery:
             discardForms()
             let form = OutputSettingsForm(frame: .zero)
@@ -250,23 +277,26 @@ final class ManageOutputsController: NSViewController, NSTableViewDataSource, NS
             form.add(outputSettingsActionRow([
                 NSButton(title: "Recover Settings", target: self, action: #selector(recoverSettings(_:)))
             ]))
-            detailNotice = form
             outputSettingsPin(form, to: chrome.detailHost)
+            mountedDetail = .recovery(form)
         case .empty:
             discardForms()
-            chrome.showEmptyNotice("Add an output to get started.", replacing: &detailNotice)
+            var notice: NSView?
+            chrome.showEmptyNotice("Add an output to get started.", replacing: &notice)
+            mountedDetail = notice.map { .empty($0) } ?? .none
         }
-        if previous !== child {
-            (previous as? OutputDestinationEditor)?.networkEditor?.discardDraft()
-            previous?.view.isHidden = true
+        let nextEditor = mountedDetail.editor
+        if previousEditor !== nextEditor {
+            previousEditor?.networkEditor?.discardDraft()
+            previousEditor?.view.isHidden = true
         }
-        child?.view.isHidden = false
+        nextEditor?.view.isHidden = false
     }
 
     private func pruneDestinationForms() {
-        let keys = Set(store.document.destinations.map { DetailKey.output($0.id) })
-        for key in Array(destinationForms.keys) where !keys.contains(key) {
-            let form = destinationForms.removeValue(forKey: key)
+        let ids = Set(store.document.destinations.map(\.id))
+        for id in Array(destinationForms.keys) where !ids.contains(id) {
+            let form = destinationForms.removeValue(forKey: id)
             form?.view.removeFromSuperview()
             form?.removeFromParent()
         }
@@ -379,11 +409,11 @@ final class ManageOutputsController: NSViewController, NSTableViewDataSource, NS
     }
 
     private func scheduleReadabilityUpdate() {
-        guard isViewLoaded, !isSuspended else { return }
+        guard isViewLoaded, presentationMode == .presented else { return }
         readabilityTask?.cancel()
         readabilityTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(80))
-            guard let self, !Task.isCancelled, self.isViewLoaded, !self.isSuspended else { return }
+            guard let self, !Task.isCancelled, self.isViewLoaded, self.presentationMode == .presented else { return }
             self.readabilityTask = nil
             self.applyReadability()
         }

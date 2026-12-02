@@ -1,10 +1,57 @@
 import AppKit
 import Combine
 
-nonisolated struct ProjectionMonitorTarget: Codable, Equatable, Identifiable {
+nonisolated struct ProjectionMonitorTarget: Codable, Equatable, Identifiable, Sendable {
+    enum IdentityKind: Equatable, Hashable, Sendable {
+        case uuid(UUID)
+        case runtime(CGDirectDisplayID)
+        case legacy(CGDirectDisplayID)
+        case legacyInvalid
+        case unreadable
+
+        var isDurable: Bool {
+            if case .uuid = self { return true }
+            return false
+        }
+    }
+
     let identity: String
     let name: String
     var id: String { identity }
+
+    var identityKind: IdentityKind {
+        if let uuid = UUID(uuidString: identity) {
+            return .uuid(uuid)
+        }
+        if identity == "legacy:invalid" {
+            return .legacyInvalid
+        }
+        if identity.hasPrefix("runtime:"),
+           let displayID = CGDirectDisplayID(identity.dropFirst("runtime:".count)) {
+            return .runtime(displayID)
+        }
+        if identity.hasPrefix("legacy:"),
+           let displayID = CGDirectDisplayID(identity.dropFirst("legacy:".count)) {
+            return .legacy(displayID)
+        }
+        return .unreadable
+    }
+
+    static func runtime(_ id: CGDirectDisplayID, name: String) -> Self {
+        Self(identity: "runtime:\(id)", name: name)
+    }
+
+    static func legacy(_ id: CGDirectDisplayID, name: String = "Saved monitor (choose again)") -> Self {
+        Self(identity: "legacy:\(id)", name: name)
+    }
+
+    static func legacyInvalid(name: String = "Saved monitor (choose again)") -> Self {
+        Self(identity: "legacy:invalid", name: name)
+    }
+
+    static func unreadable(name: String = "Saved monitor (choose again)") -> Self {
+        Self(identity: "unreadable", name: name)
+    }
 }
 
 nonisolated struct ProjectionMonitor: Equatable, Identifiable {
@@ -16,7 +63,10 @@ nonisolated struct ProjectionMonitor: Equatable, Identifiable {
     var isMirrored = false
 
     var target: ProjectionMonitorTarget {
-        ProjectionMonitorTarget(identity: identity ?? "runtime:\(id)", name: name)
+        if let identity {
+            return ProjectionMonitorTarget(identity: identity, name: name)
+        }
+        return .runtime(id, name: name)
     }
 }
 
@@ -69,18 +119,17 @@ final class ProjectionDisplayManager: ObservableObject {
                 target = try JSONDecoder().decode(ProjectionMonitorTarget?.self,
                                                  from: defaults?.data(forKey: Self.assignmentKey) ?? Data())
             } catch {
-                target = ProjectionMonitorTarget(identity: "unreadable", name: "Saved monitor (choose again)")
+                target = .unreadable()
             }
         } else {
             if let old = defaults?.object(forKey: "projectionScreenDisplayID") {
                 if let number = old as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
                    let oldID = UInt32(exactly: number.doubleValue) {
                     if oldID != 0 {
-                        target = self.displays.first { $0.id == oldID }?.target
-                            ?? ProjectionMonitorTarget(identity: "legacy:\(oldID)", name: "Saved monitor (choose again)")
+                        target = self.displays.first { $0.id == oldID }?.target ?? .legacy(oldID)
                     }
                 } else {
-                    target = ProjectionMonitorTarget(identity: "legacy:invalid", name: "Saved monitor (choose again)")
+                    target = .legacyInvalid()
                 }
             }
             saveTarget()
@@ -125,7 +174,7 @@ final class ProjectionDisplayManager: ObservableObject {
     func problem(for target: ProjectionMonitorTarget) -> String? {
         let matches = displays.filter { $0.identity == target.identity }
         if matches.count > 1 { return "These monitors have the same identity. Choose a distinguishable monitor." }
-        guard UUID(uuidString: target.identity) != nil else {
+        guard target.identityKind.isDurable else {
             return "Monitor identity is unavailable. Choose a monitor again when macOS finishes connecting it."
         }
         guard let display = matches.first else {
@@ -251,7 +300,7 @@ final class ProjectionDisplayManager: ObservableObject {
 
     private func rememberMonitors() {
         for target in displays.map(\.target) + [target].compactMap({ $0 }) {
-            guard UUID(uuidString: target.identity) != nil, labels[target.identity] == nil else { continue }
+            guard target.identityKind.isDurable, labels[target.identity] == nil else { continue }
             labels[target.identity] = ProjectionMonitorLabel(number: (labels.values.map(\.number).max() ?? 0) + 1,
                                                           modelName: target.name)
         }

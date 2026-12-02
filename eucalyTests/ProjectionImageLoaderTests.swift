@@ -541,6 +541,92 @@ final class ProjectionImageLoaderTests: XCTestCase {
         XCTAssertTrue(retainedPeer === peerAgain, "Pruning an owner's obsolete source revision must preserve another accepted load's cache.")
     }
 
+    func testOneShotCompletionDeliversExactlyOnceUnderConcurrentContention() async {
+        // 1. Resolve-before-handler delivers immediately and ignores subsequent resolves/handlers.
+        let early = OneShotCompletion<Int>()
+        XCTAssertTrue(early.resolve(42))
+        XCTAssertFalse(early.resolve(99))
+        var earlyValues: [Int] = []
+        early.setHandler { earlyValues.append($0) }
+        early.setHandler { earlyValues.append($0) }
+        XCTAssertEqual(earlyValues, [42])
+
+        // 2. Concurrent racers resolving + setting handler deliver exactly the winning value once.
+        for _ in 0..<25 {
+            let latch = OneShotCompletion<Int>()
+            let delivered = LockedRecorder<Int>()
+            let winners = LockedRecorder<Int>()
+            let group = DispatchGroup()
+
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                latch.setHandler { value in
+                    delivered.append(value)
+                }
+                group.leave()
+            }
+
+            for candidate in 0..<32 {
+                group.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    if latch.resolve(candidate) {
+                        winners.append(candidate)
+                    }
+                    group.leave()
+                }
+            }
+
+            await withCheckedContinuation { continuation in
+                group.notify(queue: .global(qos: .userInitiated)) {
+                    continuation.resume()
+                }
+            }
+
+            let winningValues = winners.values
+            XCTAssertEqual(winningValues.count, 1, "Exactly one concurrent resolver must win.")
+            XCTAssertEqual(delivered.values, winningValues, "Handler must be invoked exactly once with the winning value.")
+        }
+    }
+
+    @MainActor
+    func testProjectionImagePresentationStateTransitionsCleanly() async throws {
+        let validURL = directoryURL.appendingPathComponent("valid-state.png")
+        let brokenURL = directoryURL.appendingPathComponent("broken-state.png")
+        try writeImage(to: validURL, color: CGColor(red: 0, green: 1, blue: 0, alpha: 1))
+        try Data("not an image".utf8).write(to: brokenURL)
+
+        let presentation = ProjectionImagePresentation(loader: ProjectionImageLoader())
+        if case .loading = presentation.state {} else {
+            return XCTFail("Initial presentation state must be .loading")
+        }
+        XCTAssertNil(presentation.failedRequest)
+
+        let validRequest = try request(validURL)
+        await presentation.loadImage(for: validRequest)
+        if case .loaded = presentation.state {} else {
+            return XCTFail("Successful load must transition state to .loaded")
+        }
+        XCTAssertNotNil(presentation.image(for: validRequest, retainingPreviousImage: false))
+        XCTAssertNil(presentation.failedRequest)
+
+        let brokenRequest = try request(brokenURL)
+        await presentation.loadImage(for: brokenRequest)
+        if case .failed(let failed) = presentation.state {
+            XCTAssertEqual(failed, brokenRequest)
+        } else {
+            return XCTFail("Failed load must transition state to .failed")
+        }
+        XCTAssertNil(presentation.image(for: brokenRequest, retainingPreviousImage: true))
+        XCTAssertEqual(presentation.failedRequest, brokenRequest)
+
+        await presentation.loadImage(for: validRequest)
+        if case .loaded = presentation.state {} else {
+            return XCTFail("Recovery load must transition state back to .loaded")
+        }
+        XCTAssertNil(presentation.failedRequest)
+        XCTAssertNotNil(presentation.image(for: validRequest, retainingPreviousImage: false))
+    }
+
     private func writePaddedImage(to url: URL, color: CGColor, date: Date) throws {
         let data = NSMutableData()
         let destination = try XCTUnwrap(CGImageDestinationCreateWithData(data as CFMutableData, UTType.png.identifier as CFString, 1, nil))
@@ -637,5 +723,16 @@ private final class DecodeRecorder: @unchecked Sendable {
         lock.lock()
         recordedURLs.append(url)
         lock.unlock()
+    }
+}
+
+nonisolated private final class LockedRecorder<Element: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [Element] = []
+
+    var values: [Element] { lock.withLock { storage } }
+
+    func append(_ value: Element) {
+        lock.withLock { storage.append(value) }
     }
 }

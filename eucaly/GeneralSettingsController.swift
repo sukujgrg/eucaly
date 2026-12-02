@@ -15,7 +15,7 @@ final class GeneralSettingsController: NSViewController {
     let cacheLabel = outputSettingsLabel(secondary: true)
     nonisolated private enum BookmarkCache: Sendable {
         case empty
-        case resolved(bookmark: String, accessURL: URL?)
+        case resolved(bookmark: String, access: SecurityScopedAccess?)
 
         var bookmark: String? {
             switch self {
@@ -27,7 +27,7 @@ final class GeneralSettingsController: NSViewController {
         var accessURL: URL? {
             switch self {
             case .empty: return nil
-            case .resolved(_, let url): return url
+            case .resolved(_, let access): return access?.url
             }
         }
     }
@@ -58,9 +58,6 @@ final class GeneralSettingsController: NSViewController {
     deinit {
         renderTask?.cancel()
         cacheStatsTask?.cancel()
-        if case .resolved(_, let url?) = bookmarkCache {
-            url.stopAccessingSecurityScopedResource()
-        }
     }
 
     override func loadView() {
@@ -96,7 +93,7 @@ final class GeneralSettingsController: NSViewController {
         } else {
             renderTask?.cancel(); renderTask = nil
             cacheStatsTask?.cancel(); cacheStatsTask = nil
-            finishEditing(); updateBookmarkCache(.empty)
+            finishEditing(); clearBookmarkCache()
         }
     }
     func finishEditing() {
@@ -116,12 +113,12 @@ final class GeneralSettingsController: NSViewController {
         let bookmark = defaults.string(forKey: "libraryRootBookmark") ?? ""
         if isPresented, bookmarkCache.bookmark != bookmark {
             if bookmark.isEmpty {
-                updateBookmarkCache(.resolved(bookmark: "", accessURL: nil))
+                cacheResolvedBookmark("", url: nil)
             } else {
                 let result = SecurityScopedBookmarks.resolve(bookmark)
                 let resolvedBookmark = result?.updatedBookmark ?? bookmark
                 if let updated = result?.updatedBookmark { defaults.set(updated, forKey: "libraryRootBookmark") }
-                updateBookmarkCache(.resolved(bookmark: resolvedBookmark, accessURL: result?.url))
+                cacheResolvedBookmark(resolvedBookmark, url: result?.url)
             }
         }
         let resolvedRoot = bookmarkCache.accessURL
@@ -186,19 +183,26 @@ final class GeneralSettingsController: NSViewController {
         defaults.set(bookmark, forKey: "libraryRootBookmark")
         defaults.set(url.path, forKey: "libraryRootPath")
         if isPresented {
-            updateBookmarkCache(.resolved(bookmark: bookmark, accessURL: url))
+            cacheResolvedBookmark(bookmark, url: url)
         } else {
-            updateBookmarkCache(.empty)
+            clearBookmarkCache()
         }
         renderPreferences()
     }
-    private func updateBookmarkCache(_ next: BookmarkCache) {
-        let previousURL = bookmarkCache.accessURL
-        let nextURL = next.accessURL
-        if previousURL != nextURL {
-            previousURL?.stopAccessingSecurityScopedResource()
-            if let nextURL { _ = nextURL.startAccessingSecurityScopedResource() }
+    private func clearBookmarkCache() {
+        if case .resolved(_, let access?) = bookmarkCache {
+            access.release()
         }
-        bookmarkCache = next
+        bookmarkCache = .empty
+    }
+    private func cacheResolvedBookmark(_ bookmark: String, url: URL?) {
+        if case .resolved(_, let existing?) = bookmarkCache {
+            if existing.url == url {
+                bookmarkCache = .resolved(bookmark: bookmark, access: existing)
+                return
+            }
+            existing.release()
+        }
+        bookmarkCache = .resolved(bookmark: bookmark, access: url.map { SecurityScopedAccess(url: $0) })
     }
 }

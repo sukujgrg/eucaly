@@ -501,6 +501,151 @@ final class AppMenuTests: XCTestCase {
         XCTAssertEqual(app.outputProfiles.workspaceName(id), "House")
     }
 
+    func testMenusAndShortcutsDelegateValidationAndExecutionToControlPlane() throws {
+        let focus = MenuFocus()
+        let hub = LocalOutputHarness(keyWindow: { focus.window })
+        let app = AppDelegate()
+        app.outputProfiles = hub.outputs.profiles
+        app.outputs = hub.outputs
+        app.workspaceWindows = makeWorkspaceWindows(outputs: hub.outputs, keyWindow: { focus.window })
+        let controls = try XCTUnwrap(app.workspaceWindows.open(hub.session.outputSourceID))
+        let window = try XCTUnwrap(controls.window)
+        focus.window = window
+        defer { window.close(); hub.outputs.stopAllOutputs() }
+
+        let menus = AppMenuController(app: app)
+        let slides = try XCTUnwrap(menus.mainMenu.item(withTitle: "Slides")?.submenu)
+        let toggle = try XCTUnwrap(slides.item(withTitle: "Show/Hide Slides"))
+        let stop = try XCTUnwrap(slides.item(withTitle: "Stop Workspace Outputs"))
+        let stopAll = try XCTUnwrap(slides.item(withTitle: "Stop All Outputs"))
+        let listen = try XCTUnwrap(menus.outputMenu.item(withTitle: OutputAudioListeningState.title))
+
+        // Control plane badge provider reflects workspaceWindows without preparing unopened peers.
+        let peerID = try XCTUnwrap(app.outputProfiles.addWorkspace(name: "Peer"))
+        let initialSnapshot = app.controlPlane.snapshot()
+        XCTAssertEqual(initialSnapshot.workspaces.map(\.workspaceID), [hub.session.outputSourceID, peerID])
+        XCTAssertNil(hub.outputs.preparedSession(workspace: peerID))
+        XCTAssertEqual(initialSnapshot.workspaces.first?.badge, app.workspaceWindows.tabBadges.badge(for: hub.session.outputSourceID).rawValue)
+
+        // Empty Current disables Show/Hide Slides and Stop All Outputs via control plane preflight.
+        XCTAssertFalse(menus.validateMenuItem(toggle))
+        XCTAssertEqual(app.controlPlane.preflight(.toggleSlides(workspaceID: hub.session.outputSourceID)), .emptyCurrent)
+        XCTAssertFalse(menus.validateMenuItem(stopAll))
+        XCTAssertEqual(app.controlPlane.preflight(.stopAllOutputs), .noRunningOutputs)
+        XCTAssertTrue(menus.validateMenuItem(stop))
+
+        // Loading Current enables Show/Hide Slides; performing shows slides and enables Stop All Outputs.
+        hub.load("Verse\nControl plane menu test")
+        XCTAssertTrue(menus.validateMenuItem(toggle))
+        slides.performActionForItem(at: slides.index(of: toggle))
+        XCTAssertTrue(hub.session.isPresenting)
+        XCTAssertTrue(hub.session.areSlidesVisible)
+        XCTAssertTrue(menus.validateMenuItem(stopAll))
+
+        // Toggling again hides slides while keeping output open.
+        slides.performActionForItem(at: slides.index(of: toggle))
+        XCTAssertTrue(hub.session.isPresenting)
+        XCTAssertFalse(hub.session.areSlidesVisible)
+
+        // Stop All Outputs stops running outputs via control plane.
+        slides.performActionForItem(at: slides.index(of: stopAll))
+        XCTAssertFalse(hub.outputs.isRunning)
+        XCTAssertFalse(menus.validateMenuItem(stopAll))
+
+        // Listen on This Mac defaults on and toggles through control plane when unlocked.
+        XCTAssertTrue(menus.validateMenuItem(listen))
+        XCTAssertEqual(listen.state, .on)
+        menus.outputMenu.performActionForItem(at: menus.outputMenu.index(of: listen))
+        XCTAssertTrue(app.controlPlane.snapshot().workspaces.first?.monitorAudioLocally == false)
+        XCTAssertTrue(menus.validateMenuItem(listen))
+        XCTAssertEqual(listen.state, .off)
+        menus.outputMenu.performActionForItem(at: menus.outputMenu.index(of: listen))
+        XCTAssertTrue(app.controlPlane.snapshot().workspaces.first?.monitorAudioLocally == true)
+        XCTAssertTrue(menus.validateMenuItem(listen))
+        XCTAssertEqual(listen.state, .on)
+    }
+
+    func testControlPlaneEnforcesPreviewOptionAForSavedFileAndUnsavedLyricsEditors() throws {
+        let focus = MenuFocus()
+        let hub = LocalOutputHarness(keyWindow: { focus.window })
+        let app = AppDelegate()
+        app.outputProfiles = hub.outputs.profiles
+        app.outputs = hub.outputs
+        app.workspaceWindows = makeWorkspaceWindows(outputs: hub.outputs, keyWindow: { focus.window })
+
+        let homeID = hub.session.outputSourceID
+        let peerID = try XCTUnwrap(app.outputProfiles.addWorkspace(name: "Peer"))
+        let host = try XCTUnwrap(app.workspaceWindows.open(homeID))
+        let window = try XCTUnwrap(host.window)
+        focus.window = window
+        defer {
+            for openWindow in app.workspaceWindows.windows.values { openWindow.close() }
+            hub.outputs.stopAllOutputs()
+        }
+
+        let homeControls = try XCTUnwrap(app.workspaceWindows.controllers[homeID])
+        let bridge = OutputWorkspaceCloseConfirmation.ConfirmationView(frame: .zero)
+        homeControls.commands.closeConfirmation = bridge
+
+        let flow = try XCTUnwrap(hub.outputs.existingProgram(workspace: homeID)?.flow)
+        let savedURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("control-plane-editor-\(UUID().uuidString).txt")
+        try "Verse 1\nSaved lyrics".write(to: savedURL, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: savedURL) }
+
+        // 1. Saved-file editor: previewSource == .files([savedURL]), editingFileURL == savedURL, isEditingLyrics == true.
+        bridge.editorFileURL = { savedURL }
+        bridge.editingLyrics = { true }
+        bridge.editorPreviewSynced = { false }
+        bridge.securityScopedAccess = { true }
+        flow.previewSource = .files([savedURL])
+        flow.setPreviewSlides(LyricsParser.parseDocument("Verse 1\nSaved lyrics").slides)
+
+        XCTAssertEqual(app.controlPlane.preflight(.loadPreviewToCurrent(workspaceID: homeID)), .editorPreviewOutOfSync)
+        XCTAssertEqual(app.controlPlane.execute(.loadPreviewToCurrent(workspaceID: homeID)), .rejected(.editorPreviewOutOfSync))
+        XCTAssertTrue(hub.session.isEmpty, "Unsynced saved-file editor preview must not load into Current")
+
+        bridge.editorPreviewSynced = { true }
+        XCTAssertNil(app.controlPlane.preflight(.loadPreviewToCurrent(workspaceID: homeID)))
+        XCTAssertTrue(app.controlPlane.execute(.loadPreviewToCurrent(workspaceID: homeID)).isExecuted)
+        XCTAssertEqual(hub.session.slideCount, 1)
+        XCTAssertEqual(hub.session.currentSlide?.title, "Verse 1")
+
+        // Parking the workspace switches the shared window to Peer (controls.window == nil, controls still retained).
+        _ = try XCTUnwrap(app.workspaceWindows.open(peerID, from: homeID))
+        XCTAssertNotNil(app.workspaceWindows.controllers[homeID])
+        XCTAssertNil(app.workspaceWindows.controllers[homeID]?.window)
+        XCTAssertEqual(app.controlPlane.preflight(.loadPreviewToCurrent(workspaceID: homeID)), .controlsClosed)
+        XCTAssertEqual(app.controlPlane.execute(.loadPreviewToCurrent(workspaceID: homeID)), .rejected(.controlsClosed))
+
+        // Re-open Home controls in the window.
+        _ = try XCTUnwrap(app.workspaceWindows.open(homeID, from: peerID))
+        XCTAssertNotNil(app.workspaceWindows.controllers[homeID]?.window)
+
+        // 2. Unsaved New Lyrics draft: previewSource == .lyrics, editingFileURL == nil, isEditingLyrics == true.
+        bridge.editorFileURL = { nil }
+        bridge.editingLyrics = { true }
+        bridge.editorPreviewSynced = { false }
+        bridge.securityScopedAccess = { false }
+        flow.previewSource = .lyrics
+        flow.setPreviewSlides(LyricsParser.parseDocument("Chorus\nUnsaved draft").slides)
+
+        XCTAssertEqual(app.controlPlane.preflight(.loadPreviewToCurrent(workspaceID: homeID)), .editorPreviewOutOfSync)
+        XCTAssertEqual(app.controlPlane.execute(.loadPreviewToCurrent(workspaceID: homeID)), .rejected(.editorPreviewOutOfSync))
+        XCTAssertEqual(hub.session.currentSlide?.title, "Verse 1", "Unsynced draft must not overwrite Current")
+
+        bridge.editorPreviewSynced = { true }
+        XCTAssertNil(app.controlPlane.preflight(.loadPreviewToCurrent(workspaceID: homeID)))
+        XCTAssertTrue(app.controlPlane.execute(.loadPreviewToCurrent(workspaceID: homeID)).isExecuted)
+        XCTAssertEqual(hub.session.currentSlide?.title, "Chorus")
+
+        // Retiring the confirmation view resets preview-state closures to safe defaults without retaining ContentView state.
+        bridge.retire()
+        XCTAssertFalse(homeControls.commands.isEditingLyrics)
+        XCTAssertTrue(homeControls.commands.isEditorPreviewSynced)
+        XCTAssertFalse(homeControls.commands.hasSecurityScopedAccess)
+    }
+
     private func descendants(_ menu: NSMenu) -> [NSMenuItem] {
         menu.items.flatMap { [$0] + ($0.submenu.map(descendants) ?? []) }
     }

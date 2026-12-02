@@ -76,6 +76,168 @@ final class PlaybackProgressStore: ObservableObject {
 }
 
 @MainActor
+private final class BackgroundAudioSlot {
+    private(set) var url: URL? = nil
+    private(set) var playbackState: PresentationSession.BackgroundAudioPlaybackState = .stopped
+    private(set) var loop = true
+    private(set) var volume: Double = 1.0
+    let gain = ProgramAudioGain()
+    // An explicit Play without an NDI route may request standalone local
+    // music. Output transfers/closure never create that request implicitly.
+    var hasStandaloneLocalRoute = false
+    private var generation = UUID()
+    private(set) var player: AVPlayer?
+    private var resourceScope: URL?
+    private var endObserver: NSObjectProtocol?
+    private var timeObserver: Any?
+    var onWillChange: (() -> Void)?
+
+    var isPlaying: Bool { playbackState == .playing }
+
+    var referencedFileURLs: Set<URL> {
+        var urls: Set<URL> = []
+        for url in [url, resourceScope, (player?.currentItem?.asset as? AVURLAsset)?.url].compactMap({ $0 }) {
+            urls.insert(url.standardizedFileURL)
+        }
+        return urls
+    }
+
+    func restorePreferences(loop: Bool, volume: Double) {
+        self.loop = loop
+        self.volume = volume
+        gain.set(Float(volume))
+    }
+
+    func setURL(_ next: URL?) {
+        guard url != next else { return }
+        onWillChange?()
+        url = next
+    }
+
+    func setPlaybackState(_ next: PresentationSession.BackgroundAudioPlaybackState) {
+        guard playbackState != next else { return }
+        onWillChange?()
+        playbackState = next
+    }
+
+    func setLoop(_ next: Bool) {
+        guard loop != next else { return }
+        onWillChange?()
+        loop = next
+    }
+
+    func setVolume(_ next: Double) {
+        if volume != next {
+            onWillChange?()
+            volume = next
+        }
+        gain.set(Float(next))
+    }
+
+    func updateLocalPlayback(enabled: Bool) {
+        player?.volume = enabled ? Float(volume) : 0
+    }
+
+    func bumpGeneration() {
+        generation = UUID()
+    }
+
+    func pause(hasSource: Bool) {
+        bumpGeneration()
+        player?.pause()
+        setPlaybackState(hasSource ? .paused : .stopped)
+    }
+
+    func stopPlayback() {
+        bumpGeneration()
+        player?.pause()
+        player?.seek(to: .zero)
+        setPlaybackState(.stopped)
+    }
+
+    func teardownPlayerAndScope() {
+        bumpGeneration()
+        player?.pause()
+        removeTimeObserver()
+        removeEndObserver()
+        player = nil
+        hasStandaloneLocalRoute = false
+        resourceScope?.stopAccessingSecurityScopedResource()
+        resourceScope = nil
+        setPlaybackState(.stopped)
+    }
+
+    func installPlayer(
+        for url: URL,
+        localVolumeEnabled: Bool,
+        standaloneLocalRoute: Bool,
+        onDidEnd: @escaping @MainActor () -> Void,
+        onPeriodicTick: @escaping @MainActor () -> Void
+    ) -> AVPlayer {
+        if url.startAccessingSecurityScopedResource() { resourceScope = url }
+        hasStandaloneLocalRoute = standaloneLocalRoute
+        let newPlayer = AVPlayer(url: url)
+        gain.set(Float(volume))
+        newPlayer.volume = localVolumeEnabled ? Float(volume) : 0
+        player = newPlayer
+        installEndObserver(onDidEnd: onDidEnd)
+        installTimeObserver(onPeriodicTick: onPeriodicTick)
+        return newPlayer
+    }
+
+    func installEndObserver(onDidEnd: @escaping @MainActor () -> Void) {
+        removeEndObserver()
+        guard let item = player?.currentItem else { return }
+        let token = generation
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == token else { return }
+                onDidEnd()
+            }
+        }
+    }
+
+    func installTimeObserver(onPeriodicTick: @escaping @MainActor () -> Void) {
+        removeTimeObserver()
+        guard let scheduledPlayer = player else { return }
+        let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
+        timeObserver = scheduledPlayer.addPeriodicTimeObserver(
+            forInterval: interval,
+            queue: .main
+        ) { [weak self, weak scheduledPlayer] _ in
+            Task { @MainActor [weak self, weak scheduledPlayer] in
+                guard let self, let scheduledPlayer, self.player === scheduledPlayer else { return }
+                onPeriodicTick()
+            }
+        }
+    }
+
+    func removeEndObserver() {
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+            self.endObserver = nil
+        }
+    }
+
+    func removeTimeObserver() {
+        guard let timeObserver, let player else { return }
+        player.removeTimeObserver(timeObserver)
+        self.timeObserver = nil
+    }
+
+    deinit {
+        player?.pause()
+        resourceScope?.stopAccessingSecurityScopedResource()
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        if let timeObserver, let player { player.removeTimeObserver(timeObserver) }
+    }
+}
+
+@MainActor
 final class PresentationSession: NSObject, ObservableObject {
     enum BackgroundAudioPlaybackState: Equatable {
         case stopped
@@ -83,32 +245,54 @@ final class PresentationSession: NSObject, ObservableObject {
         case playing
     }
 
-    private var isApplyingPresentationDocument = false
-    @Published private(set) var presentationDocument: PresentationDocument? { didSet { scheduleOutputChange() } }
+    enum OutputPresentationState: Equatable {
+        case stopped
+        case presenting(slidesVisible: Bool)
+    }
+
+    struct CurrentDeckState: Equatable {
+        var document: PresentationDocument? = nil
+        var lyricsSourceURL: URL? = nil
+        var documentRevision: UInt64 = 0
+
+        var slides: [Slide] { document?.materializedSlides ?? [] }
+        var pdfSlideSource: PDFSlideSource? { document?.soleVirtualPDFSource }
+        var isEmpty: Bool { document?.isEmpty ?? true }
+        var slideCount: Int { document?.slideCount ?? 0 }
+        var firstSlideID: Slide.ID? { document?.firstSlideID }
+    }
+
+    @Published private(set) var currentDeck = CurrentDeckState()
+    var presentationDocument: PresentationDocument? { currentDeck.document }
     /// Prefer `setSlides` / `setPresentationDocument`. Direct assignment syncs the
     /// presentation document for tests and legacy call sites.
-    @Published var slides: [Slide] = [] {
-        didSet {
-            if !isApplyingPresentationDocument {
-                isApplyingPresentationDocument = true
-                presentationDocument = slides.isEmpty ? nil : .slides(slides)
-                pdfSlideSource = nil
-                currentDocumentRevision &+= 1
-                isApplyingPresentationDocument = false
-            }
+    var slides: [Slide] {
+        get { currentDeck.slides }
+        set {
+            currentDeck = CurrentDeckState(
+                document: newValue.isEmpty ? nil : .slides(newValue),
+                lyricsSourceURL: newValue.isEmpty ? nil : currentDeck.lyricsSourceURL,
+                documentRevision: currentDeck.documentRevision &+ 1
+            )
             scheduleOutputChange()
         }
     }
-    @Published private(set) var currentLyricsSourceURL: URL?
-    @Published private(set) var pdfSlideSource: PDFSlideSource? { didSet { scheduleOutputChange() } }
+    var currentLyricsSourceURL: URL? { currentDeck.lyricsSourceURL }
+    var pdfSlideSource: PDFSlideSource? { currentDeck.pdfSlideSource }
     @Published var currentSlideID: Slide.ID? { didSet { scheduleOutputChange() } }
-    private var isPresentingStorage = false
+    private(set) var outputPresentationState: OutputPresentationState = .stopped
     var isPresenting: Bool {
-        get { isPresentingStorage }
+        get {
+            if case .presenting = outputPresentationState { return true }
+            return false
+        }
         set {
-            guard isPresentingStorage != newValue else { return }
+            let next: OutputPresentationState = newValue
+                ? .presenting(slidesVisible: isPresenting ? areSlidesVisible : true)
+                : .stopped
+            guard outputPresentationState != next else { return }
             objectWillChange.send()
-            isPresentingStorage = newValue
+            outputPresentationState = next
             scheduleOutputChange()
         }
     }
@@ -121,23 +305,25 @@ final class PresentationSession: NSObject, ObservableObject {
     let playbackProgress = PlaybackProgressStore()
     @Published private(set) var backgroundVisualURL: URL? = nil
     @Published var isBackgroundVisualVisible = true
-    @Published private(set) var backgroundAudioURL: URL? = nil
-    @Published private(set) var backgroundAudioPlaybackState = BackgroundAudioPlaybackState.stopped
-    @Published private(set) var backgroundAudioLoop = true
-    @Published private(set) var backgroundAudioVolume: Double = 1.0
-    private var areSlidesVisibleStorage = true
+    private let backgroundAudio = BackgroundAudioSlot()
+    var backgroundAudioURL: URL? { backgroundAudio.url }
+    var backgroundAudioPlaybackState: BackgroundAudioPlaybackState { backgroundAudio.playbackState }
+    var backgroundAudioLoop: Bool { backgroundAudio.loop }
+    var backgroundAudioVolume: Double { backgroundAudio.volume }
     var areSlidesVisible: Bool {
-        get { areSlidesVisibleStorage }
+        get {
+            if case .presenting(let slidesVisible) = outputPresentationState { return slidesVisible }
+            return false
+        }
         set {
-            guard areSlidesVisibleStorage != newValue else { return }
+            guard case .presenting(let current) = outputPresentationState, current != newValue else { return }
             objectWillChange.send()
-            areSlidesVisibleStorage = newValue
+            outputPresentationState = .presenting(slidesVisible: newValue)
             scheduleOutputChange()
         }
     }
 
     private var currentResourceScope: URL?
-    private var audioResourceScope: URL?
     private var backgroundVisualResourceScope: URL?
     var backgroundSettings: WorkspaceBackgroundSettings {
         outputCoordinator.profiles.backgroundPreferences.settings(for: outputSourceID)
@@ -145,10 +331,10 @@ final class PresentationSession: NSObject, ObservableObject {
     var referencedFileURLs: Set<URL> {
         var urls = Set((presentationDocument?.sourceURLs ?? []).map(\.standardizedFileURL))
         if let currentLyricsSourceURL { urls.insert(currentLyricsSourceURL.standardizedFileURL) }
-        for url in [backgroundVisualURL, backgroundAudioURL, currentResourceScope, audioResourceScope,
-                    (backgroundAudioPlayer?.currentItem?.asset as? AVURLAsset)?.url].compactMap({ $0 }) {
+        for url in [backgroundVisualURL, currentResourceScope].compactMap({ $0 }) {
             urls.insert(url.standardizedFileURL)
         }
+        urls.formUnion(backgroundAudio.referencedFileURLs)
         return urls
     }
 
@@ -168,15 +354,9 @@ final class PresentationSession: NSObject, ObservableObject {
         currentResourceScope?.stopAccessingSecurityScopedResource(); currentResourceScope = nil
         if let url, url.startAccessingSecurityScopedResource() { currentResourceScope = url }
     }
-    private var backgroundAudioGeneration = UUID()
-    private var backgroundAudioPlayer: AVPlayer?
-    let backgroundAudioGain = ProgramAudioGain()
-    // An explicit Play without an NDI route may request standalone local
-    // music. Output transfers/closure never create that request implicitly.
-    private(set) var backgroundAudioHasStandaloneLocalRoute = false
-    var programBackgroundAudioPlayer: AVPlayer? { backgroundAudioPlayer }
-    private var backgroundAudioEndObserver: NSObjectProtocol?
-    private var backgroundAudioTimeObserver: Any?
+    var backgroundAudioGain: ProgramAudioGain { backgroundAudio.gain }
+    var backgroundAudioHasStandaloneLocalRoute: Bool { backgroundAudio.hasStandaloneLocalRoute }
+    var programBackgroundAudioPlayer: AVPlayer? { backgroundAudio.player }
 
     // The app owns injected coordinators; a standalone session owns its test/runtime
     // coordinator. Prepared Current retention must not form an app/session cycle.
@@ -187,8 +367,7 @@ final class PresentationSession: NSObject, ObservableObject {
     var activePresentationTarget: ProjectionMonitorTarget? { outputCoordinator.audienceTarget(workspace: outputSourceID) }
     @Published var projectionDisplayIssue: String?
     private var currentThumbnailColumnCount: Int = 1
-    private var currentDocumentRevision: UInt64 = 0
-    var documentRevision: UInt64 { currentDocumentRevision }
+    var documentRevision: UInt64 { currentDeck.documentRevision }
     let pdfDocumentCache = AcceptedPDFSourceCache()
     private enum PendingSlideNavigation {
         case idle
@@ -203,10 +382,10 @@ final class PresentationSession: NSObject, ObservableObject {
     }
 
     func applyOutputState(running: Bool, visible: Bool) {
-        guard isPresentingStorage != running || areSlidesVisibleStorage != visible else { return }
+        let next: OutputPresentationState = running ? .presenting(slidesVisible: visible) : .stopped
+        guard outputPresentationState != next else { return }
         objectWillChange.send()
-        isPresentingStorage = running
-        areSlidesVisibleStorage = visible
+        outputPresentationState = next
     }
 
     private var outputChangeScheduled = false
@@ -232,13 +411,39 @@ final class PresentationSession: NSObject, ObservableObject {
         requestCurrentProjection()
     }
 
+    /// Synchronous slide step for direct/remote control. Cancels any queued
+    /// SwiftUI key-repeat moves and advances the workspace action clock first so
+    /// older queued navigation closures can never overwrite this selection.
+    @discardableResult
+    func stepCurrentSlide(delta: Int) -> Bool {
+        guard !isEmpty else { return false }
+        let targetIndex: Int
+        if let currentID = currentSlideID, let index = slideIndex(for: currentID) {
+            targetIndex = max(0, min(slideCount - 1, index + delta))
+        } else {
+            targetIndex = delta < 0 ? slideCount - 1 : 0
+        }
+        return selectCurrentSlide(at: targetIndex)
+    }
+
+    /// Synchronous slide selection by 0-based index for direct/remote control.
+    /// Cancels any queued SwiftUI navigation and advances the workspace action clock.
+    @discardableResult
+    func selectCurrentSlide(at index: Int) -> Bool {
+        guard let target = slide(at: index) else { return false }
+        cancelPendingProjection()
+        _ = outputActionClock.next()
+        selectCurrentSlide(target.id)
+        return true
+    }
+
     func requestCurrentProjection() {
         guard (isPresenting && areSlidesVisible) else { return }
         guard outputCoordinator.presentLocal(self, activation: .current) else { return }
     }
 
     var isBackgroundAudioPlaying: Bool {
-        backgroundAudioPlaybackState == .playing
+        backgroundAudio.isPlaying
     }
 
     override convenience init() {
@@ -260,15 +465,14 @@ final class PresentationSession: NSObject, ObservableObject {
         outputSourceID = workspaceID ?? linkedOutputCoordinator.nextWorkspaceIdentity()
         outputActionClock = linkedOutputCoordinator.program(outputSourceID).actionClock
         super.init()
+        backgroundAudio.onWillChange = { [weak self] in self?.objectWillChange.send() }
         self.outputCoordinator.attach(self)
         restoreBackgroundPreferences()
     }
 
     deinit {
-        currentResourceScope?.stopAccessingSecurityScopedResource(); audioResourceScope?.stopAccessingSecurityScopedResource()
+        currentResourceScope?.stopAccessingSecurityScopedResource()
         backgroundVisualResourceScope?.stopAccessingSecurityScopedResource()
-        if let backgroundAudioEndObserver { NotificationCenter.default.removeObserver(backgroundAudioEndObserver) }
-        if let backgroundAudioTimeObserver, let backgroundAudioPlayer { backgroundAudioPlayer.removeTimeObserver(backgroundAudioTimeObserver) }
     }
 
     var currentSlide: Slide? {
@@ -327,14 +531,13 @@ final class PresentationSession: NSObject, ObservableObject {
             guard pdfDocumentCache.replaceDocumentSources(document.pdfURLs) != nil else { return false }
         }
 
-        currentDocumentRevision &+= 1
         let previousSelection = currentSlideID
-        isApplyingPresentationDocument = true
-        presentationDocument = document.isEmpty ? nil : document
-        pdfSlideSource = document.soleVirtualPDFSource
-        slides = document.materializedSlides
-        isApplyingPresentationDocument = false
-        currentLyricsSourceURL = document.isEmpty ? nil : lyricsSourceURL
+        currentDeck = CurrentDeckState(
+            document: document.isEmpty ? nil : document,
+            lyricsSourceURL: document.isEmpty ? nil : lyricsSourceURL,
+            documentRevision: currentDeck.documentRevision &+ 1
+        )
+        scheduleOutputChange()
 
         // Explicit preferredSelection / preferredSelectionIndex win over a
         // surviving prior Current ID (same-URL reload can keep old page IDs).
@@ -384,14 +587,13 @@ final class PresentationSession: NSObject, ObservableObject {
     func clearSlides() {
         cancelPendingProjection()
         outputCoordinator.clear(for: self)
-        currentDocumentRevision &+= 1
         pdfDocumentCache.clear()
-        isApplyingPresentationDocument = true
-        presentationDocument = nil
-        slides = []
-        pdfSlideSource = nil
-        isApplyingPresentationDocument = false
-        currentLyricsSourceURL = nil
+        currentDeck = CurrentDeckState(
+            document: nil,
+            lyricsSourceURL: nil,
+            documentRevision: currentDeck.documentRevision &+ 1
+        )
+        scheduleOutputChange()
         currentSlideID = nil
         setCurrentResourceScope(nil)
         resetVideoPlaybackProgress()
@@ -457,7 +659,7 @@ final class PresentationSession: NSObject, ObservableObject {
     }
 
     private func enqueueSelectionMove(_ targetIndex: @escaping (Int, Int, Int) -> Int) {
-        let revision = currentDocumentRevision
+        let revision = documentRevision
         let generation: UUID
         let nextCount: Int
         let nextActionOrder: UInt64?
@@ -489,7 +691,7 @@ final class PresentationSession: NSObject, ObservableObject {
             } else {
                 self.pendingSlideNavigation = .idle
             }
-            guard self.currentDocumentRevision == revision, !self.isEmpty else { return }
+            guard self.documentRevision == revision, !self.isEmpty else { return }
             if let order = actionOrder, order != self.outputActionClock.current { return }
             let nextID: Slide.ID?
             if let currentID = self.currentSlideID, let index = self.slideIndex(for: currentID) {
@@ -578,9 +780,7 @@ final class PresentationSession: NSObject, ObservableObject {
         let preferences = outputCoordinator.profiles.backgroundPreferences
         let settings = backgroundSettings
         let values = settings.values
-        backgroundAudioLoop = values.audioLoop
-        backgroundAudioVolume = values.audioVolume
-        backgroundAudioGain.set(Float(values.audioVolume))
+        backgroundAudio.restorePreferences(loop: values.audioLoop, volume: values.audioVolume)
         if let visual = preferences.resolveBookmark(values.visualBookmark), canAcquireFile(visual.url) {
             if let updated = visual.updatedBookmark { settings.setVisualBookmark(updated) }
             setBackgroundVisual(visual.url)
@@ -617,61 +817,50 @@ final class PresentationSession: NSObject, ObservableObject {
     func setBackgroundAudio(url: URL?, autoplay: Bool) -> Bool {
         guard outputCoordinator.profiles.document.workspaces.contains(where: { $0.id == outputSourceID }),
               canAcquireFile(url) else { return false }
-        if backgroundAudioURL == url {
+        if backgroundAudio.url == url {
             if autoplay {
                 playBackgroundAudio()
             }
             return true
         }
-        backgroundAudioURL = url
+        backgroundAudio.setURL(url)
         configureBackgroundAudioPlayer(for: url, autoplay: autoplay)
         return true
     }
 
     func playBackgroundAudio() {
         guard outputCoordinator.profiles.document.workspaces.contains(where: { $0.id == outputSourceID }),
-              let url = backgroundAudioURL, canAcquireFile(url) else { return }
-        guard let player = backgroundAudioPlayer else {
+              let url = backgroundAudio.url, canAcquireFile(url) else { return }
+        guard let player = backgroundAudio.player else {
             configureBackgroundAudioPlayer(for: url, autoplay: true)
             return
         }
-        backgroundAudioHasStandaloneLocalRoute = outputCoordinator.canPlayStandaloneBackgroundAudio(workspace: outputSourceID)
+        backgroundAudio.hasStandaloneLocalRoute = outputCoordinator.canPlayStandaloneBackgroundAudio(workspace: outputSourceID)
         outputCoordinator.claimBackgroundAudio(self)
-        backgroundAudioGeneration = UUID()
-        configureBackgroundAudioEndObserver()
-        configureBackgroundAudioTimeObserver()
+        backgroundAudio.bumpGeneration()
+        configureBackgroundAudioObservers()
         outputCoordinator.refreshMedia()
         player.play()
-        backgroundAudioPlaybackState = .playing
+        backgroundAudio.setPlaybackState(.playing)
     }
 
     func pauseBackgroundAudio() {
-        backgroundAudioGeneration = UUID()
-        backgroundAudioPlayer?.pause()
-        backgroundAudioPlaybackState = backgroundAudioURL == nil ? .stopped : .paused
+        backgroundAudio.pause(hasSource: backgroundAudio.url != nil)
         refreshBackgroundAudioProgress()
     }
 
     func stopBackgroundAudioPlayback() {
-        backgroundAudioGeneration = UUID()
-        backgroundAudioPlayer?.pause()
-        backgroundAudioPlayer?.seek(to: .zero)
+        backgroundAudio.stopPlayback()
         playbackProgress.seekBackgroundAudio(to: 0)
-        backgroundAudioPlaybackState = .stopped
     }
 
     @discardableResult
     func clearBackgroundAudio() -> Bool {
         if outputCoordinator.profiles.document.workspaces.contains(where: { $0.id == outputSourceID }),
            !saveBackgroundAudioPreference({ $0.setAudioBookmark("") }) { return false }
-        stopBackgroundAudioPlayback()
-        removeBackgroundAudioTimeObserver()
-        backgroundAudioPlayer = nil
-        backgroundAudioHasStandaloneLocalRoute = false
-        audioResourceScope?.stopAccessingSecurityScopedResource(); audioResourceScope = nil
-        backgroundAudioURL = nil
+        backgroundAudio.teardownPlayerAndScope()
+        backgroundAudio.setURL(nil)
         playbackProgress.resetBackgroundAudio()
-        removeBackgroundAudioEndObserver()
         outputCoordinator.releaseBackgroundAudio(self)
         return true
     }
@@ -679,7 +868,7 @@ final class PresentationSession: NSObject, ObservableObject {
     @discardableResult
     func setBackgroundAudioLoop(_ loop: Bool) -> Bool {
         guard saveBackgroundAudioPreference({ $0.setAudioLoop(loop) }) else { return false }
-        backgroundAudioLoop = loop
+        backgroundAudio.setLoop(loop)
         return true
     }
 
@@ -687,26 +876,25 @@ final class PresentationSession: NSObject, ObservableObject {
     func setBackgroundAudioVolume(_ volume: Double) -> Bool {
         let clamped = min(max(volume, 0.0), 1.0)
         guard saveBackgroundAudioPreference({ $0.setAudioVolume(clamped) }) else { return false }
-        backgroundAudioVolume = clamped
-        backgroundAudioGain.set(Float(clamped))
+        backgroundAudio.setVolume(clamped)
         updateBackgroundAudioLocalPlayback(enabled: outputCoordinator.localBackgroundAudioEnabled(workspace: outputSourceID))
         outputCoordinator.refreshMedia()
         return true
     }
 
     func updateBackgroundAudioLocalPlayback(enabled: Bool) {
-        backgroundAudioPlayer?.volume = enabled ? Float(backgroundAudioVolume) : 0
+        backgroundAudio.updateLocalPlayback(enabled: enabled)
     }
 
     func seekBackgroundAudio(to time: Double) {
-        guard let player = backgroundAudioPlayer else { return }
+        guard let player = backgroundAudio.player else { return }
         let clamped = min(max(time, 0), backgroundAudioDuration)
         playbackProgress.seekBackgroundAudio(to: clamped)
         player.seek(to: CMTime(seconds: clamped, preferredTimescale: 600))
     }
 
     func refreshBackgroundAudioProgress() {
-        guard let player = backgroundAudioPlayer else {
+        guard let player = backgroundAudio.player else {
             playbackProgress.resetBackgroundAudio()
             return
         }
@@ -717,89 +905,60 @@ final class PresentationSession: NSObject, ObservableObject {
 
     private func configureBackgroundAudioPlayer(for url: URL?, autoplay: Bool) {
         guard canAcquireFile(url) else { return }
-        backgroundAudioGeneration = UUID()
-        backgroundAudioPlayer?.pause()
-        removeBackgroundAudioTimeObserver()
-        backgroundAudioPlayer = nil
-        backgroundAudioPlaybackState = .stopped
+        backgroundAudio.teardownPlayerAndScope()
         playbackProgress.resetBackgroundAudio()
-        removeBackgroundAudioEndObserver()
-
-        audioResourceScope?.stopAccessingSecurityScopedResource(); audioResourceScope = nil
-        backgroundAudioHasStandaloneLocalRoute = false
         guard let url else { outputCoordinator.releaseBackgroundAudio(self); return }
-        if url.startAccessingSecurityScopedResource() { audioResourceScope = url }
-        backgroundAudioHasStandaloneLocalRoute = autoplay && outputCoordinator.canPlayStandaloneBackgroundAudio(workspace: outputSourceID)
+        let standalone = autoplay && outputCoordinator.canPlayStandaloneBackgroundAudio(workspace: outputSourceID)
         if autoplay { outputCoordinator.claimBackgroundAudio(self) }
-
-        let player = AVPlayer(url: url)
-        backgroundAudioGain.set(Float(backgroundAudioVolume))
-        player.volume = outputCoordinator.localBackgroundAudioEnabled(workspace: outputSourceID) ? Float(backgroundAudioVolume) : 0
-        backgroundAudioPlayer = player
-        configureBackgroundAudioEndObserver()
-        configureBackgroundAudioTimeObserver()
+        let player = backgroundAudio.installPlayer(
+            for: url,
+            localVolumeEnabled: outputCoordinator.localBackgroundAudioEnabled(workspace: outputSourceID),
+            standaloneLocalRoute: standalone,
+            onDidEnd: { [weak self, weak coordinator = outputCoordinator] in
+                guard let self, let coordinator,
+                      coordinator.profiles.document.workspaces.contains(where: { $0.id == self.outputSourceID }),
+                      coordinator.audioSession === self else { return }
+                self.handleBackgroundAudioEnded()
+            },
+            onPeriodicTick: { [weak self, weak coordinator = outputCoordinator] in
+                guard let self, let coordinator,
+                      coordinator.profiles.document.workspaces.contains(where: { $0.id == self.outputSourceID }) else { return }
+                self.refreshBackgroundAudioProgress()
+            }
+        )
         refreshBackgroundAudioProgress()
         outputCoordinator.refreshMedia()
         if autoplay {
             player.play()
-            backgroundAudioPlaybackState = .playing
+            backgroundAudio.setPlaybackState(.playing)
         }
     }
 
-    private func configureBackgroundAudioEndObserver() {
-        removeBackgroundAudioEndObserver()
-        guard let item = backgroundAudioPlayer?.currentItem else { return }
-        let generation = backgroundAudioGeneration
-        backgroundAudioEndObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self, weak coordinator = outputCoordinator] _ in
-            Task { @MainActor [weak self, weak coordinator] in
-                guard let self, let coordinator, self.backgroundAudioGeneration == generation,
-                      coordinator.profiles.document.workspaces.contains(where: { $0.id == self.outputSourceID }),
-                      coordinator.audioSession === self else { return }
-                self.handleBackgroundAudioEnded()
-            }
+    private func configureBackgroundAudioObservers() {
+        backgroundAudio.installEndObserver { [weak self, weak coordinator = outputCoordinator] in
+            guard let self, let coordinator,
+                  coordinator.profiles.document.workspaces.contains(where: { $0.id == self.outputSourceID }),
+                  coordinator.audioSession === self else { return }
+            self.handleBackgroundAudioEnded()
+        }
+        backgroundAudio.installTimeObserver { [weak self, weak coordinator = outputCoordinator] in
+            guard let self, let coordinator,
+                  coordinator.profiles.document.workspaces.contains(where: { $0.id == self.outputSourceID }) else { return }
+            self.refreshBackgroundAudioProgress()
         }
     }
+
     private func handleBackgroundAudioEnded() {
-        guard let player = backgroundAudioPlayer else { return }
-        if backgroundAudioLoop {
+        guard let player = backgroundAudio.player else { return }
+        if backgroundAudio.loop {
             player.seek(to: .zero)
             playbackProgress.seekBackgroundAudio(to: 0)
             player.play()
-            backgroundAudioPlaybackState = .playing
+            backgroundAudio.setPlaybackState(.playing)
         } else {
-            backgroundAudioPlaybackState = .stopped
+            backgroundAudio.setPlaybackState(.stopped)
             refreshBackgroundAudioProgress()
         }
-    }
-
-    private func removeBackgroundAudioEndObserver() {
-        if let backgroundAudioEndObserver {
-            NotificationCenter.default.removeObserver(backgroundAudioEndObserver)
-            self.backgroundAudioEndObserver = nil
-        }
-    }
-
-    private func configureBackgroundAudioTimeObserver() {
-        removeBackgroundAudioTimeObserver()
-        guard let backgroundAudioPlayer else { return }
-        let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
-        backgroundAudioTimeObserver = backgroundAudioPlayer.addPeriodicTimeObserver(
-            forInterval: interval,
-            queue: .main
-        ) { [weak self, weak coordinator = outputCoordinator, weak scheduledPlayer = backgroundAudioPlayer] _ in
-            Task { @MainActor [weak self, weak coordinator, weak scheduledPlayer] in
-                guard let self, let coordinator, let scheduledPlayer,
-                      self.backgroundAudioPlayer === scheduledPlayer,
-                      coordinator.profiles.document.workspaces.contains(where: { $0.id == self.outputSourceID }) else { return }
-                self.refreshBackgroundAudioProgress()
-            }
-        }
-    }
-
-    private func removeBackgroundAudioTimeObserver() {
-        guard let backgroundAudioTimeObserver, let backgroundAudioPlayer else { return }
-        backgroundAudioPlayer.removeTimeObserver(backgroundAudioTimeObserver)
-        self.backgroundAudioTimeObserver = nil
     }
 
 }

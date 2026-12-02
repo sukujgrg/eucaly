@@ -255,6 +255,73 @@ final class ProgramAudioTrackTests: XCTestCase {
         XCTAssertEqual(notifiedFailure?.1, reason)
     }
 
+    func testDeallocatedPlayerProgramAudioSourceReleasesSharedLeaseAndDecoder() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("program-audio-lease-deinit-\(UUID()).caf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2))
+        do {
+            let file = try AVAudioFile(forWriting: url, settings: format.settings)
+            let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 48000))
+            pcm.frameLength = 48000
+            for channel in 0..<2 { pcm.floatChannelData![channel].initialize(repeating: 0.125, count: 48000) }
+            try file.write(from: pcm)
+        }
+
+        let baseline = PlayerProgramAudioSource.activeSharedSourceCountForTests
+        let player = AVPlayer(url: url)
+        player.volume = 0
+        let bus = ProgramAudioBus { _, _ in }
+        defer {
+            player.pause()
+            bus.stop()
+        }
+
+        var source: PlayerProgramAudioSource? = PlayerProgramAudioSource(player: player, mixer: bus, programGain: ProgramAudioGain())
+        let deadline = ProcessInfo.processInfo.systemUptime + 6
+        while source?.isPrepared != true {
+            guard ProcessInfo.processInfo.systemUptime < deadline else {
+                source?.stop()
+                return XCTFail("Audio lease fixture did not become prepared")
+            }
+            source?.refresh()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(PlayerProgramAudioSource.activeSharedSourceCountForTests, baseline + 1)
+
+        // Drop the lease without calling stop() explicitly; deinit must release the shared owner.
+        source = nil
+        let releaseDeadline = ProcessInfo.processInfo.systemUptime + 3
+        while PlayerProgramAudioSource.activeSharedSourceCountForTests != baseline {
+            guard ProcessInfo.processInfo.systemUptime < releaseDeadline else {
+                return XCTFail("Deallocating PlayerProgramAudioSource must release its shared lease and source table entry.")
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(PlayerProgramAudioSource.activeSharedSourceCountForTests, baseline)
+    }
+
+    func testStoppingDuringPreparationCancelsSharedPhaseAndReleasesSourceEntry() {
+        let baseline = PlayerProgramAudioSource.activeSharedSourceCountForTests
+        let missingURL = FileManager.default.temporaryDirectory.appendingPathComponent("missing-audio-\(UUID()).caf")
+        let player = AVPlayer(url: missingURL)
+        player.volume = 0
+        let bus = ProgramAudioBus { _, _ in }
+        defer {
+            player.pause()
+            bus.stop()
+        }
+
+        let source = PlayerProgramAudioSource(player: player, mixer: bus, programGain: ProgramAudioGain())
+        XCTAssertEqual(PlayerProgramAudioSource.activeSharedSourceCountForTests, baseline + 1)
+        XCTAssertTrue(source.matches(player))
+
+        source.stop()
+        XCTAssertTrue(source.isSharedStoppedForTests)
+        XCTAssertFalse(source.isPrepared)
+        XCTAssertFalse(source.matches(player))
+        XCTAssertEqual(PlayerProgramAudioSource.activeSharedSourceCountForTests, baseline)
+    }
+
     private func assertBothTracks(_ result: TrackAudioMetrics.Snapshot,
                                   file: StaticString = #filePath, line: UInt = #line) {
         print("Independent tracks: frames=\(result.frames), silent=\(result.silent), RMS=\(result.rms)")

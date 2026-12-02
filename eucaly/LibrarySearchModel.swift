@@ -29,8 +29,6 @@ final class LibrarySearchModel: ObservableObject {
     let index: LibraryTextSearchIndex
 
     @Published private(set) var query = ""
-    private(set) var results: [LibraryTextSearchIndex.SearchResult] = []
-    private(set) var resultsQuery = ""
     @Published private(set) var filteredResults: [LibraryTextSearchIndex.SearchResult] = []
     @Published var selectedEntry: LibrarySearchEntryID? = .action(.newLyrics) {
         didSet { selectionGeneration &+= 1 }
@@ -38,19 +36,70 @@ final class LibrarySearchModel: ObservableObject {
     @Published private(set) var queryPhase: LibrarySearchQueryPhase = .idle
     @Published private(set) var isIndexing = false
 
-    private var scopeFiles: [URL] = []
-    private var scopeFileSet: Set<URL> = []
-    private var debounceTask: Task<Void, Never>?
-    private var searchGeneration = UUID()
+    private var scope: Scope = .empty
+    private var searchState: SearchState = .idle(lastCompleted: nil)
     private var selectionGeneration: UInt64 = 0
     private let search: Search
     private let debounce: Debounce
 
-    private struct Request {
+    nonisolated private struct Scope: Equatable {
+        let files: [URL]
+        let fileSet: Set<URL>
+
+        static let empty = Scope(files: [], fileSet: [])
+
+        init(files: [URL]) {
+            let standardized = files.map(\.standardizedFileURL)
+            self.files = standardized
+            self.fileSet = Set(standardized)
+        }
+
+        private init(files: [URL], fileSet: Set<URL>) {
+            self.files = files
+            self.fileSet = fileSet
+        }
+
+        static func == (lhs: Scope, rhs: Scope) -> Bool {
+            lhs.fileSet == rhs.fileSet
+        }
+    }
+
+    nonisolated private struct CompletedResults {
+        let query: String
+        let items: [LibraryTextSearchIndex.SearchResult]
+    }
+
+    nonisolated private struct Request {
         let generation: UUID
         let query: String
-        let files: [URL]
+        let scope: Scope
         let selectionGeneration: UInt64
+    }
+
+    nonisolated private enum SearchState {
+        case idle(lastCompleted: CompletedResults?)
+        case pending(request: Request, task: Task<Void, Never>?, lastCompleted: CompletedResults?)
+        case completed(CompletedResults)
+
+        var phase: LibrarySearchQueryPhase {
+            switch self {
+            case .idle: .idle
+            case .pending: .pending
+            case .completed: .completed
+            }
+        }
+
+        var lastCompleted: CompletedResults? {
+            switch self {
+            case .idle(let completed), .pending(_, _, let completed): completed
+            case .completed(let completed): completed
+            }
+        }
+
+        var pendingTask: Task<Void, Never>? {
+            guard case .pending(_, let task, _) = self else { return nil }
+            return task
+        }
     }
 
     init(
@@ -66,10 +115,12 @@ final class LibrarySearchModel: ObservableObject {
         }
     }
 
-    deinit { debounceTask?.cancel() }
+    deinit { searchState.pendingTask?.cancel() }
 
+    var results: [LibraryTextSearchIndex.SearchResult] { searchState.lastCompleted?.items ?? [] }
+    var resultsQuery: String { searchState.lastCompleted?.query ?? "" }
     var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
-    var scopeFilesSnapshot: [URL] { scopeFiles }
+    var scopeFilesSnapshot: [URL] { scope.files }
 
     /// A URL adapter for Preview integration, never another selection owner.
     var selectedResult: URL? { selectedEntry?.resultURL }
@@ -92,12 +143,11 @@ final class LibrarySearchModel: ObservableObject {
     }
 
     func setScopeFiles(_ files: [URL]) {
-        let previousScope = scopeFileSet
-        scopeFiles = files.map(\.standardizedFileURL)
-        scopeFileSet = Set(scopeFiles)
+        let previousScope = scope
+        scope = Scope(files: files)
         refreshFilteredResults()
         syncSelection(currentSelectedURL: selectedResult)
-        if previousScope != scopeFileSet {
+        if previousScope != scope {
             refreshSearch(currentSelectedURL: selectedResult)
         }
     }
@@ -105,10 +155,8 @@ final class LibrarySearchModel: ObservableObject {
     func setIndexing(_ isIndexing: Bool) { self.isIndexing = isIndexing }
 
     func cancelDebounce() {
-        searchGeneration = UUID()
-        debounceTask?.cancel()
-        debounceTask = nil
-        queryPhase = .idle
+        searchState.pendingTask?.cancel()
+        transition(to: .idle(lastCompleted: searchState.lastCompleted))
     }
 
     /// Library refreshes request the workspace's current query here instead of
@@ -117,7 +165,7 @@ final class LibrarySearchModel: ObservableObject {
         guard let request = beginSearch() else { return }
         let search = search
         let debounce = debounce
-        debounceTask = Task {
+        let task = Task {
             do {
                 try await debounce()
             } catch {
@@ -128,8 +176,12 @@ final class LibrarySearchModel: ObservableObject {
                 settleCancellation(of: request)
                 return
             }
-            let response = await search(request.query, request.files)
+            let response = await search(request.query, request.scope.files)
             complete(response, request: request, currentSelectedURL: currentSelectedURL)
+        }
+        if case .pending(let current, _, let lastCompleted) = searchState,
+           current.generation == request.generation {
+            searchState = .pending(request: current, task: task, lastCompleted: lastCompleted)
         }
     }
 
@@ -146,42 +198,53 @@ final class LibrarySearchModel: ObservableObject {
 
     func searchImmediately(currentSelectedURL: URL?) async -> URL? {
         guard let request = beginSearch() else { return nil }
-        let response = await search(request.query, request.files)
+        let response = await search(request.query, request.scope.files)
         guard complete(response, request: request, currentSelectedURL: currentSelectedURL) else { return nil }
         return selectedResult
     }
 
     private func beginSearch() -> Request? {
-        cancelDebounce()
+        searchState.pendingTask?.cancel()
         let searchQuery = trimmedQuery
         guard searchQuery.count >= Self.minimumCharacterCount else {
-            results = []
-            resultsQuery = ""
-            filteredResults = []
+            transition(to: .idle(lastCompleted: nil))
+            refreshFilteredResults()
             syncSelection(currentSelectedURL: nil)
             return nil
         }
-        guard !scopeFiles.isEmpty else {
-            results = []
-            resultsQuery = searchQuery
-            filteredResults = []
-            queryPhase = .completed
+        guard !scope.files.isEmpty else {
+            transition(to: .completed(CompletedResults(query: searchQuery, items: [])))
+            refreshFilteredResults()
             syncSelection(currentSelectedURL: nil)
             return nil
         }
-        queryPhase = .pending
-        return Request(generation: searchGeneration, query: searchQuery, files: scopeFiles, selectionGeneration: selectionGeneration)
+        let request = Request(
+            generation: UUID(),
+            query: searchQuery,
+            scope: scope,
+            selectionGeneration: selectionGeneration
+        )
+        transition(to: .pending(request: request, task: nil, lastCompleted: searchState.lastCompleted))
+        return request
+    }
+
+    private func transition(to nextState: SearchState) {
+        searchState = nextState
+        if queryPhase != nextState.phase {
+            queryPhase = nextState.phase
+        }
     }
 
     private func isCurrent(_ request: Request) -> Bool {
-        request.generation == searchGeneration && request.query == trimmedQuery
-            && Set(request.files) == scopeFileSet
+        guard case .pending(let active, _, _) = searchState else { return false }
+        return active.generation == request.generation
+            && request.query == trimmedQuery
+            && request.scope == scope
     }
 
     private func settleCancellation(of request: Request) {
         guard isCurrent(request) else { return }
-        debounceTask = nil
-        queryPhase = .idle
+        transition(to: .idle(lastCompleted: searchState.lastCompleted))
     }
 
     @discardableResult
@@ -193,20 +256,34 @@ final class LibrarySearchModel: ObservableObject {
             settleCancellation(of: request)
             return false
         }
-        debounceTask = nil
-        results = response.map { .init(url: $0.url.standardizedFileURL, snippet: $0.snippet, title: $0.title) }
-        resultsQuery = request.query
+        let normalized = response.map {
+            LibraryTextSearchIndex.SearchResult(
+                url: $0.url.standardizedFileURL,
+                snippet: $0.snippet,
+                title: $0.title
+            )
+        }
+        transition(to: .completed(CompletedResults(query: request.query, items: normalized)))
         refreshFilteredResults()
-        queryPhase = .completed
         // A completed file search may choose its first match, but an operator's
         // intervening command/result selection is retained when still available.
-        syncSelection(currentSelectedURL: currentSelectedURL, preferFirstResult: selectionGeneration == request.selectionGeneration)
+        syncSelection(
+            currentSelectedURL: currentSelectedURL,
+            preferFirstResult: selectionGeneration == request.selectionGeneration
+        )
         return true
     }
 
     private func refreshFilteredResults() {
-        filteredResults = trimmedQuery == resultsQuery
-            ? results.filter { scopeFileSet.contains($0.url) } : []
+        let next: [LibraryTextSearchIndex.SearchResult]
+        if let completed = searchState.lastCompleted, trimmedQuery == completed.query {
+            next = completed.items.filter { scope.fileSet.contains($0.url) }
+        } else {
+            next = []
+        }
+        if filteredResults != next {
+            filteredResults = next
+        }
     }
 
 #if DEBUG
@@ -217,14 +294,19 @@ final class LibrarySearchModel: ObservableObject {
         currentSelectedURL: URL?, preferFirstResult: Bool
     ) {
         guard searchQuery == trimmedQuery else { return }
-        cancelDebounce()
-        results = response.map { .init(url: $0.url.standardizedFileURL, snippet: $0.snippet, title: $0.title) }
-        resultsQuery = searchQuery
+        searchState.pendingTask?.cancel()
+        let normalized = response.map {
+            LibraryTextSearchIndex.SearchResult(
+                url: $0.url.standardizedFileURL,
+                snippet: $0.snippet,
+                title: $0.title
+            )
+        }
+        transition(to: .completed(CompletedResults(query: searchQuery, items: normalized)))
         refreshFilteredResults()
-        queryPhase = .completed
         syncSelection(currentSelectedURL: currentSelectedURL, preferFirstResult: preferFirstResult)
     }
 
-    var pendingSearchTaskForTests: Task<Void, Never>? { debounceTask }
+    var pendingSearchTaskForTests: Task<Void, Never>? { searchState.pendingTask }
 #endif
 }

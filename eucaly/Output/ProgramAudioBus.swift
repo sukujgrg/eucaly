@@ -133,20 +133,31 @@ nonisolated final class ProgramAudioBus: @unchecked Sendable {
     }
     private let queue = DispatchQueue(label: "eucaly.program-audio", qos: .userInitiated)
     private let format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)!
-    private var segments: [UUID: [Segment]] = [:]
-    private var nextAdmission: UInt64 = 0
-    private var gains: [UUID: Float] = [:]
-    private var backgroundInputs: Set<UUID> = []
-    private struct Conversion {
+    private nonisolated enum Lifecycle {
+        case idle
+        case running(timer: DispatchSourceTimer, nextSample: Int64)
+        case stopped
+
+        var isOperational: Bool {
+            switch self {
+            case .idle, .running: return true
+            case .stopped: return false
+            }
+        }
+    }
+    private nonisolated enum Delivery {
+        case mixed(@Sendable (AVAudioPCMBuffer, AVAudioTime) -> Void)
+        case stems(StemDelivery)
+    }
+    private nonisolated struct Conversion {
         let converter: AVAudioConverter
         var assetEnd: CMTime
         var outputEnd: Int64
         var hasProcessingTail: Bool
     }
-    private var conversions: [UUID: Conversion] = [:]
     // Immutable clock history also covers the mixer block just before a pause
     // or end-of-file. Reading a mutable, now-stopped timebase loses that tail.
-    private struct PlaybackClock: Sendable {
+    private nonisolated struct PlaybackClock: Sendable {
         var start: Int64
         let hostAnchor: Double
         let mediaAnchor: Double
@@ -154,45 +165,64 @@ nonisolated final class ProgramAudioBus: @unchecked Sendable {
         let gain: Float
         func mediaSample(_ host: Int64) -> Int64 { Int64((mediaAnchor + (Double(host) - hostAnchor) * rate).rounded()) }
     }
-    private var clocks: [UUID: [PlaybackClock]] = [:]
-    private var silenced: Set<UUID> = []
-    private var nextSample: Int64?
-    private var timer: DispatchSourceTimer?
-    private var active = true
+    private nonisolated struct SourceState {
+        var segments: [Segment] = []
+        var gain: Float = 0
+        var isBackground = false
+        var conversion: Conversion?
+        var clocks: [PlaybackClock]?
+        var isSilenced = false
+    }
+    private var sources: [UUID: SourceState] = [:]
+    private var nextAdmission: UInt64 = 0
+    private var lifecycle: Lifecycle = .idle
+    private let delivery: Delivery
     private let pendingLock = NSLock()
     private var pendingSubmissions = 0
-    private let deliver: (@Sendable (AVAudioPCMBuffer, AVAudioTime) -> Void)?
-    private let deliverStems: StemDelivery?
     private var sourceFailure: (@Sendable (UUID, String) -> Void)?
-    init(deliver: @escaping @Sendable (AVAudioPCMBuffer, AVAudioTime) -> Void) { self.deliver = deliver; deliverStems = nil }
-    init(deliverStems: @escaping StemDelivery) { self.deliverStems = deliverStems; deliver = nil }
+    init(deliver: @escaping @Sendable (AVAudioPCMBuffer, AVAudioTime) -> Void) { delivery = .mixed(deliver) }
+    init(deliverStems: @escaping StemDelivery) { delivery = .stems(deliverStems) }
     func setSourceFailureHandler(_ handler: @escaping @Sendable (UUID, String) -> Void) {
-        queue.async { [self] in sourceFailure = handler }
+        queue.async { [self] in
+            guard lifecycle.isOperational else { return }
+            sourceFailure = handler
+        }
     }
     func sourceFailed(_ id: UUID, reason: String) {
-        queue.async { [self] in guard active else { return }; sourceFailure?(id, reason) }
+        queue.async { [self] in
+            guard lifecycle.isOperational else { return }
+            sourceFailure?(id, reason)
+        }
     }
     /// Retarget delivery only after prior blocks finish and queued tap removals
     /// have discarded the previous owner's PCM. The host sample clock continues.
     func updateDelivery(_ change: @escaping @Sendable () -> Void) {
-        queue.async { [self] in guard active else { return }; change() }
+        queue.async { [self] in
+            guard lifecycle.isOperational else { return }
+            change()
+        }
     }
     func setBackground(_ value: Bool, id: UUID) {
-        queue.async { [self] in if value { backgroundInputs.insert(id) } else { backgroundInputs.remove(id) } }
+        queue.async { [self] in
+            guard lifecycle.isOperational else { return }
+            sources[id, default: SourceState()].isBackground = value
+        }
     }
     func start(at time: CMTime) {
         queue.async { [self] in
-            guard active, timer == nil, time.isNumeric else { return }
-            nextSample = Int64(time.seconds * 48000) / 960 * 960
+            guard case .idle = lifecycle, time.isNumeric else { return }
+            let firstSample = Int64(time.seconds * 48000) / 960 * 960
             let source = DispatchSource.makeTimerSource(queue: queue)
             source.schedule(deadline: .now(), repeating: .milliseconds(20), leeway: .milliseconds(2))
             source.setEventHandler { [weak self] in self?.render() }
-            timer = source; source.resume()
+            lifecycle = .running(timer: source, nextSample: firstSample)
+            source.resume()
         }
     }
     func setGain(_ value: Float, id: UUID) {
         queue.async { [self] in
-            guard active else { return }; gains[id] = value
+            guard lifecycle.isOperational else { return }
+            sources[id, default: SourceState()].gain = value
         }
     }
     func setPlaybackClock(_ timebase: CMTimebase?, gain: Float, id: UUID, paused: Bool = false) {
@@ -210,11 +240,16 @@ nonisolated final class ProgramAudioBus: @unchecked Sendable {
         let mediaAnchor = media.seconds * 48000 + (pausing ? (Double(now) - host.seconds * 48000) * rate : 0)
         let value = PlaybackClock(start: now, hostAnchor: hostAnchor, mediaAnchor: mediaAnchor, rate: paused ? 0 : rate, gain: gain)
         queue.async { [self] in
-            if gain == 0 { silenced.insert(id) } else { silenced.remove(id) }
-            var history = clocks[id] ?? [], clock = value
+            guard lifecycle.isOperational else { return }
+            var source = sources[id] ?? SourceState()
+            source.isSilenced = (gain == 0)
+            var history = source.clocks ?? [], clock = value
             if let last = history.last {
                 let sameMapping = abs(last.mediaSample(now) - clock.mediaSample(now)) <= 1
-                if last.rate == clock.rate, last.gain == clock.gain, sameMapping { return }
+                if last.rate == clock.rate, last.gain == clock.gain, sameMapping {
+                    sources[id] = source
+                    return
+                }
                 if last.rate > 0, clock.rate == 0 {
                     // A hierarchical AVPlayer timebase can report an old host
                     // anchor together with its final stopped media position.
@@ -230,14 +265,19 @@ nonisolated final class ProgramAudioBus: @unchecked Sendable {
                 if last.start == clock.start { history.removeLast() }
             }
             history.append(clock)
-            clocks[id] = Array(history.suffix(64))
+            source.clocks = Array(history.suffix(64))
+            sources[id] = source
             #if DEBUG
             NetworkAudioTrace.record("playback-clock", sample: clock.start, source: id,
                 mediaSample: clock.mediaSample(clock.start), rate: clock.rate, gain: clock.gain)
             #endif
         }
     }
-    func remove(_ id: UUID) { queue.async { [self] in segments[id] = nil; gains[id] = nil; clocks[id] = nil; silenced.remove(id); conversions[id] = nil; backgroundInputs.remove(id) } }
+    func remove(_ id: UUID) {
+        queue.async { [self] in
+            sources.removeValue(forKey: id)
+        }
+    }
     @discardableResult
     func append(_ inputs: [Input], id: UUID) -> Bool {
         guard !inputs.isEmpty else { return true }
@@ -246,7 +286,7 @@ nonisolated final class ProgramAudioBus: @unchecked Sendable {
         pendingSubmissions += 1; pendingLock.unlock()
         queue.async { [self] in
             defer { pendingLock.lock(); pendingSubmissions -= 1; pendingLock.unlock() }
-            guard active else { return }
+            guard lifecycle.isOperational else { return }
             // One source handoff may contain several prerendered buffers. Admit
             // the bounded batch once rather than dropping its tail as a burst.
             for input in inputs { convert(input, id: id) }
@@ -260,7 +300,8 @@ nonisolated final class ProgramAudioBus: @unchecked Sendable {
               !source.isUnmappedPadding else { return }
         let timestamp = time.convertScale(48000, method: .roundHalfAwayFromZero).value
         let mapped = source.range.duration > .zero
-        let previous = conversions[id]
+        var sourceState = sources[id] ?? SourceState()
+        let previous = sourceState.conversion
         // An effects tail has no new asset anchor. It can continue an existing
         // converter clock, but cannot establish a programme source by itself.
         guard mapped || previous != nil else { return }
@@ -291,7 +332,7 @@ nonisolated final class ProgramAudioBus: @unchecked Sendable {
         guard direct || conversionInput != nil else {
             sourceFailure?(id, "Programme audio could not prepare its PCM conversion view."); return
         }
-        var supplied = false; var packets = segments[id] ?? []
+        var supplied = false; var packets = sourceState.segments
         var conversion: AVAudioConverterOutputStatus
         repeat {
             let output: ProgramPCMStorage
@@ -343,7 +384,7 @@ nonisolated final class ProgramAudioBus: @unchecked Sendable {
                 #endif
             }
         } while conversion == .haveData
-        conversions[id] = state
+        sourceState.conversion = state
         // Keep lookup ordered by asset position, but evict by admission age.
         // After a loop/seek, new prefix PCM sorts before retained old tail PCM;
         // dropping the lowest timestamp would repeatedly discard that prefix.
@@ -354,10 +395,11 @@ nonisolated final class ProgramAudioBus: @unchecked Sendable {
             guard let oldest = packets.indices.min(by: { packets[$0].admission < packets[$1].admission }) else { break }
             bufferedBytes -= packets.remove(at: oldest).storage.frameLength * bytesPerFrame
         }
-        segments[id] = packets
+        sourceState.segments = packets
+        sources[id] = sourceState
     }
     private func render() {
-        guard active, var sample = nextSample else { return }
+        guard case .running(let timer, var sample) = lifecycle else { return }
         let now = Int64(CMClockGetTime(CMClockGetHostTimeClock()).seconds * 48000)
         if sample < now - 24000 { sample = (now / 960 - 1) * 960 }
         // Dispatch timers coalesce delayed callbacks. Producing only one block
@@ -366,7 +408,8 @@ nonisolated final class ProgramAudioBus: @unchecked Sendable {
         // the NDI admission queue's eight-block limit.
         for _ in 0..<4 {
             guard sample + 960 <= now, renderBlock(at: sample) else { return }
-            sample += 960; nextSample = sample
+            sample += 960
+            lifecycle = .running(timer: timer, nextSample: sample)
         }
     }
     private func renderBlock(at sample: Int64) -> Bool {
@@ -376,16 +419,27 @@ nonisolated final class ProgramAudioBus: @unchecked Sendable {
               let channels = output.floatChannelData else { return false }
         output.frameLength = 960
         for channel in 0..<2 { channels[channel].initialize(repeating: 0, count: 960) }
-        let background = deliverStems == nil ? nil : AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 960)
-        background?.frameLength = 960
-        if let bg = background?.floatChannelData { for channel in 0..<2 { bg[channel].initialize(repeating: 0, count: 960) } }
-        for (id, packets) in segments {
+        let background: AVAudioPCMBuffer?
+        if case .stems = delivery {
+            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 960)
+            buffer?.frameLength = 960
+            if let bg = buffer?.floatChannelData {
+                for channel in 0..<2 { bg[channel].initialize(repeating: 0, count: 960) }
+            }
+            background = buffer
+        } else {
+            background = nil
+        }
+        for id in Array(sources.keys) {
+            guard let source = sources[id] else { continue }
+            let packets = source.segments
+            if packets.isEmpty { continue }
             #if DEBUG
             var requested = 0, covered = 0
             var firstMediaSample: Int64?
             #endif
-            let history = clocks[id] ?? [.init(start: .min, hostAnchor: 0, mediaAnchor: 0, rate: 1, gain: gains[id] ?? 0)]
-            let destination = backgroundInputs.contains(id) ? (background?.floatChannelData ?? channels) : channels
+            let history = source.clocks ?? [.init(start: .min, hostAnchor: 0, mediaAnchor: 0, rate: 1, gain: source.gain)]
+            let destination = source.isBackground ? (background?.floatChannelData ?? channels) : channels
             for (index, clock) in history.enumerated() where clock.rate > 0 {
                 let begin = max(sample, clock.start), end = min(sample + 960, index + 1 < history.count ? history[index + 1].start : .max)
                 guard begin < end else { continue }
@@ -393,13 +447,13 @@ nonisolated final class ProgramAudioBus: @unchecked Sendable {
                 for position in begin..<end {
                     let sourceSample = clock.mediaSample(position)
                     #if DEBUG
-                    if clock.gain > 0, !silenced.contains(id) {
+                    if clock.gain > 0, !source.isSilenced {
                         requested += 1
                         if firstMediaSample == nil { firstMediaSample = sourceSample }
                     }
                     #endif
                     while packetIndex < packets.count && packets[packetIndex].end <= sourceSample { packetIndex += 1 }
-                    guard clock.gain > 0, !silenced.contains(id), packetIndex < packets.count else { continue }
+                    guard clock.gain > 0, !source.isSilenced, packetIndex < packets.count else { continue }
                     let packet = packets[packetIndex]
                     guard sourceSample >= packet.start else { continue }
                     #if DEBUG
@@ -419,8 +473,8 @@ nonisolated final class ProgramAudioBus: @unchecked Sendable {
                     mediaSample: firstMediaSample, frames: requested, covered: covered, sampleRate: format.sampleRate)
             }
             #endif
-            if let last = history.lastIndex(where: { $0.start < sample + 960 }), clocks[id] != nil {
-                clocks[id] = Array(history.suffix(from: last))
+            if let last = history.lastIndex(where: { $0.start < sample + 960 }), source.clocks != nil {
+                sources[id]?.clocks = Array(history.suffix(from: last))
             }
         }
         for channel in 0..<2 { for i in 0..<960 { channels[channel][i] = min(1, max(-1, channels[channel][i])) } }
@@ -428,19 +482,49 @@ nonisolated final class ProgramAudioBus: @unchecked Sendable {
         #if DEBUG
         Self.tracePCM("mix-output", buffer: output, sample: sample)
         #endif
-        if let background, let deliverStems {
-            if let bg = background.floatChannelData { for channel in 0..<2 { for i in 0..<960 { bg[channel][i] = min(1, max(-1, bg[channel][i])) } } }
-            deliverStems(output, background, time)
-        } else { deliver?(output, time) }
+        switch delivery {
+        case .stems(let deliverStems):
+            if let background {
+                if let bg = background.floatChannelData {
+                    for channel in 0..<2 { for i in 0..<960 { bg[channel][i] = min(1, max(-1, bg[channel][i])) } }
+                }
+                deliverStems(output, background, time)
+            }
+        case .mixed(let deliver):
+            deliver(output, time)
+        }
         return true
     }
     func stop() {
         queue.async { [self] in
-            active = false; timer?.cancel(); timer = nil
-            segments.removeAll(); clocks.removeAll(); gains.removeAll(); silenced.removeAll(); backgroundInputs.removeAll()
-            conversions.removeAll()
+            if case .running(let timer, _) = lifecycle {
+                timer.cancel()
+            }
+            lifecycle = .stopped
+            sources.removeAll()
+            sourceFailure = nil
         }
     }
+    deinit {
+        if case .running(let timer, _) = lifecycle {
+            timer.cancel()
+        }
+    }
+    #if DEBUG
+    func lifecycleSnapshotForTests() async -> (phase: String, sourceCount: Int) {
+        await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                let phase: String
+                switch lifecycle {
+                case .idle: phase = "idle"
+                case .running: phase = "running"
+                case .stopped: phase = "stopped"
+                }
+                continuation.resume(returning: (phase, sources.count))
+            }
+        }
+    }
+    #endif
     #if DEBUG
     fileprivate static func tracePCM(_ event: String, buffer: AVAudioPCMBuffer, sample: Int64 = 0,
                                      source: UUID? = nil, mediaSample: Int64? = nil) {

@@ -51,14 +51,24 @@ struct ImageSlideView: View {
 // foreground slides only display their selected source. Neither policy changes Current.
 @MainActor
 final class ProjectionImagePresentation: ObservableObject {
-    @Published private var loadedImage: LoadedImage?
-    @Published private(set) var failedRequest: ProjectionImageRequest?
-    private let loader: ProjectionImageLoader
+    enum State {
+        case loading
+        case loaded(LoadedImage)
+        case failed(ProjectionImageRequest)
+    }
 
-    private struct LoadedImage {
+    struct LoadedImage {
         let url: URL
         let contentIdentity: ProjectionImageContentIdentity?
         let image: CGImage
+    }
+
+    @Published private(set) var state: State = .loading
+    private let loader: ProjectionImageLoader
+
+    var failedRequest: ProjectionImageRequest? {
+        if case .failed(let request) = state { return request }
+        return nil
     }
 
     init(loader: ProjectionImageLoader = .shared) {
@@ -66,7 +76,7 @@ final class ProjectionImagePresentation: ObservableObject {
     }
 
     func image(for request: ProjectionImageRequest?, retainingPreviousImage: Bool) -> CGImage? {
-        guard let loadedImage,
+        guard case .loaded(let loadedImage) = state,
               retainingPreviousImage || (loadedImage.url == request?.cacheURL
                 && loadedImage.contentIdentity == request?.contentIdentity) else { return nil }
         return loadedImage.image
@@ -78,14 +88,12 @@ final class ProjectionImagePresentation: ObservableObject {
             try await Task.sleep(for: .milliseconds(80))
             let image = try await loader.image(for: request)
             try Task.checkCancellation()
-            loadedImage = LoadedImage(url: request.cacheURL, contentIdentity: request.contentIdentity, image: image)
-            failedRequest = nil
+            state = .loaded(LoadedImage(url: request.cacheURL, contentIdentity: request.contentIdentity, image: image))
         } catch is CancellationError {
             // SwiftUI cancels the request when its size, source, or visibility changes.
         } catch {
             guard !Task.isCancelled else { return }
-            loadedImage = nil
-            failedRequest = request
+            state = .failed(request)
         }
     }
 }

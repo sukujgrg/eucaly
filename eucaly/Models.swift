@@ -164,6 +164,14 @@ nonisolated struct SlideLine: Identifiable, Hashable {
 }
 
 nonisolated struct Slide: Identifiable, Equatable {
+    enum MediaKind: String, Codable, Equatable, Hashable, Sendable {
+        case lyrics
+        case video
+        case pdf
+        case image
+        case capturedWindow
+    }
+
     let id: UUID
     let index: Int
     let lines: [SlideLine]
@@ -175,6 +183,14 @@ nonisolated struct Slide: Identifiable, Equatable {
     let captureWindowID: CGWindowID?
 
     var title: String { label ?? "Slide \(index)" }
+
+    var mediaKind: MediaKind {
+        if videoURL != nil { return .video }
+        if pdfURL != nil { return .pdf }
+        if imageURL != nil { return .image }
+        if captureWindowID != nil { return .capturedWindow }
+        return .lyrics
+    }
 
     init(
         id: UUID = UUID(),

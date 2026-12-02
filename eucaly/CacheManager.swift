@@ -42,10 +42,15 @@ class CacheManager: ObservableObject {
     private var cacheGeneration: UInt64 = 0
     var currentGeneration: UInt64 { cacheGeneration }
 
+    private struct MaintenanceTask {
+        let token: UUID
+        let task: Task<Void, Never>
+    }
+
     // File modification tracking
     private var fileModificationDates: [String: Date] = [:]
-    private var modificationDatesSaveTask: Task<Void, Never>?
-    private var cleanupTask: Task<Void, Never>?
+    private var modificationDatesSaveTask: MaintenanceTask?
+    private var cleanupTask: MaintenanceTask?
 
     // MARK: - Initialization
 
@@ -234,9 +239,13 @@ class CacheManager: ObservableObject {
 #if DEBUG
     var treatFreshnessAsUnverifiableForTests = false
     var didEnqueueDiskReadForTests: (() -> Void)?
+    var cleanupTaskForTests: Task<Void, Never>? { cleanupTask?.task }
+    var modificationDatesSaveTaskForTests: Task<Void, Never>? { modificationDatesSaveTask?.task }
+    var hasActiveCleanupTaskForTests: Bool { cleanupTask != nil }
+    var hasActiveModificationDatesSaveTaskForTests: Bool { modificationDatesSaveTask != nil }
 
     func waitForDiskIOForTests() async {
-        await cleanupTask?.value
+        await cleanupTask?.task.value
         await withCheckedContinuation { continuation in
             diskIOQueue.addBarrierBlock { continuation.resume() }
         }
@@ -253,19 +262,26 @@ class CacheManager: ObservableObject {
     }
 
     private func scheduleSaveFileModificationDates() {
-        modificationDatesSaveTask?.cancel()
+        modificationDatesSaveTask?.task.cancel()
+        let token = UUID()
         let snapshot = fileModificationDates
         let outputURL = diskCacheURL.appendingPathComponent("modification_dates.json")
         let generation = cacheGeneration
 
-        modificationDatesSaveTask = Task {
+        let task = Task { [weak self] in
+            defer {
+                if let self, self.modificationDatesSaveTask?.token == token {
+                    self.modificationDatesSaveTask = nil
+                }
+            }
             try? await Task.sleep(nanoseconds: 300_000_000) // debounce bursts
-            guard !Task.isCancelled, generation == cacheGeneration else { return }
-            diskIOQueue.addOperation {
+            guard let self, !Task.isCancelled, generation == self.cacheGeneration else { return }
+            self.diskIOQueue.addOperation {
                 guard let data = try? JSONEncoder().encode(snapshot) else { return }
                 try? data.write(to: outputURL, options: .atomic)
             }
         }
+        modificationDatesSaveTask = MaintenanceTask(token: token, task: task)
     }
 
     // MARK: - Cleanup
@@ -276,34 +292,40 @@ class CacheManager: ObservableObject {
             return
         }
 
+        let token = UUID()
         let url = diskCacheURL
         let days = cacheValidityDays
         let maxMB = maxDiskCacheSizeMB
         let maxFiles = maxDiskCacheSize
         let generation = cacheGeneration
 
-        cleanupTask = Task {
+        let task = Task { [weak self] in
+            defer {
+                if let self, self.cleanupTask?.token == token {
+                    self.cleanupTask = nil
+                }
+            }
             if debounce {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
                 guard !Task.isCancelled else { return }
             }
-            guard !Task.isCancelled, generation == cacheGeneration else { return }
+            guard let self, !Task.isCancelled, generation == self.cacheGeneration else { return }
 
-            let remainingCacheKeys: Set<String>? = if diskIOQueue.operationCount < maxQueuedDiskIOCount {
-                await performOnDiskIOQueue {
+            let remainingCacheKeys: Set<String>? = if self.diskIOQueue.operationCount < self.maxQueuedDiskIOCount {
+                await self.performOnDiskIOQueue {
                     Self.performCleanupSync(diskURL: url, days: days, maxMB: maxMB, maxFiles: maxFiles)
                 }
             } else {
                 nil
             }
 
-            guard !Task.isCancelled, generation == cacheGeneration else { return }
+            guard !Task.isCancelled, generation == self.cacheGeneration else { return }
 
             if let remainingCacheKeys {
-                pruneModificationDates(keeping: remainingCacheKeys)
+                self.pruneModificationDates(keeping: remainingCacheKeys)
             }
-            cleanupTask = nil
         }
+        cleanupTask = MaintenanceTask(token: token, task: task)
     }
 
     static nonisolated func performCleanupSync(diskURL: URL, days: Int, maxMB: Int, maxFiles: Int) -> Set<String>? {
@@ -394,9 +416,9 @@ class CacheManager: ObservableObject {
     func clearAllCaches() {
         ProjectionImageLoader.shared.clearCache()
         cacheGeneration &+= 1
-        modificationDatesSaveTask?.cancel()
+        modificationDatesSaveTask?.task.cancel()
         modificationDatesSaveTask = nil
-        cleanupTask?.cancel()
+        cleanupTask?.task.cancel()
         cleanupTask = nil
         // Clear memory
         memoryImageCache.removeAllObjects()

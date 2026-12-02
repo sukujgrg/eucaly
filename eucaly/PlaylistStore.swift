@@ -21,38 +21,56 @@ final class PlaylistStore: ObservableObject {
     @Published private(set) var sidebarItems: [PlaylistSidebarItem] = []
     @Published private(set) var lastError: String?
 
-    private var rootURL: URL?
-    private var playlistDirectoryURL: URL?
-    private var playlistDocumentURL: URL?
+    private struct RootLocation: Equatable {
+        let rootURL: URL
+        let playlistDirectoryURL: URL
+        let playlistDocumentURL: URL
+
+        init(rootURL: URL, directoryName: String, fileName: String) {
+            self.rootURL = rootURL
+            let directory = rootURL.appendingPathComponent(directoryName, isDirectory: true)
+            self.playlistDirectoryURL = directory
+            self.playlistDocumentURL = directory.appendingPathComponent(fileName)
+        }
+    }
+
+    private var location: RootLocation?
     private var resolvedURLsByID: [UUID: URL] = [:]
     private var pendingMissingSidebarIDs: Set<UUID> = []
     private var missingSidebarTask: Task<Void, Never>?
+    private var missingSidebarGeneration: UInt64 = 0
     private let fileManager = FileManager.default
     private let playlistDirectoryName = "Playlist"
     private let playlistFileName = "playlist.json"
+
+    deinit {
+        missingSidebarTask?.cancel()
+    }
 
     /// Loads entries and rebuilds the resolve map. Does not publish sidebar labels —
     /// callers must `refreshResolvedSidebarItems` after filling inventory titles.
     @discardableResult
     func load(fromRoot root: URL?) -> Bool {
-        let previousRoot = rootURL
-        rootURL = root
+        cancelPendingMissingSidebarUpdate()
+        let previousRoot = location?.rootURL
         lastError = nil
         guard let root else {
+            location = nil
             entries = []
             resolvedURLsByID = [:]
             sidebarItems = []
-            playlistDirectoryURL = nil
-            playlistDocumentURL = nil
             return true
         }
 
-        let playlistDirectory = root.appendingPathComponent(playlistDirectoryName, isDirectory: true)
-        playlistDirectoryURL = playlistDirectory
-        playlistDocumentURL = playlistDirectory.appendingPathComponent(playlistFileName)
+        let nextLocation = RootLocation(
+            rootURL: root,
+            directoryName: playlistDirectoryName,
+            fileName: playlistFileName
+        )
+        location = nextLocation
 
-        if !fileManager.fileExists(atPath: playlistDirectory.path) {
-            try? fileManager.createDirectory(at: playlistDirectory, withIntermediateDirectories: true)
+        if !fileManager.fileExists(atPath: nextLocation.playlistDirectoryURL.path) {
+            try? fileManager.createDirectory(at: nextLocation.playlistDirectoryURL, withIntermediateDirectories: true)
         }
 
         do {
@@ -72,7 +90,7 @@ final class PlaylistStore: ObservableObject {
 
     @discardableResult
     func add(url: URL, after anchorID: UUID?, titleForURL: (URL) -> String) -> UUID? {
-        guard let root = rootURL else {
+        guard let root = location?.rootURL else {
             lastError = "Set a library root before adding to Playlist."
             return nil
         }
@@ -154,7 +172,7 @@ final class PlaylistStore: ObservableObject {
     }
 
     private func resolveExistingURL(for entry: PlaylistEntry) -> URL? {
-        guard let root = rootURL else { return nil }
+        guard let root = location?.rootURL else { return nil }
         let url = root.appendingPathComponent(entry.relativePath).standardizedFileURL
         guard fileManager.fileExists(atPath: url.path) else { return nil }
         return url
@@ -171,15 +189,23 @@ final class PlaylistStore: ObservableObject {
         resolvedURLsByID = map
     }
 
+    private func cancelPendingMissingSidebarUpdate() {
+        missingSidebarGeneration &+= 1
+        missingSidebarTask?.cancel()
+        missingSidebarTask = nil
+        pendingMissingSidebarIDs.removeAll(keepingCapacity: true)
+    }
+
     private func scheduleSidebarMissing(_ id: UUID) {
         pendingMissingSidebarIDs.insert(id)
         guard missingSidebarTask == nil else { return }
+        let generation = missingSidebarGeneration
         missingSidebarTask = Task { @MainActor [weak self] in
             await Task.yield()
-            guard let self else { return }
+            guard let self, !Task.isCancelled, self.missingSidebarGeneration == generation else { return }
             self.missingSidebarTask = nil
             let ids = self.pendingMissingSidebarIDs
-            self.pendingMissingSidebarIDs = []
+            self.pendingMissingSidebarIDs.removeAll(keepingCapacity: true)
             guard !ids.isEmpty else { return }
             var items = self.sidebarItems
             var changed = false
@@ -198,6 +224,7 @@ final class PlaylistStore: ObservableObject {
     }
 
     private func republishSidebarItems(titleForURL: (URL) -> String) {
+        cancelPendingMissingSidebarUpdate()
         var map: [UUID: URL] = [:]
         let items = entries.map { entry -> PlaylistSidebarItem in
             if let url = resolveExistingURL(for: entry) {
@@ -216,7 +243,7 @@ final class PlaylistStore: ObservableObject {
     }
 
     private func readEntries() throws -> [PlaylistEntry] {
-        guard let playlistDocumentURL else { return [] }
+        guard let playlistDocumentURL = location?.playlistDocumentURL else { return [] }
         do {
             let data = try Data(contentsOf: playlistDocumentURL)
             return try JSONDecoder().decode(PlaylistDocument.self, from: data).entries
@@ -233,7 +260,7 @@ final class PlaylistStore: ObservableObject {
         _ update: (inout [PlaylistEntry]) -> Void
     ) -> Bool {
         lastError = nil
-        guard let playlistDirectoryURL, let playlistDocumentURL else {
+        guard let location else {
             lastError = "Set a library root before changing Playlist."
             return false
         }
@@ -241,8 +268,8 @@ final class PlaylistStore: ObservableObject {
             var latestEntries = try readEntries()
             update(&latestEntries)
             let data = try JSONEncoder().encode(PlaylistDocument(version: 1, entries: latestEntries))
-            try fileManager.createDirectory(at: playlistDirectoryURL, withIntermediateDirectories: true)
-            try data.write(to: playlistDocumentURL, options: .atomic)
+            try fileManager.createDirectory(at: location.playlistDirectoryURL, withIntermediateDirectories: true)
+            try data.write(to: location.playlistDocumentURL, options: .atomic)
             entries = latestEntries
             republishSidebarItems(titleForURL: titleForURL)
             return true
@@ -255,4 +282,8 @@ final class PlaylistStore: ObservableObject {
     private func makeRelativePath(for url: URL, fromRoot root: URL) -> String? {
         LibraryRootPath.relativePath(for: url, from: root)
     }
+
+#if DEBUG
+    var hasPendingMissingSidebarTaskForTests: Bool { missingSidebarTask != nil }
+#endif
 }
