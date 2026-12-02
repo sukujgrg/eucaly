@@ -618,17 +618,20 @@ final class OutputCoordinator: ObservableObject {
     func monitorAudioLocally(workspace: UUID) -> Bool {
         profiles.document.workspaces.first { $0.id == workspace }?.monitorAudioLocally ?? false
     }
-    func setMonitorAudioLocally(_ enabled: Bool, workspace: UUID) {
-        guard profiles.recoveryNotice == nil, monitorAudioLocally(workspace: workspace) != enabled,
-              profiles.document.workspaces.contains(where: { $0.id == workspace }) else { return }
-        profiles.edit { document in
+    @discardableResult
+    func setMonitorAudioLocally(_ enabled: Bool, workspace: UUID) -> Bool {
+        guard profiles.isEditable,
+              profiles.document.workspaces.contains(where: { $0.id == workspace }) else { return false }
+        if monitorAudioLocally(workspace: workspace) == enabled { return true }
+        guard profiles.edit({ document in
             if let index = document.workspaces.firstIndex(where: { $0.id == workspace }) {
                 document.workspaces[index].monitorAudioLocally = enabled
             }
-        }
+        }) else { return false }
         // This is an audio-level edit, never a presentation/ownership command.
         // Do not accept snapshots, start outputs, seek or recreate players.
         refreshMedia()
+        return true
     }
     func localBackgroundAudioEnabled(workspace: UUID) -> Bool {
         return monitorAudioLocally(workspace: workspace)

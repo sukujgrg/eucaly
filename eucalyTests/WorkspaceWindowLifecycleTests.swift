@@ -604,6 +604,62 @@ final class WorkspaceWindowLifecycleTests: XCTestCase {
         XCTAssertTrue(window.playlistEntryIDs.isEmpty)
     }
 
+    func testToolbarSlidesRoutesValidationAndActionThroughSharedControlPlane() throws {
+        let suite = "ToolbarControlPlane." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let hub = LocalOutputHarness()
+        let windows = makeWorkspaceWindows(outputs: hub.outputs)
+        let homeID = hub.session.outputSourceID
+        _ = try XCTUnwrap(windows.open(homeID))
+        defer {
+            for openWindow in windows.windows.values { openWindow.close() }
+            hub.outputs.stopAllOutputs()
+        }
+
+        let controls = try XCTUnwrap(windows.controllers[homeID])
+        XCTAssertTrue(windows.controlPlane === controls.commands.controlPlane,
+                      "OutputWorkspaceWindows and OutputWorkspaceCommands must share one WorkspaceControlPlane")
+
+        let controlPlane = try XCTUnwrap(controls.commands.controlPlane)
+        let toolbarController = PresentationToolbarController(
+            session: hub.session,
+            updates: AppUpdateViewModel(driver: WorkspaceUpdateDriver()),
+            thumbnailDefaults: defaults,
+            toggleSlides: { _ = controlPlane.execute(.toggleSlides(workspaceID: homeID)) },
+            searchLibrary: {},
+            manageOutputs: {},
+            controlPlane: controlPlane
+        )
+        defer { toolbarController.retire() }
+
+        let slidesItem = try XCTUnwrap(toolbarController.toolbar(
+            toolbarController.toolbar,
+            itemForItemIdentifier: PresentationToolbarController.slidesID,
+            willBeInsertedIntoToolbar: true
+        ))
+        let action = try XCTUnwrap(slidesItem.action)
+
+        // Empty Current disables Show Slides and prevents execution via controlPlane preflight.
+        XCTAssertEqual(controlPlane.preflight(.toggleSlides(workspaceID: homeID)), .emptyCurrent)
+        XCTAssertFalse(toolbarController.validateToolbarItem(slidesItem))
+        _ = NSApp.sendAction(action, to: slidesItem.target, from: slidesItem)
+        XCTAssertFalse(hub.session.isPresenting)
+
+        // Loaded Current enables Show Slides and toggles live presentation via controlPlane.
+        hub.load("Verse\nToolbar control plane")
+        XCTAssertNil(controlPlane.preflight(.toggleSlides(workspaceID: homeID)))
+        XCTAssertTrue(toolbarController.validateToolbarItem(slidesItem))
+        _ = NSApp.sendAction(action, to: slidesItem.target, from: slidesItem)
+        XCTAssertTrue(hub.session.isPresenting)
+        XCTAssertTrue(hub.session.areSlidesVisible)
+
+        _ = NSApp.sendAction(action, to: slidesItem.target, from: slidesItem)
+        XCTAssertTrue(hub.session.isPresenting)
+        XCTAssertFalse(hub.session.areSlidesVisible)
+    }
+
     private func setFittingFrame(_ window: NSWindow, contentSize: NSSize, topLeftOffset: NSPoint) throws {
         let visible = try XCTUnwrap(window.screen).visibleFrame
         let minimum = window.frameRect(forContentRect: .init(origin: .zero, size: window.contentMinSize)).size

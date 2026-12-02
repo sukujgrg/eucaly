@@ -12,13 +12,15 @@ struct WorkspaceSplitView<Detail: View>: View {
     let searchLibrary: () -> Void
     let manageOutputs: () -> Void
     var manageProfiles: () -> Void = {}
+    var controlPlane: WorkspaceControlPlane? = nil
     let detail: Detail
 
     var body: some View {
         WorkspaceSplitViewBridge(sidebarConfiguration: sidebarConfiguration,
             workspaceMenu: workspaceMenu, defaults: defaults, session: session,
             updates: updates, toggleSlides: toggleSlides, searchLibrary: searchLibrary,
-            manageOutputs: manageOutputs, manageProfiles: manageProfiles, detail: detail)
+            manageOutputs: manageOutputs, manageProfiles: manageProfiles,
+            controlPlane: controlPlane, detail: detail)
             // The native split and its accessories own titlebar avoidance.
             // An outer SwiftUI inset would truncate the full-section scroll
             // surface and place AppKit's toolbar edge effect over detail content.
@@ -36,13 +38,14 @@ private struct WorkspaceSplitViewBridge<Detail: View>: NSViewControllerRepresent
     let searchLibrary: () -> Void
     let manageOutputs: () -> Void
     var manageProfiles: () -> Void = {}
+    var controlPlane: WorkspaceControlPlane? = nil
     let detail: Detail
 
     func makeCoordinator() -> PresentationToolbarController {
         PresentationToolbarController(session: session, updates: updates,
             thumbnailDefaults: defaults, toggleSlides: toggleSlides,
             searchLibrary: searchLibrary, manageOutputs: manageOutputs,
-            manageProfiles: manageProfiles)
+            manageProfiles: manageProfiles, controlPlane: controlPlane)
     }
 
     func makeNSViewController(context: Context) -> WorkspaceSplitViewController {
@@ -57,7 +60,7 @@ private struct WorkspaceSplitViewBridge<Detail: View>: NSViewControllerRepresent
     func updateNSViewController(_ controller: WorkspaceSplitViewController, context: Context) {
         context.coordinator.updateActions(toggleSlides: toggleSlides,
             searchLibrary: searchLibrary, manageOutputs: manageOutputs,
-            manageProfiles: manageProfiles)
+            manageProfiles: manageProfiles, controlPlane: controlPlane)
         controller.update(configuration: sidebarConfiguration,
             detail: AnyView(detail.environment(\.self, context.environment)))
     }

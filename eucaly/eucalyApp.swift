@@ -29,24 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     lazy var workspaceWindows = OutputWorkspaceWindows(outputs: outputs, updates: updates,
         defaults: AppLaunchContext.isRunningTests ? nil : .standard,
         manageWorkspaces: { [weak self] in self?.showSettings(pane: .workspaces) })
-    lazy var controlPlane = WorkspaceControlPlane(
-        outputs: outputs,
-        badgeProvider: { [weak self] id in
-            self?.workspaceWindows.tabBadges.badge(for: id) ?? .teal
-        },
-        controlsPreviewState: { [weak self] id in
-            guard let self, let controls = self.workspaceWindows.controllers[id] else {
-                return .closed
-            }
-            let flow = self.outputs.existingProgram(workspace: id)?.flow
-            return WorkspaceControlsPreviewState(
-                isControlsOpen: controls.window != nil,
-                isEditorPreviewSource: controls.commands.isEditingLyrics || flow?.previewSource == .lyrics,
-                isEditorPreviewSynced: controls.commands.isEditorPreviewSynced,
-                hasSecurityScopedAccess: controls.commands.hasSecurityScopedAccess
-            )
-        }
-    )
+    var controlPlane: WorkspaceControlPlane { workspaceWindows.controlPlane }
     private struct LaunchProgress {
         var launched: Bool
         var restored: Bool

@@ -237,6 +237,8 @@ final class OutputWorkspaceCommands {
     var isEditingLyrics: Bool { closeConfirmation?.isEditingLyrics ?? false }
     var isEditorPreviewSynced: Bool { closeConfirmation?.isEditorPreviewSynced ?? true }
     var hasSecurityScopedAccess: Bool { closeConfirmation?.hasSecurityScopedAccess ?? false }
+    var securityScopedRootURL: URL? { closeConfirmation?.securityScopedRootURL }
+    var controlPlane: WorkspaceControlPlane? { workspaceWindows?.controlPlane }
     var referencedFileURLs: Set<URL> { workspaceWindows?.referencedFileURLs ?? [] }
     func fileRemovalProblem(matchingFile: (URL) -> Bool) -> String? {
         guard let workspaceWindows else { return "These workspace controls are no longer available." }
@@ -265,6 +267,7 @@ protocol OutputWorkspaceCloseConfirming: AnyObject {
     var isEditingLyrics: Bool { get }
     var isEditorPreviewSynced: Bool { get }
     var hasSecurityScopedAccess: Bool { get }
+    var securityScopedRootURL: URL? { get }
     func fileWasRemoved(_ candidate: LibraryFileActionService.Candidate, remainingPendingPreviewURLs: [URL])
     func confirmClose() -> Bool
     func controlsWillClose()
@@ -276,6 +279,7 @@ extension OutputWorkspaceCloseConfirming {
     var isEditingLyrics: Bool { false }
     var isEditorPreviewSynced: Bool { true }
     var hasSecurityScopedAccess: Bool { false }
+    var securityScopedRootURL: URL? { nil }
     func fileWasRemoved(_ candidate: LibraryFileActionService.Candidate, remainingPendingPreviewURLs: [URL]) {}
     func fileWasRemoved(_ candidate: LibraryFileActionService.Candidate) {
         fileWasRemoved(candidate, remainingPendingPreviewURLs: [])
@@ -293,6 +297,7 @@ struct OutputWorkspaceCloseConfirmation: NSViewRepresentable {
     var isEditingLyrics: () -> Bool = { false }
     var isEditorPreviewSynced: () -> Bool = { true }
     var hasSecurityScopedAccess: () -> Bool = { false }
+    var securityScopedRootURL: () -> URL? = { nil }
     var didRemoveFile: (LibraryFileActionService.Candidate, [URL]) -> Void = { _, _ in }
     func makeNSView(context: Context) -> ConfirmationView {
         let view = ConfirmationView(frame: .zero)
@@ -303,6 +308,7 @@ struct OutputWorkspaceCloseConfirmation: NSViewRepresentable {
         view.editingLyrics = isEditingLyrics
         view.editorPreviewSynced = isEditorPreviewSynced
         view.securityScopedAccess = hasSecurityScopedAccess
+        view.securityScopedRoot = securityScopedRootURL
         view.didRemoveFile = didRemoveFile
         commands.closeConfirmation = view
         return view
@@ -316,6 +322,7 @@ struct OutputWorkspaceCloseConfirmation: NSViewRepresentable {
         view.editingLyrics = isEditingLyrics
         view.editorPreviewSynced = isEditorPreviewSynced
         view.securityScopedAccess = hasSecurityScopedAccess
+        view.securityScopedRoot = securityScopedRootURL
         view.didRemoveFile = didRemoveFile
         commands.closeConfirmation = view
     }
@@ -333,12 +340,14 @@ struct OutputWorkspaceCloseConfirmation: NSViewRepresentable {
         var editingLyrics: () -> Bool = { false }
         var editorPreviewSynced: () -> Bool = { true }
         var securityScopedAccess: () -> Bool = { false }
+        var securityScopedRoot: () -> URL? = { nil }
         var didRemoveFile: (LibraryFileActionService.Candidate, [URL]) -> Void = { _, _ in }
         var editingFileURL: URL? { editorFileURL() }
         var canSaveLyrics: Bool { saveEligibility() }
         var isEditingLyrics: Bool { editingLyrics() }
         var isEditorPreviewSynced: Bool { editorPreviewSynced() }
         var hasSecurityScopedAccess: Bool { securityScopedAccess() }
+        var securityScopedRootURL: URL? { securityScopedRoot() }
         func fileWasRemoved(_ candidate: LibraryFileActionService.Candidate, remainingPendingPreviewURLs: [URL]) {
             didRemoveFile(candidate, remainingPendingPreviewURLs)
         }
@@ -353,7 +362,8 @@ struct OutputWorkspaceCloseConfirmation: NSViewRepresentable {
             isRetired = true
             shouldClose = { true }; willClose = {}
             editorFileURL = { nil }; saveEligibility = { false }
-            editingLyrics = { false }; editorPreviewSynced = { true }; securityScopedAccess = { false }
+            editingLyrics = { false }; editorPreviewSynced = { true }
+            securityScopedAccess = { false }; securityScopedRoot = { nil }
             didRemoveFile = { _, _ in }
         }
     }
