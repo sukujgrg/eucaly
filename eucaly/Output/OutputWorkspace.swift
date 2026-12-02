@@ -33,6 +33,21 @@ nonisolated struct OutputWorkspaceRecord: Codable, Equatable, Identifiable, Send
     }
 }
 
+/// Runtime lifecycle for a workspace's output program. Intentionally not Codable:
+/// persisted profile documents retain assignments and appearance, never live phase.
+nonisolated enum WorkspaceProgramPhase: Equatable, Sendable {
+    enum PresentationState: Equatable, Sendable {
+        case live
+        case hidden
+        case cleared(slidesVisible: Bool)
+    }
+
+    case stopped
+    case standby
+    case backgroundOnly
+    case presenting(PresentationState)
+}
+
 /// Lives with the app, independently of native tab visibility and controls windows.
 @MainActor
 final class OutputWorkspaceProgram {
@@ -43,10 +58,100 @@ final class OutputWorkspaceProgram {
     weak var session: PresentationSession?
     var retainedSession: PresentationSession?
     var flow = PresentationFlowController()
-    var started = false
-    var backgroundOpen = false
-    var snapshot = OutputContentSnapshot(visible: false)
+    private(set) var phase: WorkspaceProgramPhase = .stopped
+    private(set) var snapshot = OutputContentSnapshot(visible: false)
+
+    var isStarted: Bool {
+        if case .presenting = phase { return true }
+        return false
+    }
+
+    var isBackgroundOpen: Bool {
+        if case .backgroundOnly = phase { return true }
+        return false
+    }
+
     init(id: UUID, media: OutputMediaRuntime? = nil) { self.id = id; self.media = media ?? OutputMediaRuntime() }
+
+    func acceptSnapshot(_ next: OutputContentSnapshot, activate: Bool) {
+        snapshot = next
+        let hasForeground = next.localMedia != nil || !next.current.isEmpty
+        if activate {
+            phase = hasForeground
+                ? .presenting(next.visible ? .live : .hidden)
+                : .presenting(.cleared(slidesVisible: next.visible))
+        } else if case .presenting = phase {
+            phase = hasForeground
+                ? .presenting(next.visible ? .live : .hidden)
+                : .presenting(.cleared(slidesVisible: next.visible))
+        }
+        // Preserve outer .stopped / .standby / .backgroundOnly phase on non-activating refreshes.
+    }
+
+    func hide() {
+        switch phase {
+        case .presenting(.live):
+            phase = .presenting(.hidden)
+        case .presenting(.cleared(slidesVisible: true)):
+            phase = .presenting(.cleared(slidesVisible: false))
+        case .presenting(.hidden), .presenting(.cleared(slidesVisible: false)),
+             .stopped, .standby, .backgroundOnly:
+            break
+        }
+        if snapshot.visible {
+            snapshot.visible = false
+            snapshot.revision &+= 1
+        }
+    }
+
+    func clear() {
+        switch phase {
+        case .presenting(.live):
+            phase = .presenting(.cleared(slidesVisible: true))
+        case .presenting(.hidden):
+            phase = .presenting(.cleared(slidesVisible: false))
+        case .presenting(.cleared), .stopped, .standby, .backgroundOnly:
+            break
+        }
+        snapshot.current = .empty
+        snapshot.next = nil
+        snapshot.localMedia = nil
+        snapshot.acceptedPDF = nil
+        snapshot.kind = .empty
+        snapshot.revision &+= 1
+    }
+
+    func openBackground() {
+        guard !isStarted else { return }
+        phase = .backgroundOnly
+        snapshot.visible = false
+    }
+
+    func stop() {
+        ownership.revoke()
+        phase = .stopped
+        snapshot = .init(source: id, visible: false, revision: snapshot.revision &+ 1)
+    }
+
+    /// Reconciles phase and snapshot against whether any output is open.
+    /// Returns true when an active presentation was torn down due to zero open outputs.
+    @discardableResult
+    func reconcileRunning(_ running: Bool) -> Bool {
+        if !running {
+            let wasStarted = isStarted
+            if wasStarted, snapshot.visible {
+                snapshot.visible = false
+                snapshot.revision &+= 1
+            }
+            phase = .stopped
+            ownership.revoke()
+            return wasStarted
+        }
+        if phase == .stopped {
+            phase = .standby
+        }
+        return false
+    }
 }
 
 extension OutputProfileStore {

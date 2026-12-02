@@ -162,6 +162,408 @@ final class WindowCapturePipelineTests: XCTestCase {
         fanout.removeAll()
     }
 
+    @MainActor
+    func testStopAllCapturesDeactivatesIdlePickerAndPreservesActiveSelectionOrPendingRequest() async throws {
+        let picker = PipelineTestPickerDriver()
+        let manager = ScreenCaptureManager(pickerDriver: picker, resolvePickedWindows: { _ in [] })
+        let sampleWindow = ScreenCaptureManager.CapturedWindow(
+            id: 951,
+            windowID: 951,
+            title: "Sample",
+            appName: "TestApp",
+            appBundleIdentifier: nil,
+            frame: CGRect(x: 0, y: 0, width: 640, height: 360)
+        )
+
+        // While a picked window is still tracked, stopAllCaptures must not deactivate the picker.
+        manager.windows = [sampleWindow]
+        await manager.stopAllCaptures()
+        XCTAssertEqual(picker.deactivations, 0, "stopAllCaptures must not deactivate while a picked window remains.")
+
+        // While a picker presentation is pending, stopAllCaptures must not deactivate the picker.
+        manager.windows = []
+        XCTAssertTrue(manager.presentWindowPicker(workspaceID: UUID()))
+        await manager.stopAllCaptures()
+        XCTAssertEqual(picker.deactivations, 0, "stopAllCaptures must not deactivate while a picker request is pending.")
+
+        // Cancel the pending picker request cleanly so the manager becomes fully idle.
+        let cancelled = expectation(description: "Pending picker request cancelled")
+        picker.didRemove = { cancelled.fulfill() }
+        try XCTUnwrap(picker.observer).contentSharingPicker(.shared, didCancelFor: nil)
+        await fulfillment(of: [cancelled], timeout: 2)
+        XCTAssertNil(manager.pendingPickerRequest)
+
+        let deactivationsBefore = picker.deactivations
+        await manager.stopAllCaptures()
+        XCTAssertEqual(
+            picker.deactivations,
+            deactivationsBefore + 1,
+            "stopAllCaptures() must run idle teardown including deactivatePickerIfIdle() when no windows, streams, or picker requests remain."
+        )
+    }
+
+    @MainActor
+    func testFrameRateUpdateDuplicateDidStartAndRepeatedFailureDoNotDuplicateWork() async {
+        let manager = ScreenCaptureManager(), generation = UUID()
+        manager.preferredFrameRate = 30
+        let attempted = expectation(description: "First rate update entered async configuration")
+        let failed = expectation(description: "Failed rate update reported once")
+        let probe = CaptureConfigurationProbe { rate in
+            XCTAssertEqual(rate, 24)
+            attempted.fulfill()
+        }
+        var failures = 0
+        manager.frameRateUpdates.add(
+            generation,
+            initialFrameRate: 30,
+            updateConsumers: { _ in },
+            applyConfiguration: { try await probe.apply($0) },
+            failure: { _ in failures += 1; failed.fulfill() }
+        )
+        defer { manager.frameRateUpdates.removeAll() }
+
+        manager.preferredFrameRate = 24
+        manager.frameRateUpdates.didStart(generation)
+        manager.frameRateUpdates.didStart(generation)
+        await fulfillment(of: [attempted], timeout: 3)
+        XCTAssertEqual(probe.maximumPending, 1)
+        XCTAssertEqual(probe.requested, [24])
+
+        probe.finishNext(error: CaptureConfigurationProbe.Failure.rejected)
+        await fulfillment(of: [failed], timeout: 3)
+
+        // Repeating the same failed selection or redundant didStart must not re-run or re-report.
+        manager.frameRateUpdates.didStart(generation)
+        manager.preferredFrameRate = 24
+        for _ in 0..<3 { await Task.yield() }
+        XCTAssertEqual(probe.requested, [24])
+        XCTAssertEqual(failures, 1)
+        await manager.frameRateUpdates.remove(generation)?.value
+    }
+
+    @MainActor
+    func testStreamDidStopWithErrorClearsFanoutAndRunsIdleTeardown() async throws {
+        let picker = PipelineTestPickerDriver()
+        let fakeStream = FakeWindowCaptureStream()
+        let windowID: CGWindowID = 961
+        let sampleWindow = ScreenCaptureManager.CapturedWindow(
+            id: windowID,
+            windowID: windowID,
+            title: "Stopped Window",
+            appName: "TestApp",
+            appBundleIdentifier: nil,
+            frame: CGRect(x: 0, y: 0, width: 640, height: 360)
+        )
+        let manager = ScreenCaptureManager(
+            pickerDriver: picker,
+            resolvePickedWindows: { _ in [sampleWindow] },
+            streamFactory: { _, _, _ in fakeStream }
+        )
+        let picked = expectation(description: "Window picked")
+        picker.didRemove = { picked.fulfill() }
+        XCTAssertTrue(manager.presentWindowPicker(workspaceID: UUID()))
+        try XCTUnwrap(picker.observer).contentSharingPicker(.shared, didUpdateWith: SCContentFilter(), for: nil)
+        await fulfillment(of: [picked], timeout: 2)
+
+        let consumer = RateAwareCaptureOutput()
+        _ = try await manager.startCapture(windowID: windowID, ownerID: UUID(), outputHandler: consumer)
+        let fanout = try XCTUnwrap(fakeStream.capturedFanout)
+        XCTAssertEqual(fanout.consumerCount, 1)
+        XCTAssertTrue(manager.hasAvailabilityMonitorForTests)
+
+        let deactivationsBefore = picker.deactivations
+        manager.simulateStreamStoppedWithErrorForTests(
+            fakeStream,
+            error: NSError(domain: "WindowCapturePipelineTests", code: 12)
+        )
+
+        XCTAssertTrue(fanout.isEmpty, "didStopWithError must clear all fanout consumers via fanout.removeAll().")
+        XCTAssertFalse(manager.hasPickedWindow(windowID))
+        XCTAssertFalse(manager.hasAvailabilityMonitorForTests, "didStopWithError must stop availability monitor when idle.")
+        XCTAssertEqual(
+            picker.deactivations,
+            deactivationsBefore + 1,
+            "didStopWithError must deactivate the picker when idle."
+        )
+    }
+
+    @MainActor
+    func testStartCaptureFailureClearsFanoutAndRunsIdleTeardown() async throws {
+        let picker = PipelineTestPickerDriver()
+        let startEntered = expectation(description: "startCapture entered stream startup")
+        let fakeStream = FakeWindowCaptureStream(suspendStart: true, onStartEntered: { startEntered.fulfill() })
+        let windowID: CGWindowID = 962
+        let sampleWindow = ScreenCaptureManager.CapturedWindow(
+            id: windowID,
+            windowID: windowID,
+            title: "Failing Window",
+            appName: "TestApp",
+            appBundleIdentifier: nil,
+            frame: CGRect(x: 0, y: 0, width: 640, height: 360)
+        )
+        let manager = ScreenCaptureManager(
+            pickerDriver: picker,
+            resolvePickedWindows: { _ in [sampleWindow] },
+            streamFactory: { _, _, _ in fakeStream }
+        )
+        let picked = expectation(description: "Window picked")
+        picker.didRemove = { picked.fulfill() }
+        XCTAssertTrue(manager.presentWindowPicker(workspaceID: UUID()))
+        try XCTUnwrap(picker.observer).contentSharingPicker(.shared, didUpdateWith: SCContentFilter(), for: nil)
+        await fulfillment(of: [picked], timeout: 2)
+        XCTAssertTrue(manager.hasAvailabilityMonitorForTests)
+
+        let consumer = RateAwareCaptureOutput()
+        let startTask = Task {
+            try await manager.startCapture(windowID: windowID, ownerID: UUID(), outputHandler: consumer)
+        }
+        await fulfillment(of: [startEntered], timeout: 2)
+
+        // Release the picked window while startCapture is in flight, then fail startup.
+        manager.windows = []
+        let deactivationsBefore = picker.deactivations
+        fakeStream.resumeStart(error: NSError(domain: "WindowCapturePipelineTests", code: 13))
+
+        do {
+            _ = try await startTask.value
+            XCTFail("Expected startCapture to propagate stream startup failure.")
+        } catch {
+            // Expected failure
+        }
+
+        XCTAssertTrue(try XCTUnwrap(fakeStream.capturedFanout).isEmpty, "startCapture failure must clear fanout consumers.")
+        XCTAssertEqual(manager.activeConsumerCountForTests(windowID: windowID), 0)
+        XCTAssertFalse(manager.hasAvailabilityMonitorForTests, "startCapture failure must stop availability monitor when idle.")
+        XCTAssertEqual(
+            picker.deactivations,
+            deactivationsBefore + 1,
+            "startCapture failure must deactivate the picker when idle."
+        )
+    }
+
+    @MainActor
+    func testStopCaptureRunsIdleTeardownIncludingPickerDeactivation() async throws {
+        let picker = PipelineTestPickerDriver()
+        let fakeStream = FakeWindowCaptureStream()
+        let windowID: CGWindowID = 963
+        let sampleWindow = ScreenCaptureManager.CapturedWindow(
+            id: windowID,
+            windowID: windowID,
+            title: "Stop Capture Window",
+            appName: "TestApp",
+            appBundleIdentifier: nil,
+            frame: CGRect(x: 0, y: 0, width: 640, height: 360)
+        )
+        let manager = ScreenCaptureManager(
+            pickerDriver: picker,
+            resolvePickedWindows: { _ in [sampleWindow] },
+            streamFactory: { _, _, _ in fakeStream }
+        )
+        let picked = expectation(description: "Window picked")
+        picker.didRemove = { picked.fulfill() }
+        XCTAssertTrue(manager.presentWindowPicker(workspaceID: UUID()))
+        try XCTUnwrap(picker.observer).contentSharingPicker(.shared, didUpdateWith: SCContentFilter(), for: nil)
+        await fulfillment(of: [picked], timeout: 2)
+
+        let ownerID = UUID()
+        _ = try await manager.startCapture(windowID: windowID, ownerID: ownerID, outputHandler: RateAwareCaptureOutput())
+        XCTAssertTrue(manager.hasAvailabilityMonitorForTests)
+
+        manager.windows = []
+        let deactivationsBefore = picker.deactivations
+        try await manager.stopCapture(windowID: windowID, ownerID: ownerID)
+
+        XCTAssertEqual(fakeStream.stopCallCount, 1)
+        XCTAssertTrue(try XCTUnwrap(fakeStream.capturedFanout).isEmpty)
+        XCTAssertFalse(manager.hasAvailabilityMonitorForTests, "stopCapture must stop availability monitor when idle.")
+        XCTAssertEqual(
+            picker.deactivations,
+            deactivationsBefore + 1,
+            "stopCapture must deactivate the picker when idle."
+        )
+    }
+
+    @MainActor
+    func testCaptureSlideControllerCancellationDuringStartTearsDownConsumerWithoutError() async {
+        let startEntered = expectation(description: "Backend startCapture entered")
+        var startContinuation: CheckedContinuation<Void, Error>?
+        var startedOwners: [(CGWindowID, UUID)] = []
+        var stoppedOwners: [(CGWindowID, UUID)] = []
+        var clearCount = 0
+
+        let backend = WindowCaptureSlideBackend(
+            startCapture: { windowID, ownerID, _ in
+                startedOwners.append((windowID, ownerID))
+                try await withCheckedThrowingContinuation { continuation in
+                    startContinuation = continuation
+                    startEntered.fulfill()
+                }
+            },
+            stopCapture: { windowID, ownerID in
+                stoppedOwners.append((windowID, ownerID))
+            }
+        )
+        let controller = WindowCaptureSlideController(
+            outputHandler: RateAwareCaptureOutput(),
+            backend: backend,
+            onClearFrame: { clearCount += 1 }
+        )
+
+        let task = Task {
+            await controller.runCaptureTask(for: 701)
+        }
+        await fulfillment(of: [startEntered], timeout: 2)
+        XCTAssertEqual(startedOwners.count, 1)
+
+        // Cancel the task while startCapture is in flight, then let startCapture return normally.
+        task.cancel()
+        startContinuation?.resume()
+        await task.value
+
+        XCTAssertEqual(controller.captureState, .idle, "Post-start cancellation must return to .idle without surfacing an error.")
+        XCTAssertNil(controller.captureState.errorMessage)
+        XCTAssertEqual(stoppedOwners.count, 1, "Cancelling during startCapture must tear down the registered consumer instead of orphaning it.")
+        XCTAssertEqual(stoppedOwners.first?.0, startedOwners.first?.0)
+        XCTAssertEqual(stoppedOwners.first?.1, startedOwners.first?.1)
+        XCTAssertGreaterThanOrEqual(clearCount, 1)
+    }
+
+    @MainActor
+    func testCaptureSlideControllerIgnoresCancellationErrorAndExitsImmediatelyOnFailure() async {
+        var stopCount = 0
+        var clearCount = 0
+
+        // 1. CancellationError thrown by startCapture is ignored (never shown as Capture Error) and exits immediately.
+        let cancelledController = WindowCaptureSlideController(
+            outputHandler: RateAwareCaptureOutput(),
+            backend: WindowCaptureSlideBackend(
+                startCapture: { _, _, _ in throw CancellationError() },
+                stopCapture: { _, _ in stopCount += 1 }
+            ),
+            onClearFrame: { clearCount += 1 }
+        )
+        await cancelledController.runCaptureTask(for: 702)
+        XCTAssertEqual(cancelledController.captureState, .idle, "CancellationError must not surface as a user-visible failure.")
+        XCTAssertNil(cancelledController.captureState.errorMessage)
+        XCTAssertEqual(stopCount, 1)
+        XCTAssertGreaterThanOrEqual(clearCount, 1)
+
+        // 2. Real startCapture failure records .failed and exits immediately without spinning the 1s keepalive loop.
+        var failedStops = 0
+        let failedController = WindowCaptureSlideController(
+            outputHandler: RateAwareCaptureOutput(),
+            backend: WindowCaptureSlideBackend(
+                startCapture: { _, _, _ in throw ScreenCaptureError.windowNotFound },
+                stopCapture: { _, _ in failedStops += 1 }
+            )
+        )
+        let finished = expectation(description: "Failed capture task returns immediately without keepalive loop")
+        let failedTask = Task {
+            await failedController.runCaptureTask(for: 703)
+            finished.fulfill()
+        }
+        // Must complete immediately without waiting for task cancellation or a 1s keepalive tick.
+        await fulfillment(of: [finished], timeout: 0.5)
+        await failedTask.value
+        XCTAssertEqual(
+            failedController.captureState,
+            .failed(ScreenCaptureError.windowNotFound.localizedDescription)
+        )
+        XCTAssertEqual(failedStops, 0)
+    }
+
+    @MainActor
+    func testStopCaptureThrowingStreamErrorStillRunsIdleTeardown() async throws {
+        let picker = PipelineTestPickerDriver()
+        let stopFailure = NSError(domain: "WindowCapturePipelineTests", code: 14)
+        let fakeStream = FakeWindowCaptureStream(stopError: stopFailure)
+        let windowID: CGWindowID = 964
+        let sampleWindow = ScreenCaptureManager.CapturedWindow(
+            id: windowID,
+            windowID: windowID,
+            title: "Already Closed Window",
+            appName: "TestApp",
+            appBundleIdentifier: nil,
+            frame: CGRect(x: 0, y: 0, width: 640, height: 360)
+        )
+        let manager = ScreenCaptureManager(
+            pickerDriver: picker,
+            resolvePickedWindows: { _ in [sampleWindow] },
+            streamFactory: { _, _, _ in fakeStream }
+        )
+        let picked = expectation(description: "Window picked")
+        picker.didRemove = { picked.fulfill() }
+        XCTAssertTrue(manager.presentWindowPicker(workspaceID: UUID()))
+        try XCTUnwrap(picker.observer).contentSharingPicker(.shared, didUpdateWith: SCContentFilter(), for: nil)
+        await fulfillment(of: [picked], timeout: 2)
+
+        let ownerID = UUID()
+        _ = try await manager.startCapture(windowID: windowID, ownerID: ownerID, outputHandler: RateAwareCaptureOutput())
+        XCTAssertTrue(manager.hasAvailabilityMonitorForTests)
+
+        manager.windows = []
+        let deactivationsBefore = picker.deactivations
+        do {
+            try await manager.stopCapture(windowID: windowID, ownerID: ownerID)
+            XCTFail("Expected stopCapture to propagate stream stop error.")
+        } catch {
+            // Expected error from stream.stopCapture()
+        }
+
+        XCTAssertEqual(fakeStream.stopCallCount, 1)
+        XCTAssertTrue(try XCTUnwrap(fakeStream.capturedFanout).isEmpty)
+        XCTAssertFalse(
+            manager.hasAvailabilityMonitorForTests,
+            "stopCapture throwing a stream error must still stop the availability monitor when idle."
+        )
+        XCTAssertEqual(
+            picker.deactivations,
+            deactivationsBefore + 1,
+            "stopCapture throwing a stream error must still deactivate the picker when idle."
+        )
+    }
+
+    @MainActor
+    func testCaptureSlideControllerDroppingExternalReferenceBeforeCancelStillStopsAndDeallocates() async throws {
+        let started = expectation(description: "Capture entered active state")
+        var stopCount = 0
+        var stopSawCancelledTask = false
+        var controller: WindowCaptureSlideController? = WindowCaptureSlideController(
+            outputHandler: RateAwareCaptureOutput(),
+            backend: WindowCaptureSlideBackend(
+                startCapture: { _, _, _ in
+                    started.fulfill()
+                },
+                stopCapture: { _, _ in
+                    stopSawCancelledTask = Task.isCancelled
+                    stopCount += 1
+                }
+            )
+        )
+        weak var weakController = controller
+        var task: Task<Void, Never>? = Task { [controller] in
+            await controller?.runCaptureTask(for: 704)
+        }
+        await fulfillment(of: [started], timeout: 2)
+        // Wait until switchCapture finishes transitioning .starting -> .active before dropping external ref.
+        while case .starting = controller?.captureState {
+            await Task.yield()
+        }
+        guard case .active(windowID: 704, _) = try XCTUnwrap(controller?.captureState) else {
+            return XCTFail("Expected controller to be active before view destruction.")
+        }
+
+        // Simulate SwiftUI destroying WindowCaptureSlideView: drop the external @StateObject reference and cancel the task.
+        controller = nil
+        task?.cancel()
+        await task?.value
+        task = nil
+
+        XCTAssertEqual(stopCount, 1, "Cancelling after dropping the external controller reference must still invoke stopCapture once.")
+        XCTAssertFalse(stopSawCancelledTask, "stopCapture teardown must run in an uncancelled task.")
+        XCTAssertNil(weakController, "Controller must deallocate cleanly after teardown completes.")
+    }
+
     func testValidTimestampGateAcceptsFirstFrameAndDropsFramesInsideInterval() {
         var gate = WindowCaptureFrameGate(frameRate: 30)
 
@@ -451,4 +853,82 @@ nonisolated private final class RateAwareCaptureOutput: NSObject, SCStreamOutput
     private var values: [Int] = []
     var rates: [Int] { lock.withLock { values } }
     func setFrameRate(_ frameRate: Int) { lock.withLock { values.append(frameRate) } }
+}
+
+@MainActor
+private final class PipelineTestPickerDriver: WindowCapturePickerPresenting {
+    private(set) var observer: (any SCContentSharingPickerObserver)?
+    private(set) var presentations = 0
+    private(set) var deactivations = 0
+    var didRemove: (() -> Void)?
+
+    func present(observer: any SCContentSharingPickerObserver) {
+        XCTAssertNil(self.observer, "Only one picker presentation can be registered at a time.")
+        self.observer = observer
+        presentations += 1
+    }
+
+    func remove(observer: any SCContentSharingPickerObserver) {
+        XCTAssertTrue(self.observer as AnyObject? === observer as AnyObject)
+        self.observer = nil
+        didRemove?()
+    }
+
+    func deactivate() {
+        deactivations += 1
+    }
+}
+
+@MainActor
+private final class FakeWindowCaptureStream: WindowCaptureStreamHandle {
+    var scStream: SCStream? { nil }
+    private let suspendStart: Bool
+    private let stopError: Error?
+    private let onStartEntered: (@MainActor () -> Void)?
+    private var startContinuation: CheckedContinuation<Void, Error>?
+    private(set) var capturedFanout: SharedCaptureOutput?
+    private(set) var stopCallCount = 0
+
+    init(suspendStart: Bool = false, stopError: Error? = nil, onStartEntered: (@MainActor () -> Void)? = nil) {
+        self.suspendStart = suspendStart
+        self.stopError = stopError
+        self.onStartEntered = onStartEntered
+    }
+
+    func addOutput(_ output: SharedCaptureOutput, sampleHandlerQueue: DispatchQueue) throws {
+        capturedFanout = output
+    }
+
+    func startCapture() async throws {
+        if suspendStart {
+            try await withCheckedThrowingContinuation { continuation in
+                startContinuation = continuation
+                onStartEntered?()
+            }
+        } else {
+            onStartEntered?()
+        }
+    }
+
+    func resumeStart(error: Error? = nil) {
+        guard let continuation = startContinuation else {
+            XCTFail("No startCapture call is suspended")
+            return
+        }
+        startContinuation = nil
+        if let error {
+            continuation.resume(throwing: error)
+        } else {
+            continuation.resume()
+        }
+    }
+
+    func stopCapture() async throws {
+        stopCallCount += 1
+        if let stopError {
+            throw stopError
+        }
+    }
+
+    func updateFrameRate(_ frameRate: Int) async throws {}
 }

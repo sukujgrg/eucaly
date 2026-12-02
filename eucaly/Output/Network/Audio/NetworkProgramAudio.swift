@@ -62,36 +62,54 @@ nonisolated final class NetworkAudioDistribution: @unchecked Sendable {
 
 @MainActor
 final class NetworkProgramAudio {
+    private nonisolated final class RunningSession {
+        let bus: ProgramAudioBus
+        var videoSource: PlayerProgramAudioSource?
+        var musicSource: PlayerProgramAudioSource?
+        weak var runtime: OutputMediaRuntime?
+        weak var session: PresentationSession?
+        var timer: Timer?
+        var timingActivity: NSObjectProtocol?
+        var receivesMusic = false
+        var reportedFailures: Set<UUID> = []
+
+        init(bus: ProgramAudioBus, timingActivity: NSObjectProtocol?) {
+            self.bus = bus
+            self.timingActivity = timingActivity
+        }
+    }
+
+    private nonisolated enum State {
+        case stopped
+        case running(RunningSession)
+    }
+
     var sourceFailed: ((String) -> Void)?
     private let distribution: NetworkAudioDistribution
     private let makeBus: (@escaping ProgramAudioBus.StemDelivery) -> ProgramAudioBus
-    private var bus: ProgramAudioBus?
-    private var videoSource: PlayerProgramAudioSource?
-    private var musicSource: PlayerProgramAudioSource?
-    private weak var runtime: OutputMediaRuntime?
-    private weak var session: PresentationSession?
-    private var timer: Timer?
-    private var timingActivity: NSObjectProtocol?
-    private var receivesMusic = false
-    private var reportedFailures: Set<UUID> = []
+    private var state: State = .stopped
     init(musicRoute: NetworkMusicRoute? = nil,
          makeBus: @escaping (@escaping ProgramAudioBus.StemDelivery) -> ProgramAudioBus = { ProgramAudioBus(deliverStems: $0) }) {
         distribution = NetworkAudioDistribution(musicRoute: musicRoute); self.makeBus = makeBus
     }
     #if DEBUG
-    var isVideoSourcePreparedForTests: Bool { videoSource?.isPrepared == true }
+    var isVideoSourcePreparedForTests: Bool {
+        if case .running(let running) = state { return running.videoSource?.isPrepared == true }
+        return false
+    }
     #endif
     func update(targets: [NetworkAudioDistribution.Target], music: UUID?, preparing: Bool, wantsVideo: Bool,
                 runtime: OutputMediaRuntime, session: PresentationSession?) {
-        self.runtime = wantsVideo ? runtime : nil
-        self.session = music != nil ? session : nil
-        receivesMusic = music.map { selected in targets.contains { $0.id == selected } } ?? false
         guard !targets.isEmpty || preparing else { stop(); return }
-        if bus == nil {
+        let running: RunningSession
+        switch state {
+        case .running(let existing):
+            running = existing
+        case .stopped:
             // This process owns the PCM clock; the separate helper's activity
             // cannot describe its deadlines. Keep the latency hint scoped to
             // live network audio. The output coordinator still owns sleep policy.
-            timingActivity = ProcessInfo.processInfo.beginActivity(
+            let timingActivity = ProcessInfo.processInfo.beginActivity(
                 options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
                 reason: "Producing live network output audio")
             let distribution = distribution
@@ -101,53 +119,85 @@ final class NetworkProgramAudio {
                     self?.reportFailure(id, reason: reason)
                 }
             }
-            self.bus = bus; bus.start(at: CMClockGetTime(CMClockGetHostTimeClock()))
-            timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+            bus.start(at: CMClockGetTime(CMClockGetHostTimeClock()))
+            let created = RunningSession(bus: bus, timingActivity: timingActivity)
+            created.timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated { self?.refresh() }
             }
+            state = .running(created)
+            running = created
         }
-        refresh()
+        running.runtime = wantsVideo ? runtime : nil
+        running.session = music != nil ? session : nil
+        running.receivesMusic = music.map { selected in targets.contains { $0.id == selected } } ?? false
+        refresh(running)
         let distribution = distribution
-        bus?.updateDelivery { distribution.configure(targets, music: music) }
+        running.bus.updateDelivery { distribution.configure(targets, music: music) }
     }
     private func refresh() {
-        guard let bus else { return }
-        if let player = runtime?.program {
-            if videoSource?.matches(player) != true {
-                videoSource?.stop(); videoSource = PlayerProgramAudioSource(player: player, mixer: bus, programGain: runtime?.programAudioGain)
+        guard case .running(let running) = state else { return }
+        refresh(running)
+    }
+    private func refresh(_ running: RunningSession) {
+        if let player = running.runtime?.program {
+            if running.videoSource?.matches(player) != true {
+                running.videoSource?.stop()
+                running.videoSource = PlayerProgramAudioSource(
+                    player: player,
+                    mixer: running.bus,
+                    programGain: running.runtime?.programAudioGain
+                )
             }
-            videoSource?.refresh()
-        } else { videoSource?.stop(); videoSource = nil }
-        if let player = session?.programBackgroundAudioPlayer {
-            if musicSource?.matches(player) != true {
-                musicSource?.stop(); musicSource = PlayerProgramAudioSource(player: player, mixer: bus, background: true, programGain: session?.backgroundAudioGain)
+            running.videoSource?.refresh()
+        } else {
+            running.videoSource?.stop()
+            running.videoSource = nil
+        }
+        if let player = running.session?.programBackgroundAudioPlayer {
+            if running.musicSource?.matches(player) != true {
+                running.musicSource?.stop()
+                running.musicSource = PlayerProgramAudioSource(
+                    player: player,
+                    mixer: running.bus,
+                    background: true,
+                    programGain: running.session?.backgroundAudioGain
+                )
             }
-            musicSource?.refresh()
-        } else { musicSource?.stop(); musicSource = nil }
-        for source in [videoSource, receivesMusic ? musicSource : nil].compactMap({ $0 }) {
+            running.musicSource?.refresh()
+        } else {
+            running.musicSource?.stop()
+            running.musicSource = nil
+        }
+        for source in [running.videoSource, running.receivesMusic ? running.musicSource : nil].compactMap({ $0 }) {
             if let reason = source.failureReason { reportFailure(source.sourceID, reason: reason) }
         }
     }
     private func reportFailure(_ id: UUID, reason: String) {
-        guard videoSource?.sourceID == id || (receivesMusic && musicSource?.sourceID == id),
-              reportedFailures.insert(id).inserted else { return }
+        guard case .running(let running) = state,
+              running.videoSource?.sourceID == id || (running.receivesMusic && running.musicSource?.sourceID == id),
+              running.reportedFailures.insert(id).inserted else { return }
         sourceFailed?(reason)
     }
     func stop() {
         distribution.configure([], music: nil)
-        timer?.invalidate(); timer = nil
-        videoSource?.stop(); musicSource?.stop(); videoSource = nil; musicSource = nil
-        receivesMusic = false; reportedFailures.removeAll()
-        bus?.stop(); bus = nil; runtime = nil; session = nil
-        if let timingActivity {
-            self.timingActivity = nil
+        guard case .running(let running) = state else { return }
+        state = .stopped
+        running.timer?.invalidate(); running.timer = nil
+        running.videoSource?.stop(); running.musicSource?.stop()
+        running.videoSource = nil; running.musicSource = nil
+        running.receivesMusic = false; running.reportedFailures.removeAll()
+        running.bus.stop(); running.runtime = nil; running.session = nil
+        if let timingActivity = running.timingActivity {
+            running.timingActivity = nil
             ProcessInfo.processInfo.endActivity(timingActivity)
         }
     }
     deinit {
-        timer?.invalidate(); bus?.stop()
-        if let timingActivity { ProcessInfo.processInfo.endActivity(timingActivity) }
-        let video = videoSource, music = musicSource
+        guard case .running(let running) = state else { return }
+        running.timer?.invalidate()
+        running.bus.stop()
+        if let timingActivity = running.timingActivity { ProcessInfo.processInfo.endActivity(timingActivity) }
+        let video = running.videoSource, music = running.musicSource
         DispatchQueue.main.async { video?.stop(); music?.stop() }
     }
 }

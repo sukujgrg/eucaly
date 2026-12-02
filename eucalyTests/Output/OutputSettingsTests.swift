@@ -1246,6 +1246,40 @@ final class OutputSettingsTests: XCTestCase {
         XCTAssertEqual(try button("Custom size", in: meaning).state, .off)
     }
 
+    func testFontChooserCancelClearsSessionWithoutClobberingForeignFontManagerTarget() throws {
+        let fixture = OutputSettingsFixture()
+        defer {
+            NSFontManager.shared.target = nil
+            NSFontPanel.shared.orderOut(nil)
+            fixture.close()
+        }
+        fixture.selectProfile(OutputProfile.audienceID)
+        let editor = try XCTUnwrap(fixture.profiles.profileEditor)
+        let originalTypography = fixture.store.audience.typography
+        XCTAssertNil(originalTypography.fontName)
+
+        try button("Choose Font…", in: editor.view).performClick(nil)
+        let manager = NSFontManager.shared
+        let chooserTarget = try XCTUnwrap(manager.target)
+        let chooserAction = try XCTUnwrap(manager.action)
+
+        // Reassign NSFontManager target to another surface before cancelling.
+        let otherTarget = NSObject()
+        manager.target = otherTarget
+
+        editor.finishEditing()
+        XCTAssertTrue(manager.target === otherTarget,
+            "Cancelling a superseded font chooser must not clobber NSFontManager.shared.target")
+
+        // Sending the chooser's font action later must be inert because cancel()
+        // cleared its active session and released the captured edit closure.
+        manager.target = chooserTarget
+        manager.setSelectedFont(NSFont.boldSystemFont(ofSize: 48), isMultiple: false)
+        NSApp.sendAction(chooserAction, to: chooserTarget, from: manager)
+        XCTAssertEqual(fixture.store.audience.typography, originalTypography,
+            "Cancelling after NSFontManager target handoff must still clear the chooser session")
+    }
+
     func testConflictingEnableStaysOffInlineWithoutInterruptingAudience() async throws {
         let fixture = OutputSettingsFixture(monitors: true)
         defer { fixture.close() }

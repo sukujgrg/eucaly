@@ -5,6 +5,22 @@ import Darwin
 /// A separate instance per destination. Only an explicit sender configuration
 /// loads the SDK. Control remains independent of render and submission work.
 final class NetworkHelperService: @unchecked Sendable {
+    private enum Lifecycle {
+        case unstarted
+        case awaitingAccepted
+        case preparing(peer: NetworkMachMessage)
+        case ready(peer: NetworkMachMessage)
+        case stopping(peer: NetworkMachMessage?)
+        case awaitingShutdownAccepted(peer: NetworkMachMessage)
+    }
+
+    @MainActor
+    private struct ComposedTextCache {
+        let request: NetworkTextRenderRequest
+        let frame: GPUFrameLease
+        let surface: IOSurface
+    }
+
     private let generation: UUID
     private let parentPID: Int32
     private let configuration: NetworkHelperConfiguration
@@ -12,15 +28,12 @@ final class NetworkHelperService: @unchecked Sendable {
     private let worker = DispatchQueue(label: "com.suku.eucaly.network.prototype-submission", qos: .userInitiated)
     private var control: NetworkMachMailbox?
     private var audio: NetworkMachMailbox?
-    private var peer: NetworkMachMessage?
+    private var lifecycle: Lifecycle = .unstarted
     private var busy = false
     private let audioInput = NetworkAudioInput()
     private var lastRevision: UInt64 = 0
     private var contentEpoch: UInt64 = 0
-    @MainActor private var composedText: NetworkTextRenderRequest?
-    @MainActor private var composedTextFrame: GPUFrameLease?
-    private var stopping = false
-    private var shutdownComplete = false
+    @MainActor private var composedTextCache: ComposedTextCache?
     private var terminalColour = OutputColour.black
     private var fault = ""
     private var sender: NetworkSubmissionWorker?
@@ -37,6 +50,7 @@ final class NetworkHelperService: @unchecked Sendable {
     }
 
     func start(parentPort: mach_port_t) throws {
+        lifecycle = .awaitingAccepted
         control = try NetworkMachMailbox(label: "com.suku.eucaly.network.helper-inbox", queue: queue) { [weak self] message in
             self?.receive(message)
         }
@@ -59,15 +73,43 @@ final class NetworkHelperService: @unchecked Sendable {
         defer { NetworkAudioTrace.record("control-end-\(packet.kind.rawValue)", sample: packet.audio?.sampleTime ?? 0, generation: generation) }
         #endif
         guard packet.version == NetworkHelperWire.version, packet.build == NetworkHelperWire.build else { _exit(65) }
-        if stopping {
-            if shutdownComplete, packet.kind == .shutdownAccepted, message.first == 0, message.second == 0 { _exit(0) }
+        switch lifecycle {
+        case .unstarted, .stopping:
             return
+        case .awaitingShutdownAccepted:
+            if packet.kind == .shutdownAccepted, message.first == 0, message.second == 0 { _exit(0) }
+            return
+        case .awaitingAccepted:
+            switch packet.kind {
+            case .accepted:
+                guard message.first != 0, message.second != 0 else { _exit(65) }
+                lifecycle = .preparing(peer: message)
+                prepare()
+            case .stop:
+                guard message.first == 0, message.second == 0 else { _exit(65) }
+                beginStop(peer: nil)
+            default:
+                _exit(65)
+            }
+            return
+        case .preparing(let peer):
+            guard packet.kind != .accepted,
+                  packet.kind == .media || (message.first == 0 && message.second == 0) else { _exit(65) }
+            if packet.kind == .stop {
+                beginStop(peer: peer)
+            } else {
+                fail("Control message received before helper was ready")
+            }
+            return
+        case .ready(let peer):
+            guard packet.kind != .accepted,
+                  packet.kind == .media || (message.first == 0 && message.second == 0) else { _exit(65) }
+            handleReadyMessage(message, peer: peer)
         }
-        if packet.kind == .accepted {
-            guard peer == nil, message.first != 0, message.second != 0 else { _exit(65) }
-            peer = message; prepare(); return
-        }
-        guard peer != nil, packet.kind == .media || (message.first == 0 && message.second == 0) else { _exit(65) }
+    }
+
+    private func handleReadyMessage(_ message: NetworkMachMessage, peer: NetworkMachMessage) {
+        let packet = message.packet
         switch packet.kind {
         case .route:
             guard packet.contentEpoch >= contentEpoch else { return }
@@ -108,7 +150,7 @@ final class NetworkHelperService: @unchecked Sendable {
             terminalColour = request.colour
             renderMedia(request, foreground: foreground, background: background)
         case .ping:
-            pong(packet.token)
+            pong(packet.token, to: peer)
         case .fault:
             #if DEBUG
             guard let value = packet.detail, ["stall", "crash", "sdk-stall", "sdk-crash", "audio-stall", "broken-pipe", "video-queue-delay-once"].contains(value) else {
@@ -116,36 +158,50 @@ final class NetworkHelperService: @unchecked Sendable {
             }
             if value == "broken-pipe" {
                 guard exerciseBrokenPipe() else { return }
-                pong(packet.token)
+                pong(packet.token, to: peer)
                 return
             }
             fault = value
             sender?.injectFault(value)
             if value == "stall" || value == "sdk-stall" || value == "audio-stall" { signal(SIGTERM, SIG_IGN) }
-            pong(packet.token)
+            pong(packet.token, to: peer)
             #else
             fail("Test faults are disabled")
             #endif
         case .stop:
-            #if DEBUG
-            NetworkAudioTrace.flush()
-            #endif
-            // A blocked submission/cleanup worker is contained by the parent's
-            // hard termination path, independently of this live control queue.
-            stopping = true; audioInput.close(); statusTimer?.cancel(); statusTimer = nil
-            if let sender {
-                sender.stop(colour: terminalColour) { [self] report in
-                    queue.async { [self] in
-                        endLiveActivity()
-                        shutdownComplete = true
-                        guard let peer, NetworkMachMailbox.send(.init(kind: .shutdownComplete, generation: generation,
-                            shutdown: report), to: peer.first) else { _exit(70) }
-                    }
-                }
-            }
-            else { endLiveActivity(); worker.async { _exit(0) } }
+            beginStop(peer: peer)
         default:
             fail("Unexpected control message")
+        }
+    }
+
+    private func beginStop(peer: NetworkMachMessage?) {
+        #if DEBUG
+        NetworkAudioTrace.flush()
+        #endif
+        // A blocked submission/cleanup worker is contained by the parent's
+        // hard termination path, independently of this live control queue.
+        lifecycle = .stopping(peer: peer)
+        audioInput.close(); statusTimer?.cancel(); statusTimer = nil
+        if let sender {
+            sender.stop(colour: terminalColour) { [self] report in
+                queue.async { [self] in
+                    guard case .stopping(let activePeer?) = lifecycle else { _exit(70) }
+                    endLiveActivity()
+                    lifecycle = .awaitingShutdownAccepted(peer: activePeer)
+                    guard NetworkMachMailbox.send(.init(kind: .shutdownComplete, generation: generation,
+                        shutdown: report), to: activePeer.first) else { _exit(70) }
+                }
+            }
+        } else {
+            endLiveActivity()
+            worker.async { [self] in
+                #if DEBUG
+                probe?.close()
+                probe = nil
+                #endif
+                _exit(0)
+            }
         }
     }
 
@@ -205,19 +261,19 @@ final class NetworkHelperService: @unchecked Sendable {
         default: break
         }
         switch configuration.purpose {
-        case .renderOnly, .renderYUV: ready(nil)
+        case .renderOnly, .renderYUV: completePreparation(status: nil)
         case .sender:
             let sender = NetworkSubmissionWorker(); self.sender = sender
             sender.start(name: configuration.sourceName, technology: configuration.technology, generation: self.generation) { [self] status, error in
                 queue.async { [self] in
-                    guard !stopping else { return }
+                    guard case .preparing(let peer) = lifecycle else { return }
                     guard let status else { fail(error ?? "\(configuration.technology.title) startup failed"); return }
-                    if let peer { audioInput.install(sender, peer: peer) }
-                    ready(status)
+                    audioInput.install(sender, peer: peer)
+                    completePreparation(status: status)
                     let timer = DispatchSource.makeTimerSource(queue: queue)
                     timer.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(250))
                     timer.setEventHandler { [weak self] in
-                        guard let self, let peer = self.peer else { return }
+                        guard let self, case .ready(let peer) = self.lifecycle else { return }
                         if !NetworkMachMailbox.send(.init(kind: .status, generation: self.generation, status: sender.status()), to: peer.first) {
                             self.fail("Output status queue unavailable")
                         }
@@ -231,12 +287,18 @@ final class NetworkHelperService: @unchecked Sendable {
                 do {
                     let runtime = try NetworkHelperRuntime(technology: configuration.technology)
                     guard runtime.createProbe(source: configuration.sourceName, audioOnly: configuration.purpose == .audioProbe) else {
+                        runtime.close()
                         throw NetworkHelperError.message("Loopback receiver could not start")
                     }
                     probe = runtime
                     let status = NetworkHelperStatus(runtimeVersion: runtime.version, sourceName: configuration.sourceName)
-                    queue.async { [self] in ready(status) }
-                } catch { queue.async { [self] in fail(error.localizedDescription) } }
+                    queue.async { [self] in completePreparation(status: status) }
+                } catch {
+                    queue.async { [self] in
+                        guard case .preparing = lifecycle else { return }
+                        fail(error.localizedDescription)
+                    }
+                }
             }
             #else
             fail("Test receiver is disabled")
@@ -253,8 +315,10 @@ final class NetworkHelperService: @unchecked Sendable {
     deinit {
         if let liveActivity { ProcessInfo.processInfo.endActivity(liveActivity) }
     }
-    private func ready(_ status: NetworkHelperStatus?) {
-        guard let peer, NetworkMachMailbox.send(.init(kind: .ready, generation: generation, status: status), to: peer.first) else { _exit(70) }
+    private func completePreparation(status: NetworkHelperStatus?) {
+        guard case .preparing(let peer) = lifecycle else { return }
+        lifecycle = .ready(peer: peer)
+        guard NetworkMachMailbox.send(.init(kind: .ready, generation: generation, status: status), to: peer.first) else { _exit(70) }
     }
 
     private func render(_ request: NetworkTextRenderRequest, fault: String) {
@@ -293,8 +357,9 @@ final class NetworkHelperService: @unchecked Sendable {
         if let text = request.text {
             DispatchQueue.main.async { [self] in
                 do {
-                    if composedText?.text == text.text, composedText?.profile == text.profile, let frame = composedTextFrame, let surface = frame.surface {
-                        composite(request, foreground: surface, background: background, textFrame: frame)
+                    if let cache = composedTextCache,
+                       cache.request.text == text.text, cache.request.profile == text.profile {
+                        composite(request, foreground: cache.surface, background: background, textFrame: cache.frame)
                         return
                     }
                     // Text is an immutable cached layer, separate from the four
@@ -303,7 +368,7 @@ final class NetworkHelperService: @unchecked Sendable {
                     try renderer?.render(text) { [self] frame, error in
                         DispatchQueue.main.async { [self] in
                             if let frame, let surface = frame.surface, error == nil {
-                                composedText = text; composedTextFrame = frame
+                                composedTextCache = ComposedTextCache(request: text, frame: frame, surface: surface)
                                 composite(request, foreground: surface, background: background, textFrame: frame)
                             } else { queue.async { [self] in complete(nil, revision: request.revision, error: error ?? "Text rendering failed", epoch: request.contentEpoch) } }
                         }
@@ -330,17 +395,17 @@ final class NetworkHelperService: @unchecked Sendable {
 
     private func complete(_ frame: GPUFrameLease?, revision: UInt64, error: String?, producedAt: UInt64 = 0, epoch: UInt64 = 0,
                           probeStatus: NetworkHelperStatus? = nil) {
-        guard !stopping else { return }
+        guard case .ready(let peer) = lifecycle else { return }
         if sender != nil, epoch != contentEpoch {
             // Old-owner GPU success and failure have the same disposition:
             // release the input lease and let the new owner's work proceed.
             busy = false
-            if let peer, !NetworkMachMailbox.send(.init(kind: .rendered, generation: generation, revision: revision), to: peer.second) {
+            if !NetworkMachMailbox.send(.init(kind: .rendered, generation: generation, revision: revision), to: peer.second) {
                 fail("Frame acknowledgement queue unavailable")
             }
             return
         }
-        guard error == nil, let frame, frame.isValid, let peer else {
+        guard error == nil, let frame, frame.isValid else {
             fail(error ?? "Invalid rendered surface"); return
         }
         if producedAt > 0 { frame.producedAtNanoseconds = producedAt }
@@ -377,7 +442,10 @@ final class NetworkHelperService: @unchecked Sendable {
     #if DEBUG
     private func receiveAudioProbe(revision: UInt64) {
         worker.async { [self] in
-            guard let probe else { return }
+            guard let probe else {
+                queue.async { [self] in fail("Loopback receiver unavailable") }
+                return
+            }
             let started = DispatchTime.now().uptimeNanoseconds
             var attempts = 0, pending = 0
             var termination = "attempt-limit"
@@ -389,8 +457,9 @@ final class NetworkHelperService: @unchecked Sendable {
                         frames: observation.samples, sampleRate: Double(observation.sampleRate),
                         leftRMS: observation.leftRMS, rightRMS: observation.rightRMS)
                     queue.async { [self] in
+                        guard case .ready(let peer) = lifecycle else { return }
                         busy = false
-                        guard let peer, NetworkMachMailbox.send(.init(kind: .audioFrame, generation: generation, revision: revision,
+                        guard NetworkMachMailbox.send(.init(kind: .audioFrame, generation: generation, revision: revision,
                             observation: observation), to: peer.second) else { fail("Audio probe handoff failed"); return }
                     }
                     return
@@ -445,17 +514,26 @@ final class NetworkHelperService: @unchecked Sendable {
     #endif
 
     private func acknowledgeRoute(_ epoch: UInt64) {
-        guard !stopping, contentEpoch == epoch else { return }
-        guard let peer, NetworkMachMailbox.send(.init(kind: .routeAccepted, generation: generation,
+        guard case .ready(let peer) = lifecycle, contentEpoch == epoch else { return }
+        guard NetworkMachMailbox.send(.init(kind: .routeAccepted, generation: generation,
             contentEpoch: epoch), to: peer.first) else { fail("Ownership acknowledgement failed"); return }
     }
 
-    private func pong(_ token: UUID?) {
-        guard let peer, let token else { return }
+    private func pong(_ token: UUID?, to peer: NetworkMachMessage) {
+        guard let token else { return }
         if !NetworkMachMailbox.send(.init(kind: .pong, generation: generation, token: token), to: peer.first) { _exit(70) }
     }
     private func fail(_ detail: String) {
-        guard !stopping else { return }
+        let peer: NetworkMachMessage?
+        switch lifecycle {
+        case .preparing(let active), .ready(let active):
+            peer = active
+        case .unstarted, .awaitingAccepted:
+            peer = nil
+        case .stopping, .awaitingShutdownAccepted:
+            return
+        }
+        lifecycle = .stopping(peer: peer)
         if let peer { _ = NetworkMachMailbox.send(.init(kind: .failure, generation: generation, detail: detail), to: peer.first) }
         endLiveActivity()
         _exit(70)

@@ -1,5 +1,6 @@
 import XCTest
 import AppKit
+import Darwin
 @testable import eucaly
 
 @MainActor
@@ -66,6 +67,123 @@ final class OMTOutputTests: XCTestCase {
         await router.shutdown()
     }
 
+    func testHelperProbeRejectsEarlyRenderDuringAsyncPreparation() async throws {
+        let senderID = UUID()
+        let senderReady = expectation(description: "OMT sender ready")
+        let sender = NetworkHelperSupervisor { event in
+            switch event {
+            case .ready(let id): if id == senderID { senderReady.fulfill() }
+            case .failed(_, let reason): XCTFail("OMT sender failed: \(reason)")
+            default: break
+            }
+        }
+        defer { sender.stop() }
+        sender.start(generation: senderID, configuration: .init(purpose: .sender, sourceName: "eucaly probe-gate \(senderID)", technology: .omt))
+        await fulfillment(of: [senderReady], timeout: 7)
+        let endpoint = try await OMTLoopbackEndpoint.address(for: sender, generation: senderID)
+
+        let probeID = UUID()
+        let log = OMTRawProbeEventLog()
+        let control = try NetworkMachMailbox(label: "eucaly.tests.omt-probe-control") { message in
+            log.recordControl(message, generation: probeID)
+        }
+        let frames = try NetworkMachMailbox(label: "eucaly.tests.omt-probe-frames") { message in
+            log.recordFrame(message, generation: probeID)
+        }
+        let storage = FileManager.default.temporaryDirectory
+            .appendingPathComponent("com.suku.eucaly.omt.probe-test.\(probeID.uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: storage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let process = Process(), input = Pipe()
+        process.executableURL = NetworkHelperSupervisor.bundledExecutable
+        process.standardInput = input
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        var environment = ProcessInfo.processInfo.environment
+        environment.removeValue(forKey: "OMT_STORAGE_PATH")
+        environment["EUCALY_OMT_STORAGE_PATH"] = storage.path
+        process.environment = environment
+        process.terminationHandler = { _ in log.markExited() }
+        defer {
+            if process.isRunning {
+                _ = Darwin.kill(process.processIdentifier, SIGKILL)
+                process.waitUntilExit()
+            }
+            control.close()
+            frames.close()
+            try? FileManager.default.removeItem(at: storage)
+        }
+
+        let configuration = NetworkHelperConfiguration(purpose: .loopbackProbe, sourceName: endpoint, technology: .omt)
+        let slot = eucaly_mach_inherit_begin(control.port)
+        XCTAssertGreaterThanOrEqual(slot, 0)
+        guard slot >= 0 else { return }
+        let data: Data
+        var restoredPorts = false
+        do {
+            defer { restoredPorts = eucaly_mach_inherit_end() == KERN_SUCCESS }
+            data = try NetworkHelperWire.encode(NetworkHelperBootstrap(
+                portIndex: slot, generation: probeID,
+                version: NetworkHelperWire.version, build: NetworkHelperWire.build,
+                parentPID: getpid(), configuration: configuration))
+            try process.run()
+        }
+        XCTAssertTrue(restoredPorts)
+        try input.fileHandleForWriting.write(contentsOf: data)
+        try input.fileHandleForWriting.close()
+
+        let helloDeadline = ProcessInfo.processInfo.systemUptime + 5
+        while log.hello == nil && !log.exited && ProcessInfo.processInfo.systemUptime < helloDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let hello = try XCTUnwrap(log.hello, "Probe helper must send .hello")
+        XCTAssertEqual(hello.senderPID, process.processIdentifier)
+
+        var profile = try XCTUnwrap(OutputProfile.builtIns.first { $0.kind == .audience })
+        profile.usesLegacySizing = false
+        profile.background.colour = .chromaGreen
+        let renderRequest = NetworkTextRenderRequest(
+            generation: probeID, revision: 1,
+            text: .init(kind: .lyrics, components: [.init(role: .primary, text: "Probe")]),
+            profile: profile, transparent: true)
+
+        // Bug #16: send .accepted and .render back-to-back while probe creation runs asynchronously in .preparing(peer:).
+        XCTAssertTrue(NetworkMachMailbox.send(
+            .init(kind: .accepted, generation: probeID),
+            to: hello.first, first: control.port, second: frames.port))
+        XCTAssertTrue(NetworkMachMailbox.send(
+            .init(kind: .render, generation: probeID, revision: 1, request: renderRequest),
+            to: hello.first))
+
+        let eventDeadline = ProcessInfo.processInfo.systemUptime + 5
+        while !log.ready && !log.frame && log.failure == nil && !log.exited
+                && ProcessInfo.processInfo.systemUptime < eventDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        if log.exited && log.failure == nil && !log.ready && !log.frame {
+            let drainDeadline = ProcessInfo.processInfo.systemUptime + 0.3
+            while log.failure == nil && !log.ready && !log.frame
+                    && ProcessInfo.processInfo.systemUptime < drainDeadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        if log.failure != nil && !log.exited {
+            let exitDeadline = ProcessInfo.processInfo.systemUptime + 2
+            while !log.exited && ProcessInfo.processInfo.systemUptime < exitDeadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+
+        XCTAssertFalse(log.ready, "Probe helper must reject .render arriving during .preparing before .ready")
+        XCTAssertFalse(log.frame, "Probe helper must not emit a probe frame for early .render")
+        XCTAssertNotNil(log.failure, "Probe helper must report failure when .render arrives before .ready")
+        XCTAssertTrue(log.exited, "Probe helper must exit after rejecting early .render")
+        if log.exited {
+            XCTAssertEqual(process.terminationReason, .exit)
+            XCTAssertEqual(process.terminationStatus, 70)
+        }
+        await sender.stopAndWait()
+    }
+
     private func until(_ condition: () -> Bool) async throws {
         let deadline = ProcessInfo.processInfo.systemUptime + 3
         while !condition(), ProcessInfo.processInfo.systemUptime < deadline { try await Task.sleep(for: .milliseconds(15)) }
@@ -107,4 +225,40 @@ nonisolated private final class OMTRecordingSender: NetworkSenderDriving, @unche
     func stop() { lock.withLock { stopCount += 1 } }
     func stopAndWait() async { event(.exited(generation)) }
     func fail() { event(.failed(generation, "Injected OMT source failure")) }
+}
+
+nonisolated private final class OMTRawProbeEventLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var helloMessage: NetworkMachMessage?
+    private var sawReady = false
+    private var sawFrame = false
+    private var failureDetail: String?
+    private var didExit = false
+
+    var hello: NetworkMachMessage? { lock.withLock { helloMessage } }
+    var ready: Bool { lock.withLock { sawReady } }
+    var frame: Bool { lock.withLock { sawFrame } }
+    var failure: String? { lock.withLock { failureDetail } }
+    var exited: Bool { lock.withLock { didExit } }
+
+    func recordControl(_ message: NetworkMachMessage, generation: UUID) {
+        guard message.packet.generation == generation else { return }
+        lock.withLock {
+            switch message.packet.kind {
+            case .hello: if helloMessage == nil { helloMessage = message }
+            case .ready: sawReady = true
+            case .failure: failureDetail = message.packet.detail ?? "failure"
+            default: break
+            }
+        }
+    }
+
+    func recordFrame(_ message: NetworkMachMessage, generation: UUID) {
+        guard message.packet.generation == generation else { return }
+        lock.withLock {
+            if message.packet.kind == .frame { sawFrame = true }
+        }
+    }
+
+    func markExited() { lock.withLock { didExit = true } }
 }

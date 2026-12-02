@@ -24,8 +24,20 @@ final class OutputDestinationEditor: NSViewController, NSTextFieldDelegate {
     var onEditProfile: (UUID) -> Void = { _ in }
     private struct MonitorEntry: Equatable { let target: ProjectionMonitorTarget?; let title: String; let enabled: Bool }
     private struct ProfileEntry: Equatable { let id: UUID; let title: String }
+    private enum ValidationProblem: Equatable {
+        case invalidName
+        case message(String)
+
+        var text: String {
+            switch self {
+            case .invalidName: return "Use a short, non-empty output name on one line."
+            case .message(let text): return text
+            }
+        }
+    }
     private var monitors: [MonitorEntry] = []
     private var profiles: [ProfileEntry] = []
+    private var validationProblem: ValidationProblem?
     private var confidenceActions: NSStackView?
     private(set) var networkEditor: NetworkOutputSettingsEditor?
 
@@ -76,11 +88,21 @@ final class OutputDestinationEditor: NSViewController, NSTextFieldDelegate {
     }
     @objc private func moveWorkspace(_ sender: Any?) {
         guard let session = coordinator.preferredLocalSession else { return }
-        validationLabel.stringValue = coordinator.moveOutput(destinationID, to: session)
-            ? "" : session.projectionDisplayIssue ?? "Unable to move output."
+        setValidationMessage(coordinator.moveOutput(destinationID, to: session)
+            ? nil : session.projectionDisplayIssue ?? "Unable to move output.")
         render()
     }
-    private static let invalidNameMessage = "Use a short, non-empty output name on one line."
+    private func setValidationMessage(_ message: String?) {
+        if let message, !message.isEmpty {
+            validationProblem = .message(message)
+        } else {
+            validationProblem = nil
+        }
+    }
+    private func applyValidationProblem() {
+        validationLabel.stringValue = validationProblem?.text ?? ""
+        validationLabel.isHidden = validationProblem == nil
+    }
     func render() {
         guard isViewLoaded, let destination, let profile = store.profile(destination.profileID) else { return }
         let target = destination.networkSettings.map { (destination.networkTechnology?.title ?? "Network") + " source: " + $0.sourceName }
@@ -107,9 +129,9 @@ final class OutputDestinationEditor: NSViewController, NSTextFieldDelegate {
             nameField.stringValue = destination.name
             // Restored saved names are valid again; do not keep a stale name error
             // across profile/monitor edits.
-            if validationLabel.stringValue == Self.invalidNameMessage { validationLabel.stringValue = "" }
+            if validationProblem == .invalidName { validationProblem = nil }
         }
-        validationLabel.isHidden = validationLabel.stringValue.isEmpty
+        applyValidationProblem()
         enabledButton.state = destination.enabled ? .on : .off
         var offered = store.reusableAppearanceChoices(for: destinationID)
         if !offered.contains(where: { $0.id == profile.id }) {
@@ -176,18 +198,18 @@ final class OutputDestinationEditor: NSViewController, NSTextFieldDelegate {
         guard notification.object as? NSTextField === nameField, let destination else { return }
         let name = nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, name.utf8.count <= 160, !name.contains(where: \.isNewline) else {
-            validationLabel.stringValue = Self.invalidNameMessage
-            validationLabel.isHidden = false
+            validationProblem = .invalidName
+            applyValidationProblem()
             nameField.stringValue = destination.name; return
         }
-        validationLabel.stringValue = ""
-        validationLabel.isHidden = true
+        validationProblem = nil
+        applyValidationProblem()
         store.edit { document in
             if let index = document.destinations.firstIndex(where: { $0.id == destinationID }) { document.destinations[index].name = name }
         }
     }
     @objc private func enabledChanged(_ sender: NSButton) {
-        validationLabel.stringValue = store.setEnabled(sender.state == .on, for: destinationID) ?? ""
+        setValidationMessage(store.setEnabled(sender.state == .on, for: destinationID))
         render()
     }
     @objc private func profileChanged(_ sender: Any?) {
@@ -202,8 +224,11 @@ final class OutputDestinationEditor: NSViewController, NSTextFieldDelegate {
     }
     @objc private func monitorChanged(_ sender: Any?) {
         let target = monitorPicker.selectedItem?.representedObject as? ProjectionMonitorTarget
-        if !coordinator.assignMonitor(target, to: destinationID) { validationLabel.stringValue = coordinator.issue ?? "Close this output before changing its monitor." }
-        else { validationLabel.stringValue = "" }
+        if !coordinator.assignMonitor(target, to: destinationID) {
+            setValidationMessage(coordinator.issue ?? "Close this output before changing its monitor.")
+        } else {
+            validationProblem = nil
+        }
         render()
     }
     @objc private func identifyMonitor(_ sender: Any?) { if let target = destination?.monitor { coordinator.displays.identify(target) } }

@@ -4,18 +4,33 @@ import IOSurface
 /// No player or filesystem access in the helper. Two read-only shared surfaces
 /// are sampled into a fixed output pool, with at most one command in flight.
 final class OffscreenMediaRenderer: @unchecked Sendable {
+    private enum OutputMode {
+        case pooledBGRA(SurfacePool)
+        case unpooledBGRA
+        case pooledPacked(VideoBufferPool)
+        case unpooledPacked
+
+        var isPacked: Bool {
+            switch self {
+            case .pooledPacked, .unpooledPacked: true
+            case .pooledBGRA, .unpooledBGRA: false
+            }
+        }
+    }
     private let device: MTLDevice
     private let queue: MTLCommandQueue
     private let pipeline: MTLComputePipelineState
     private let empty: MTLTexture
-    private let pool: SurfacePool?
-    private let videoPool: VideoBufferPool?
-    private let packedVideo: Bool
+    private let outputMode: OutputMode
     init(pooled: Bool = true, packedVideo: Bool = true) throws {
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else { throw NetworkHelperWire.Failure.unavailable }
-        self.device = device; self.queue = queue; self.packedVideo = packedVideo
-        pool = pooled && !packedVideo ? try SurfacePool() : nil
-        videoPool = pooled && packedVideo ? try VideoBufferPool(device: device) : nil
+        self.device = device; self.queue = queue
+        switch (packedVideo, pooled) {
+        case (true, true): outputMode = .pooledPacked(try VideoBufferPool(device: device))
+        case (true, false): outputMode = .unpooledPacked
+        case (false, true): outputMode = .pooledBGRA(try SurfacePool())
+        case (false, false): outputMode = .unpooledBGRA
+        }
         let library = try device.makeLibrary(source: """
         #include <metal_stdlib>
         using namespace metal;
@@ -108,7 +123,7 @@ final class OffscreenMediaRenderer: @unchecked Sendable {
             }
         }
         """, options: nil)
-        guard let function = library.makeFunction(name: packedVideo ? "compositeYUV" : "compositeBGRA") else { throw NetworkHelperWire.Failure.unavailable }
+        guard let function = library.makeFunction(name: outputMode.isPacked ? "compositeYUV" : "compositeBGRA") else { throw NetworkHelperWire.Failure.unavailable }
         pipeline = try device.makeComputePipelineState(function: function)
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 1, height: 1, mipmapped: false)
         descriptor.storageMode = .shared; descriptor.usage = .shaderRead
@@ -128,16 +143,26 @@ final class OffscreenMediaRenderer: @unchecked Sendable {
         guard let result = device.makeTexture(descriptor: descriptor, iosurface: surface, plane: plane) else { throw NetworkHelperWire.Failure.invalidSurface }
         return result
     }
+    private func acquireOutputFrame(format: NetworkVideoPixelFormat) throws -> GPUFrameLease {
+        switch outputMode {
+        case .pooledPacked(let pool):
+            guard let frame = pool.acquire(format: format) else { throw NetworkHelperWire.Failure.unavailable }
+            return frame
+        case .unpooledPacked:
+            return GPUFrameLease(try VideoBufferPool.makeBuffer(device: device), format: format)
+        case .pooledBGRA(let pool):
+            guard let frame = pool.acquire() else { throw NetworkHelperWire.Failure.unavailable }
+            return frame
+        case .unpooledBGRA:
+            return GPUFrameLease(try SurfacePool.makeSurface())
+        }
+    }
     func render(_ request: NetworkMediaRenderRequest, foreground: IOSurface?, background: IOSurface?,
                 completion: @escaping @Sendable (GPUFrameLease?, String?) -> Void) throws {
+        guard request.isValid else { throw NetworkHelperWire.Failure.unavailable }
         let format: NetworkVideoPixelFormat = request.hasOpaqueCanvas(foreground: foreground, background: background) ? .uyvy : .uyva
-        let frame: GPUFrameLease?
-        if packedVideo {
-            frame = try videoPool?.acquire(format: format) ?? (videoPool == nil ? GPUFrameLease(VideoBufferPool.makeBuffer(device: device), format: format) : nil)
-        } else {
-            frame = try pool?.acquire() ?? (pool == nil ? GPUFrameLease(SurfacePool.makeSurface()) : nil)
-        }
-        guard request.isValid, let frame, let command = queue.makeCommandBuffer(),
+        let frame = try acquireOutputFrame(format: format)
+        guard let command = queue.makeCommandBuffer(),
               let encoder = command.makeComputeCommandEncoder() else { throw NetworkHelperWire.Failure.unavailable }
         let fg = try texture(foreground, input: request.foregroundInput), bg = try texture(background, input: request.backgroundInput)
         let uniforms: [Float] = [Float(request.colour.red), Float(request.colour.green), Float(request.colour.blue), Float(request.colour.alpha),
@@ -150,15 +175,16 @@ final class OffscreenMediaRenderer: @unchecked Sendable {
         encoder.setTexture(fg, index: 0); encoder.setTexture(bg, index: 1)
         encoder.setTexture(try texture(foreground, input: request.foregroundInput, plane: 1), index: 3)
         encoder.setTexture(try texture(background, input: request.backgroundInput, plane: 1), index: 4)
-        if packedVideo {
-            encoder.setBuffer(frame.buffer, offset: 0, index: 1)
-            var alpha: UInt32 = format == .uyva ? 1 : 0
+        switch frame.storage {
+        case .packedBuffer(let buffer, let packedFormat):
+            encoder.setBuffer(buffer, offset: 0, index: 1)
+            var alpha: UInt32 = packedFormat == .uyva ? 1 : 0
             encoder.setBytes(&alpha, length: MemoryLayout<UInt32>.size, index: 2)
-        } else {
-            encoder.setTexture(try texture(frame.surface, usage: .shaderWrite), index: 2)
+        case .surface(let surface):
+            encoder.setTexture(try texture(surface, usage: .shaderWrite), index: 2)
         }
         uniforms.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 0) }
-        encoder.dispatchThreads(.init(width: packedVideo ? 960 : 1920, height: 1080, depth: 1), threadsPerThreadgroup: .init(width: 16, height: 16, depth: 1))
+        encoder.dispatchThreads(.init(width: outputMode.isPacked ? 960 : 1920, height: 1080, depth: 1), threadsPerThreadgroup: .init(width: 16, height: 16, depth: 1))
         encoder.endEncoding()
         command.addCompletedHandler { command in
             frame.gpuMilliseconds = max(0, command.gpuEndTime - command.gpuStartTime) * 1000

@@ -4,17 +4,31 @@ import CryptoKit
 
 @MainActor
 final class OutputProfileStore: ObservableObject {
+    enum Mode: Equatable {
+        case editable
+        case recovery(originalData: Data, notice: String)
+    }
+
     static let key = "outputProfilesV1"
     private static let defaultsRevisionKey = "outputProfileDefaultsRevision"
     private static let currentDefaultsRevision = 3
     @Published private(set) var document: OutputProfileDocument
-    @Published private(set) var recoveryNotice: String?
+    @Published private(set) var mode: Mode = .editable
     let backgroundPreferences: WorkspaceBackgroundPreferences
     private let defaults: UserDefaults?
     private var observers: [UUID: () -> Void] = [:]
     private let persistence: OutputProfilePersistence?
     private var quickControlsGenerations: [UUID: UInt64] = [:]
-    private var recoveryOriginalData: Data?
+
+    var isEditable: Bool {
+        if case .editable = mode { return true }
+        return false
+    }
+
+    var recoveryNotice: String? {
+        if case .recovery(_, let notice) = mode { return notice }
+        return nil
+    }
 
     var reusableProfiles: [OutputProfile] { document.profiles.filter(\.isReusable) }
 
@@ -179,8 +193,10 @@ final class OutputProfileStore: ObservableObject {
             } catch {
                 document = OutputLegacyMigration.recover(data, fallback: fallback)
                 document.restoreBuiltInProfileNames()
-                recoveryOriginalData = data
-                recoveryNotice = "Saved output settings could not be read completely. The original data is retained; choose Recover Settings to save readable settings with all outputs disabled."
+                mode = .recovery(
+                    originalData: data,
+                    notice: "Saved output settings could not be read completely. The original data is retained; choose Recover Settings to save readable settings with all outputs disabled."
+                )
             }
         } else {
             document = fallback
@@ -265,16 +281,19 @@ final class OutputProfileStore: ObservableObject {
     /// - Parameter seedProfileTargetsForNewDestinations: Add Output seeds a missing
     ///   Profile Target. Undo Remove must pass `false` so restoring a row cannot
     ///   invent a target when the operator left None or chose another output.
+    @discardableResult
     func edit(
         seedProfileTargetsForNewDestinations seedNewTargets: Bool = true,
         _ action: (inout OutputProfileDocument) -> Void
-    ) {
+    ) -> Bool {
+        guard isEditable else { return false }
         var next = document; action(&next)
         next.restoreBuiltInProfileNames()
         sanitizeProfileTargets(&next)
         if seedNewTargets { seedProfileTargetsForNewDestinations(from: document, into: &next) }
         if !next.destinations.contains(where: { $0.id == next.backgroundAudioDestinationID && $0.isNetworkDestination }) { next.backgroundAudioDestinationID = nil }
-        guard next.isValid, next != document else { return }
+        guard next.isValid else { return false }
+        guard next != document else { return true }
         bumpQuickControlsGenerations(from: document, to: next)
         let outputChanged = next.destinations != document.destinations || next.profiles != document.profiles
             || next.backgroundAudioDestinationID != document.backgroundAudioDestinationID
@@ -283,6 +302,7 @@ final class OutputProfileStore: ObservableObject {
         persist()
         // Profile Target selection is an editing preference, never a lifecycle event.
         if outputChanged { for action in Array(observers.values) { action() } }
+        return true
     }
 
     private func sanitizeProfileTargets(_ document: inout OutputProfileDocument) {
@@ -320,7 +340,7 @@ final class OutputProfileStore: ObservableObject {
         quickControlsGenerations = quickControlsGenerations.filter { surviving.contains($0.key) }
     }
     private func mirrorAudiencePreferences() {
-        guard let defaults, recoveryNotice == nil else { return }
+        guard let defaults, isEditable else { return }
         let profile = audience
         defaults.set(profile.layout, forKey: "presentationLyricsLayout")
         defaults.set(profile.alignment, forKey: "presentationTextAlignment")
@@ -336,18 +356,27 @@ final class OutputProfileStore: ObservableObject {
         }
     }
     func recover() {
-        guard recoveryNotice != nil else { return }
+        guard case .recovery(let original, _) = mode else { return }
         guard document.isValid else {
-            recoveryNotice = "The recovered settings still contain unsupported values. The original saved output settings are retained."
+            mode = .recovery(
+                originalData: original,
+                notice: "The recovered settings still contain unsupported values. The original saved output settings are retained."
+            )
             return
         }
-        guard let original = recoveryOriginalData, original.count <= OutputLegacyMigration.maximumDocumentBytes else {
-            recoveryNotice = "Saved output settings exceed the recovery size limit. The original data is retained."
+        guard original.count <= OutputLegacyMigration.maximumDocumentBytes else {
+            mode = .recovery(
+                originalData: original,
+                notice: "Saved output settings exceed the recovery size limit. The original data is retained."
+            )
             return
         }
         if let defaults {
             guard persistence?.load(documentKey: Self.key) == original else {
-                recoveryNotice = "Saved output settings changed while recovery was open. The current saved settings have been retained."
+                mode = .recovery(
+                    originalData: original,
+                    notice: "Saved output settings changed while recovery was open. The current saved settings have been retained."
+                )
                 return
             }
             let canonicalKey = "outputProfilesRecoveryBackup"
@@ -360,11 +389,15 @@ final class OutputProfileStore: ObservableObject {
             }
             if defaults.object(forKey: backupKey) == nil { defaults.set(original, forKey: backupKey) }
             guard defaults.data(forKey: backupKey) == original else {
-                recoveryNotice = "A recovery backup could not be verified. The original saved output settings have not been replaced."
+                mode = .recovery(
+                    originalData: original,
+                    notice: "A recovery backup could not be verified. The original saved output settings have not been replaced."
+                )
                 return
             }
         }
-        recoveryNotice = nil; recoveryOriginalData = nil; persist()
+        mode = .editable
+        persist()
     }
     func clearBackgrounds() {
         edit { doc in
@@ -376,8 +409,8 @@ final class OutputProfileStore: ObservableObject {
     }
     private func persist(allowsLegacyGlobalVisual: Bool = false) {
         backgroundPreferences.prepare(document: document, allowsLegacyGlobalVisual: allowsLegacyGlobalVisual,
-                                      access: recoveryNotice == nil ? .editable : .recoveryPreview)
-        guard recoveryNotice == nil else { return }
+                                      access: isEditable ? .editable : .recoveryPreview)
+        guard isEditable else { return }
         persistence?.save(document, documentKey: Self.key, revisionKey: Self.defaultsRevisionKey,
                           defaultsRevision: Self.currentDefaultsRevision)
     }

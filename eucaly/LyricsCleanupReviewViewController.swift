@@ -2,6 +2,14 @@ import AppKit
 
 @MainActor
 final class LyricsCleanupReviewViewController: NSViewController, NSTextViewDelegate, NSSplitViewDelegate {
+    struct ReviewViewState: Equatable {
+        let isBusy: Bool
+        let isStale: Bool
+        let hasResult: Bool
+        let hasManualEdits: Bool
+        let canApply: Bool
+    }
+
     var onCancel: (() -> Void)?
     var onApply: (() -> Void)?
     var onOptionsChanged: ((LyricsCleanupOptions) -> Void)?
@@ -319,22 +327,36 @@ final class LyricsCleanupReviewViewController: NSViewController, NSTextViewDeleg
         let messages = summaries + result.notes
         summaryTextView.string = messages.joined(separator: "\n")
         notesDisclosureButton.title = messages.isEmpty ? "Changes and notes" : "Changes and notes (\(messages.count))"
+        if messages.isEmpty, areNotesExpanded {
+            areNotesExpanded = false
+            setDisclosure(notesDisclosureButton, expanded: false, content: summaryScroll)
+        }
         notesDisclosureButton.isEnabled = !messages.isEmpty
         setStatus(result.hasChanges
             ? "Cleanup preview. Review and edit the proposed lyrics before applying."
             : "No cleanup changes found. You can edit the proposed lyrics before applying.")
     }
 
-    func updateControls(isBusy: Bool, isStale: Bool, hasResult: Bool, hasManualEdits: Bool, canApply: Bool) {
-        applyButton.isEnabled = canApply
-        optionButtons.forEach { $0.isEnabled = !hasManualEdits && !isStale }
-        proposedTextView.isEditable = !isBusy && !isStale && hasResult
-        resetButton.isEnabled = !isBusy && !isStale
-        editingHint.stringValue = hasManualEdits
+    func applyViewState(_ state: ReviewViewState) {
+        applyButton.isEnabled = state.canApply
+        optionButtons.forEach { $0.isEnabled = !state.hasManualEdits && !state.isStale }
+        proposedTextView.isEditable = !state.isBusy && !state.isStale && state.hasResult
+        resetButton.isEnabled = !state.isBusy && !state.isStale
+        editingHint.stringValue = state.hasManualEdits
             ? "Your edits are included. Reset Preview discards them and unlocks the cleanup options."
             : "You can edit the proposed lyrics. Highlighted lines differ from the original. ⌘Return applies changes."
-        if isBusy { progress.startAnimation(nil) }
+        if state.isBusy { progress.startAnimation(nil) }
         else { progress.stopAnimation(nil) }
+    }
+
+    func updateControls(isBusy: Bool, isStale: Bool, hasResult: Bool, hasManualEdits: Bool, canApply: Bool) {
+        applyViewState(ReviewViewState(
+            isBusy: isBusy,
+            isStale: isStale,
+            hasResult: hasResult,
+            hasManualEdits: hasManualEdits,
+            canApply: canApply
+        ))
     }
 
     func textDidChange(_ notification: Notification) {

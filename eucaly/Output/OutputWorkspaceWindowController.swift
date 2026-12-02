@@ -152,12 +152,19 @@ final class OutputWorkspaceWindows: ObservableObject {
     @discardableResult
     func finishFileRemoval(_ reservation: OutputCoordinator.FileRemovalReservation,
                            candidate: LibraryFileActionService.Candidate, removed: Bool, resultingURL: URL? = nil) -> Bool {
-        guard outputs.finishFileRemoval(reservation, removed: removed, resultingURL: resultingURL) else { return false }
+        let outcome = outputs.completeFileRemoval(reservation, removed: removed, resultingURL: resultingURL)
+        guard outcome.finished else { return false }
         if removed {
             // The requesting controls may have closed. Notify every remaining
             // owner with the prepared identity so aliased selections retire too.
-            for controller in Array(controllers.values) {
-                controller.commands.closeConfirmation?.fileWasRemoved(candidate)
+            // Surviving pending multi-file Preview URLs belong strictly to the
+            // workspace whose in-flight load was cancelled.
+            for (workspaceID, controller) in Array(controllers) {
+                let remainingPending = outcome.remainingPendingPreviewURLsByWorkspace[workspaceID] ?? []
+                controller.commands.closeConfirmation?.fileWasRemoved(
+                    candidate,
+                    remainingPendingPreviewURLs: remainingPending
+                )
             }
         }
         return true
@@ -197,10 +204,13 @@ final class OutputWorkspaceWindows: ObservableObject {
     private func makeHost(_ controls: OutputWorkspaceControls) -> OutputWorkspaceWindowController {
         let host = OutputWorkspaceWindowController(controls: controls, autosavesFrame: autosavesWindowFrames,
             didBecomeKey: { [weak self] host in self?.recordFocus(host) },
-            didClose: { [weak self] host, closesControls in
+            didClose: { [weak self] host, disposition in
                 guard let self else { return }
                 self.hosts.removeAll { $0 === host }
-                if closesControls { self.release(host.controls) }
+                switch disposition {
+                case .closeControls: self.release(host.controls)
+                case .preserveControls: break
+                }
             })
         hosts.append(host)
         return host
@@ -263,10 +273,19 @@ final class OutputWorkspaceControls {
     // The hosting bridge's toolbar belongs to these controls as well. Keeping
     // it with its host prevents reuse of another workspace's native item state.
     var toolbar: NSToolbar?
+    private struct WeakRef<Object: AnyObject> {
+        weak var value: Object?
+    }
+
+    private enum SavedFocus {
+        case none
+        case responder(WeakRef<NSResponder>)
+        case fieldEditor(WeakRef<NSTextField>, NSRange)
+    }
+
     weak var host: OutputWorkspaceWindowController?
     var window: NSWindow? { host?.window }
-    private weak var responder: NSResponder?
-    private var fieldSelection: NSRange?
+    private var savedFocus: SavedFocus = .none
 
     init(session: PresentationSession, commands: OutputWorkspaceCommands, content: NSViewController, badge: OutputWorkspaceTabBadge) {
         self.session = session; self.commands = commands; self.content = content; self.badge = badge
@@ -275,10 +294,9 @@ final class OutputWorkspaceControls {
     func rememberFocus(in window: NSWindow) {
         if let editor = window.firstResponder as? NSTextView, editor.isFieldEditor,
            let field = editingField(in: content.view, editor: editor) {
-            responder = field
-            fieldSelection = editor.selectedRange()
+            savedFocus = .fieldEditor(.init(value: field), editor.selectedRange())
         } else if let view = window.firstResponder as? NSView, view.isDescendant(of: content.view) {
-            responder = view; fieldSelection = nil
+            savedFocus = .responder(.init(value: view))
         }
     }
     private func editingField(in view: NSView, editor: NSTextView) -> NSTextField? {
@@ -289,13 +307,27 @@ final class OutputWorkspaceControls {
         return nil
     }
     func restoreFocus(in window: NSWindow) {
-        guard let responder else { window.makeFirstResponder(nil); return }
-        if let fieldSelection, let field = responder as? NSTextField {
+        switch savedFocus {
+        case .none:
+            window.makeFirstResponder(nil)
+        case .responder(let ref):
+            guard let responder = ref.value else {
+                savedFocus = .none
+                window.makeFirstResponder(nil)
+                return
+            }
+            window.makeFirstResponder(responder)
+        case .fieldEditor(let ref, let selection):
+            guard let field = ref.value else {
+                savedFocus = .none
+                window.makeFirstResponder(nil)
+                return
+            }
             // Begin native field editing synchronously before restoring its
             // selection; merely assigning firstResponder can defer select-all.
             field.selectText(nil)
-            field.currentEditor()?.selectedRange = fieldSelection
-        } else { window.makeFirstResponder(responder) }
+            field.currentEditor()?.selectedRange = selection
+        }
     }
 }
 
@@ -324,6 +356,11 @@ final class OutputWorkspaceWindow: NSWindow {
 
 @MainActor
 final class OutputWorkspaceWindowController: NSWindowController, NSWindowDelegate, NSWindowRestoration {
+    enum CloseDisposition: Equatable {
+        case closeControls
+        case preserveControls
+    }
+
     static let minimumContentSize = NSSize(width: 1060, height: 600)
     private(set) var controls: OutputWorkspaceControls
     var session: PresentationSession { controls.session }
@@ -332,9 +369,10 @@ final class OutputWorkspaceWindowController: NSWindowController, NSWindowDelegat
     var renamer: OutputWorkspaceRenamer { controls.renamer }
     private let autosavesFrame: Bool
     private let didBecomeKey: (OutputWorkspaceWindowController) -> Void
-    private let didClose: (OutputWorkspaceWindowController, Bool) -> Void
+    private let didClose: (OutputWorkspaceWindowController, CloseDisposition) -> Void
     private var titleObservation: AnyCancellable?
     private var pendingFocusRestoration: UUID?
+    private var closeDisposition: CloseDisposition = .closeControls
     private var closed = false
 
     static func hostingController<Content: View>(rootView: Content) -> NSViewController {
@@ -346,7 +384,7 @@ final class OutputWorkspaceWindowController: NSWindowController, NSWindowDelegat
 
     init(controls: OutputWorkspaceControls, autosavesFrame: Bool,
          didBecomeKey: @escaping (OutputWorkspaceWindowController) -> Void,
-         didClose: @escaping (OutputWorkspaceWindowController, Bool) -> Void) {
+         didClose: @escaping (OutputWorkspaceWindowController, CloseDisposition) -> Void) {
         self.controls = controls; self.autosavesFrame = autosavesFrame
         self.didBecomeKey = didBecomeKey; self.didClose = didClose
         let window = OutputWorkspaceWindow(contentRect: .init(x: 0, y: 0, width: 1280, height: 800),
@@ -432,6 +470,7 @@ final class OutputWorkspaceWindowController: NSWindowController, NSWindowDelegat
     }
     func closePreservingControls() {
         guard !closed else { return }
+        closeDisposition = .preserveControls
         commands.librarySearchPresenter.dismiss()
         if let window {
             if pendingFocusRestoration == nil { controls.rememberFocus(in: window) }
@@ -445,16 +484,17 @@ final class OutputWorkspaceWindowController: NSWindowController, NSWindowDelegat
     func windowWillClose(_ notification: Notification) {
         guard !closed else { return }
         commands.librarySearchPresenter.dismiss()
-        let closesControls = controls.host === self
+        let disposition = closeDisposition
         closed = true
         window?.setFrameAutosaveName("")
         renamer.cancel()
         titleObservation = nil
-        commands.window = nil; controls.host = nil
+        commands.window = nil
+        if controls.host === self { controls.host = nil }
         (window as? OutputWorkspaceWindow)?.workspaceSession = nil
         window?.toolbar = nil
         window?.contentViewController = nil
-        didClose(self, closesControls)
+        didClose(self, disposition)
     }
     private func updateTitle() {
         window?.title = session.outputCoordinator.profiles.workspaceName(session.outputSourceID)

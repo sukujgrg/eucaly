@@ -758,6 +758,68 @@ final class SidebarOutlineKeyboardTests: XCTestCase {
         }
     }
 
+    func testVetoedPointerClickDoesNotLeakStaleVetoToSubsequentRowActivation() async throws {
+        let firstAudio = SidebarOutlineItem(id: .audio(URL(fileURLWithPath: "/sidebar-keyboard-fixture/first.mp3")), title: "First Track")
+        let secondAudio = SidebarOutlineItem(id: .audio(URL(fileURLWithPath: "/sidebar-keyboard-fixture/second.mp3")), title: "Second Track")
+        let fixture = SidebarKeyboardFixture(roots: [firstAudio, secondAudio])
+        defer { fixture.close() }
+        try await fixture.settle()
+
+        try fixture.click(row: 0, clickCount: 1)
+        XCTAssertEqual(fixture.recorder.accepted, firstAudio.id)
+        XCTAssertTrue(fixture.recorder.defaultActions.isEmpty)
+
+        // Veto a single pointer click on row 1. Its pointer interaction state
+        // must clear when the click finishes rather than sticking around.
+        fixture.recorder.acceptsSelection = false
+        try fixture.click(row: 1, clickCount: 1)
+        XCTAssertEqual(fixture.recorder.accepted, firstAudio.id)
+        XCTAssertEqual(fixture.focusedID, firstAudio.id)
+        XCTAssertTrue(fixture.recorder.defaultActions.isEmpty)
+
+        // A subsequent non-gesture row activation on the selected row must not
+        // inherit the stale veto from the earlier single click.
+        fixture.recorder.acceptsSelection = true
+        try fixture.syntheticRowMouseClick(row: 0, clickCount: 2)
+        XCTAssertEqual(fixture.recorder.defaultActions, [firstAudio.id],
+            "Stale pointer veto from a completed single click must not block subsequent row activation")
+
+        // A vetoed double-click must still block its own default action, then
+        // clear its pointer phase so later activations are not blocked.
+        fixture.recorder.acceptsSelection = false
+        try fixture.click(row: 1, clickCount: 2)
+        XCTAssertEqual(fixture.recorder.defaultActions, [firstAudio.id],
+            "A vetoed double-click must not activate its default action")
+
+        fixture.recorder.acceptsSelection = true
+        try fixture.syntheticRowMouseClick(row: 0, clickCount: 2)
+        XCTAssertEqual(fixture.recorder.defaultActions, [firstAudio.id, firstAudio.id],
+            "Stale pointer veto from a completed double-click must not block subsequent row activation")
+
+        // A vetoed triple-click (clickCount >= 3, which does not fire doubleAction)
+        // must also reset its pointer phase instead of leaking a stale veto.
+        fixture.recorder.acceptsSelection = false
+        try fixture.click(row: 1, clickCount: 3)
+        XCTAssertEqual(fixture.recorder.defaultActions, [firstAudio.id, firstAudio.id])
+
+        fixture.recorder.acceptsSelection = true
+        try fixture.syntheticRowMouseClick(row: 0, clickCount: 2)
+        XCTAssertEqual(fixture.recorder.defaultActions, [firstAudio.id, firstAudio.id, firstAudio.id],
+            "Stale pointer veto from a completed triple-click must not block subsequent row activation")
+
+        // An aborted / dragged-off vetoed click never invokes action/doubleAction;
+        // mouseDown teardown must still clear pointerClickPhase.
+        fixture.recorder.acceptsSelection = false
+        try fixture.abortedDragClick(row: 1, clickCount: 1)
+        XCTAssertEqual(fixture.recorder.defaultActions, [firstAudio.id, firstAudio.id, firstAudio.id])
+
+        fixture.recorder.acceptsSelection = true
+        try fixture.syntheticRowMouseClick(row: 0, clickCount: 2)
+        XCTAssertEqual(fixture.recorder.defaultActions, [firstAudio.id, firstAudio.id, firstAudio.id, firstAudio.id],
+            "Stale pointer veto from an aborted drag-off click must not block subsequent row activation")
+        XCTAssertEqual(fixture.session.slides.map(\.id), [fixture.currentSlideID])
+    }
+
     func testClickingAPassivelyRetainedPlaylistHighlightAcceptsItsSource() async throws {
         let items = (0..<3).map { SidebarOutlineItem(id: .playlist(UUID()), title: "Song \($0)") }
         let fixture = SidebarKeyboardFixture(roots: items, allowsMultipleSelection: true)
@@ -1211,6 +1273,59 @@ private final class SidebarKeyboardFixture {
                 window.sendEvent(pending)
             } else {
                 NSApplication.shared.postEvent(pending, atStart: true)
+            }
+        }
+    }
+
+    func syntheticRowMouseClick(row: Int, x: CGFloat = 60, clickCount: Int = 2) throws {
+        window.contentView?.layoutSubtreeIfNeeded()
+        let outline = controller.outlineView
+        let point = outline.convert(NSPoint(x: x, y: outline.rect(ofRow: row).midY), to: nil)
+        let timestamp = ProcessInfo.processInfo.systemUptime
+        pointerEventNumber += 2
+        let down = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: [],
+            timestamp: timestamp, windowNumber: window.windowNumber, context: nil,
+            eventNumber: pointerEventNumber, clickCount: clickCount, pressure: 1))
+        let up = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseUp, location: point, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+            eventNumber: pointerEventNumber + 1, clickCount: clickCount, pressure: 0))
+        NSApplication.shared.postEvent(up, atStart: true)
+        outline.mouseDown(with: down)
+        if let pending = NSApplication.shared.nextEvent(matching: .leftMouseUp, until: .distantPast, inMode: .default, dequeue: true) {
+            if pending.windowNumber == window.windowNumber {
+                outline.mouseUp(with: pending)
+            } else {
+                NSApplication.shared.postEvent(pending, atStart: true)
+            }
+        }
+    }
+
+    func abortedDragClick(row: Int, x: CGFloat = 60, clickCount: Int = 1) throws {
+        window.contentView?.layoutSubtreeIfNeeded()
+        let outline = controller.outlineView
+        let downPoint = outline.convert(NSPoint(x: x, y: outline.rect(ofRow: row).midY), to: nil)
+        let outsidePoint = NSPoint(x: -40, y: -40)
+        let timestamp = ProcessInfo.processInfo.systemUptime
+        pointerEventNumber += 3
+        let down = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: downPoint, modifierFlags: [],
+            timestamp: timestamp, windowNumber: window.windowNumber, context: nil,
+            eventNumber: pointerEventNumber, clickCount: clickCount, pressure: 1))
+        let drag = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDragged, location: outsidePoint, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+            eventNumber: pointerEventNumber + 1, clickCount: clickCount, pressure: 1))
+        let up = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseUp, location: outsidePoint, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+            eventNumber: pointerEventNumber + 2, clickCount: clickCount, pressure: 0))
+        NSApplication.shared.postEvent(up, atStart: true)
+        NSApplication.shared.postEvent(drag, atStart: true)
+        window.sendEvent(down)
+        for mask in [NSEvent.EventTypeMask.leftMouseDragged, .leftMouseUp] {
+            if let pending = NSApplication.shared.nextEvent(matching: mask, until: .distantPast, inMode: .default, dequeue: true) {
+                if pending.windowNumber == window.windowNumber {
+                    window.sendEvent(pending)
+                } else {
+                    NSApplication.shared.postEvent(pending, atStart: true)
+                }
             }
         }
     }

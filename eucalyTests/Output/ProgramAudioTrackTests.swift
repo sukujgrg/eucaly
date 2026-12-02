@@ -139,6 +139,122 @@ final class ProgramAudioTrackTests: XCTestCase {
         XCTAssertEqual(player.volume, 0)
     }
 
+    func testStoppingLastSharedAudioConsumerClearsIsPreparedWhileActivePeerStaysPrepared() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("program-audio-stop-prepared-\(UUID()).caf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2))
+        do {
+            let file = try AVAudioFile(forWriting: url, settings: format.settings)
+            let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 48000))
+            pcm.frameLength = 48000
+            for channel in 0..<2 { pcm.floatChannelData![channel].initialize(repeating: 0.125, count: 48000) }
+            try file.write(from: pcm)
+        }
+
+        let player = AVPlayer(url: url)
+        player.volume = 0
+        let gain = ProgramAudioGain()
+        let firstBus = ProgramAudioBus { _, _ in }
+        let secondBus = ProgramAudioBus { _, _ in }
+        let first = PlayerProgramAudioSource(player: player, mixer: firstBus, programGain: gain)
+        let second = PlayerProgramAudioSource(player: player, mixer: secondBus, programGain: gain)
+        defer {
+            first.stop()
+            second.stop()
+            player.pause()
+            firstBus.stop()
+            secondBus.stop()
+        }
+
+        let deadline = ProcessInfo.processInfo.systemUptime + 6
+        while !first.isPrepared || !second.isPrepared {
+            guard ProcessInfo.processInfo.systemUptime < deadline else {
+                return XCTFail("Shared audio decoder did not become prepared")
+            }
+            first.refresh()
+            second.refresh()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(first.sourceID, second.sourceID)
+        XCTAssertEqual(first.trackCount, 1)
+
+        // Stopping one consumer must leave the shared decoder prepared for its remaining peer.
+        first.stop()
+        XCTAssertTrue(second.isPrepared, "Remaining consumer must stay prepared when a peer stops.")
+
+        // Stopping the last consumer tears down the shared decoder and clears isPrepared.
+        second.stop()
+        XCTAssertFalse(
+            second.isPrepared,
+            "PlayerAssetAudioDecoder.stop() must clear isPrepared once the last consumer stops."
+        )
+        XCTAssertFalse(
+            first.isPrepared,
+            "Stopped shared decoder must report isPrepared == false across retired handles."
+        )
+    }
+
+    func testDecoderFailureCancelsTimerAndTearsDownReaderAndOutput() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("program-audio-fail-teardown-\(UUID()).caf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2))
+        do {
+            // 3 seconds (> 1s lookahead horizon) so the decoder stays in `.reading` with active reader + timer.
+            let file = try AVAudioFile(forWriting: url, settings: format.settings)
+            let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 144000))
+            pcm.frameLength = 144000
+            for channel in 0..<2 { pcm.floatChannelData![channel].initialize(repeating: 0.125, count: 144000) }
+            try file.write(from: pcm)
+        }
+
+        let player = AVPlayer(url: url)
+        player.volume = 0
+        let gain = ProgramAudioGain()
+        let bus = ProgramAudioBus { _, _ in }
+        let failureNotified = expectation(description: "Mixer notified of decoder failure")
+        var notifiedFailure: (UUID, String)?
+        bus.setSourceFailureHandler { id, reason in
+            Task { @MainActor in
+                notifiedFailure = (id, reason)
+                failureNotified.fulfill()
+            }
+        }
+        let source = PlayerProgramAudioSource(player: player, mixer: bus, programGain: gain)
+        defer {
+            source.stop()
+            player.pause()
+            bus.stop()
+        }
+
+        let deadline = ProcessInfo.processInfo.systemUptime + 6
+        while !source.isPrepared {
+            guard ProcessInfo.processInfo.systemUptime < deadline else {
+                return XCTFail("Audio decoder did not become prepared")
+            }
+            source.refresh()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        let before = await source.pipelineSnapshotForTests()
+        XCTAssertFalse(before.isTerminated)
+        XCTAssertTrue(before.hasTimer, "Prepared active decoder should own its 50 Hz decode timer.")
+        XCTAssertTrue(before.hasReader, "Prepared 3-second decoder should own its active AVAssetReader.")
+
+        let reason = "Simulated audio decode failure."
+        source.simulateFailureForTests(reason)
+        XCTAssertEqual(source.failureReason, reason)
+        XCTAssertFalse(source.isPrepared)
+
+        let after = await source.pipelineSnapshotForTests()
+        XCTAssertTrue(after.isTerminated, "fail(_:) must transition the decode pipeline to .terminated.")
+        XCTAssertFalse(after.hasTimer, "fail(_:) must cancel and release the 50 Hz decode timer.")
+        XCTAssertFalse(after.hasReader, "fail(_:) must cancel and release AVAssetReader and output.")
+
+        await fulfillment(of: [failureNotified], timeout: 2)
+        XCTAssertEqual(notifiedFailure?.0, source.sourceID)
+        XCTAssertEqual(notifiedFailure?.1, reason)
+    }
+
     private func assertBothTracks(_ result: TrackAudioMetrics.Snapshot,
                                   file: StaticString = #filePath, line: UInt = #line) {
         print("Independent tracks: frames=\(result.frames), silent=\(result.silent), RMS=\(result.rms)")

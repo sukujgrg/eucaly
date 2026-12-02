@@ -13,15 +13,32 @@ final class GeneralSettingsController: NSViewController {
     let automaticUpdates = NSButton(checkboxWithTitle: "Automatically Check for Updates", target: nil, action: nil)
     let checkUpdatesButton = NSButton(title: "Check for Updates…", target: nil, action: nil)
     let cacheLabel = outputSettingsLabel(secondary: true)
+    nonisolated private enum BookmarkCache: Sendable {
+        case empty
+        case resolved(bookmark: String, accessURL: URL?)
+
+        var bookmark: String? {
+            switch self {
+            case .empty: return nil
+            case .resolved(let bookmark, _): return bookmark
+            }
+        }
+
+        var accessURL: URL? {
+            switch self {
+            case .empty: return nil
+            case .resolved(_, let url): return url
+            }
+        }
+    }
+
     private let readCacheStats: @MainActor () async -> CacheManager.CacheStats
     private let clearCache: @MainActor () -> Void
     private var subscriptions = Set<AnyCancellable>()
     private var renderTask: Task<Void, Never>?
     private var cacheStatsTask: Task<Void, Never>?
     private var cacheStatsGeneration = UUID()
-    private var resolvedLibraryRoot: URL?
-    private var securityScopedLibraryRoot: URL?
-    private var loadedBookmark: String?
+    private var bookmarkCache: BookmarkCache = .empty
     private var isPresented = false
 
     init(updates: AppUpdateViewModel, defaults: UserDefaults = .standard,
@@ -41,7 +58,9 @@ final class GeneralSettingsController: NSViewController {
     deinit {
         renderTask?.cancel()
         cacheStatsTask?.cancel()
-        securityScopedLibraryRoot?.stopAccessingSecurityScopedResource()
+        if case .resolved(_, let url?) = bookmarkCache {
+            url.stopAccessingSecurityScopedResource()
+        }
     }
 
     override func loadView() {
@@ -77,7 +96,7 @@ final class GeneralSettingsController: NSViewController {
         } else {
             renderTask?.cancel(); renderTask = nil
             cacheStatsTask?.cancel(); cacheStatsTask = nil
-            finishEditing(); updateSecurityScopedLibraryRoot(nil); loadedBookmark = nil
+            finishEditing(); updateBookmarkCache(.empty)
         }
     }
     func finishEditing() {
@@ -95,17 +114,28 @@ final class GeneralSettingsController: NSViewController {
     func renderPreferences() {
         guard isViewLoaded else { return }
         let bookmark = defaults.string(forKey: "libraryRootBookmark") ?? ""
-        if isPresented, bookmark != loadedBookmark {
-            let result = SecurityScopedBookmarks.resolve(bookmark)
-            loadedBookmark = result?.updatedBookmark ?? bookmark
-            if let updated = result?.updatedBookmark { defaults.set(updated, forKey: "libraryRootBookmark") }
-            updateSecurityScopedLibraryRoot(result?.url)
+        if isPresented, bookmarkCache.bookmark != bookmark {
+            if bookmark.isEmpty {
+                updateBookmarkCache(.resolved(bookmark: "", accessURL: nil))
+            } else {
+                let result = SecurityScopedBookmarks.resolve(bookmark)
+                let resolvedBookmark = result?.updatedBookmark ?? bookmark
+                if let updated = result?.updatedBookmark { defaults.set(updated, forKey: "libraryRootBookmark") }
+                updateBookmarkCache(.resolved(bookmark: resolvedBookmark, accessURL: result?.url))
+            }
         }
+        let resolvedRoot = bookmarkCache.accessURL
         let savedPath = defaults.string(forKey: "libraryRootPath") ?? ""
-        let displayed = resolvedLibraryRoot ?? (savedPath.isEmpty ? nil : URL(fileURLWithPath: savedPath))
+        let displayed = resolvedRoot ?? (savedPath.isEmpty ? nil : URL(fileURLWithPath: savedPath))
         libraryName.stringValue = displayed?.lastPathComponent ?? "No folder selected"
         libraryPath.stringValue = displayed?.path ?? "Choose a folder for your lyrics and media."
-        libraryNotice.stringValue = !bookmark.isEmpty && resolvedLibraryRoot == nil ? "Choose this folder again to restore access." : ""
+        let hasUnresolvedBookmark: Bool
+        if case .resolved(let resolvedBookmark, nil) = bookmarkCache, !resolvedBookmark.isEmpty {
+            hasUnresolvedBookmark = true
+        } else {
+            hasUnresolvedBookmark = false
+        }
+        libraryNotice.stringValue = hasUnresolvedBookmark ? "Choose this folder again to restore access." : ""
         libraryNotice.isHidden = libraryNotice.stringValue.isEmpty
         chooseLibraryButton.title = displayed == nil ? "Choose…" : "Change…"
         chooseLibraryButton.setAccessibilityLabel(displayed == nil ? "Choose Library Folder" : "Change Library Folder")
@@ -155,15 +185,20 @@ final class GeneralSettingsController: NSViewController {
         }
         defaults.set(bookmark, forKey: "libraryRootBookmark")
         defaults.set(url.path, forKey: "libraryRootPath")
-        loadedBookmark = bookmark
-        if isPresented { updateSecurityScopedLibraryRoot(url) }
+        if isPresented {
+            updateBookmarkCache(.resolved(bookmark: bookmark, accessURL: url))
+        } else {
+            updateBookmarkCache(.empty)
+        }
         renderPreferences()
     }
-    private func updateSecurityScopedLibraryRoot(_ url: URL?) {
-        guard securityScopedLibraryRoot != url else { resolvedLibraryRoot = url; return }
-        securityScopedLibraryRoot?.stopAccessingSecurityScopedResource()
-        securityScopedLibraryRoot = url
-        if let url { _ = url.startAccessingSecurityScopedResource() }
-        resolvedLibraryRoot = url
+    private func updateBookmarkCache(_ next: BookmarkCache) {
+        let previousURL = bookmarkCache.accessURL
+        let nextURL = next.accessURL
+        if previousURL != nextURL {
+            previousURL?.stopAccessingSecurityScopedResource()
+            if let nextURL { _ = nextURL.startAccessingSecurityScopedResource() }
+        }
+        bookmarkCache = next
     }
 }

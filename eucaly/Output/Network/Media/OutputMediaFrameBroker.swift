@@ -2,17 +2,34 @@
 import IOSurface
 import ImageIO
 
+nonisolated enum MediaSlot: Int, Hashable, Comparable, Sendable {
+    case foreground = 0
+    case background = 1
+
+    static func < (lhs: MediaSlot, rhs: MediaSlot) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+}
+
 @MainActor
 final class OutputMediaFrameBroker {
+    private final class ActiveBroker {
+        var players: [ObjectIdentifier: NetworkVideoFrameLease] = [:]
+        var requested: [MediaSlot: OutputPreparedMedia.Key] = [:]
+        var pictures: [MediaSlot: NetworkFrameResource] = [:]
+        var plan: NetworkMediaFrameClock.Plan?
+    }
+
+    private enum State {
+        case running(ActiveBroker)
+        case stopped
+    }
+
     private let generation: UUID
     private let clock: NetworkMediaFrameClock
     private let prepared = OutputPreparedMedia()
-    private var players: [ObjectIdentifier: NetworkVideoFrameLease] = [:]
-    private var requested: [Int: OutputPreparedMedia.Key] = [:]
-    private var pictures: [Int: NetworkFrameResource] = [:]
-    private var plan: NetworkMediaFrameClock.Plan?
     private let failure: @MainActor (String) -> Void
-    private var stopped = false
+    private var state: State = .running(ActiveBroker())
 
     init(generation: UUID, deliver: @escaping @Sendable (NetworkMediaSubmission) -> Void, failure: @escaping @MainActor (String) -> Void) {
         self.generation = generation; self.failure = failure
@@ -25,7 +42,7 @@ final class OutputMediaFrameBroker {
     }
     func update(_ snapshot: OutputContentSnapshot, profile: OutputProfile, runtime: OutputMediaRuntime,
                 keyMode: NetworkOutputSettings.KeyMode = .alpha, keyColour: OutputColour = .chromaGreen) {
-        guard !stopped else { return }
+        guard case .running(let active) = state else { return }
         let supported = !snapshot.visible || (snapshot.localMedia.map(OutputContentClassifier.supportsNetworkOutput) ?? true)
         let slide = snapshot.visible && supported ? snapshot.localMedia : nil
         // Workspace snapshots must carry their explicit load's accepted bytes.
@@ -50,44 +67,50 @@ final class OutputMediaFrameBroker {
         func source(_ player: AVPlayer?) -> NetworkVideoFrameLease? {
             guard let player else { return nil }
             let key = ObjectIdentifier(player); required.insert(key)
-            if let old = players[key], old.item === player.currentItem { return old }
-            players[key]?.release()
-            let value = runtime.networkVideoFrames.acquire(player); players[key] = value; return value
+            if let old = active.players[key], old.item === player.currentItem { return old }
+            active.players[key]?.release()
+            let value = runtime.networkVideoFrames.acquire(player); active.players[key] = value; return value
         }
         let foregroundVideo = source(slide?.videoURL != nil ? runtime.program : nil)
         let backgroundVideo = source(backgroundURL.map(OutputMediaRuntime.isVideo) == true ? runtime.backgroundPlayer(for: profile) : nil)
-        for key in Array(players.keys) where !required.contains(key) { players.removeValue(forKey: key)?.release() }
-        request(foregroundKey, slot: 0); request(backgroundKey, slot: 1)
+        for key in Array(active.players.keys) where !required.contains(key) { active.players.removeValue(forKey: key)?.release() }
+        request(foregroundKey, slot: .foreground, active: active)
+        request(backgroundKey, slot: .background, active: active)
         let request = NetworkRenderAdmission.request(generation: generation, content: snapshot.current,
             profile: profile, visible: snapshot.visible && supported,
             foregroundFill: slide?.videoURL != nil && runtime.programFill, keyMode: keyMode, keyColour: keyColour)
         guard request.isValid else { failure("Network output render state exceeds the supported limits."); return }
-        plan = .init(request: request, foregroundVideo: foregroundVideo, backgroundVideo: backgroundVideo)
-        refreshPlan()
+        active.plan = .init(request: request, foregroundVideo: foregroundVideo, backgroundVideo: backgroundVideo)
+        refreshPlan(active)
     }
-    private func request(_ key: OutputPreparedMedia.Key?, slot: Int) {
-        guard requested[slot] != key else { return }
-        let previous = requested[slot]
-        if key == nil || previous?.url != key?.url || previous?.page != key?.page || previous?.acceptedPDF != key?.acceptedPDF { pictures[slot] = nil }
-        requested[slot] = key
+    private func request(_ key: OutputPreparedMedia.Key?, slot: MediaSlot, active: ActiveBroker) {
+        guard active.requested[slot] != key else { return }
+        let previous = active.requested[slot]
+        if key == nil || previous?.url != key?.url || previous?.page != key?.page || previous?.acceptedPDF != key?.acceptedPDF {
+            active.pictures[slot] = nil
+        }
+        active.requested[slot] = key
         prepared.request(key, slot: slot) { [weak self] key, frame, error in
             Task { @MainActor [weak self] in
-                guard let self, !self.stopped, self.requested[slot] == key else { return }
+                guard let self, case .running(let active) = self.state, active.requested[slot] == key else { return }
                 if let error { self.failure(error); return }
-                self.pictures[slot] = frame; self.refreshPlan()
+                active.pictures[slot] = frame
+                self.refreshPlan(active)
             }
         }
     }
-    private func refreshPlan() {
-        guard var plan, !stopped else { return }
-        plan.foreground = pictures[0]; plan.background = pictures[1]
+    private func refreshPlan(_ active: ActiveBroker) {
+        guard var plan = active.plan else { return }
+        plan.foreground = active.pictures[.foreground]
+        plan.background = active.pictures[.background]
         clock.update(plan)
     }
     func stop() {
-        guard !stopped else { return }; stopped = true
+        guard case .running(let active) = state else { return }
+        state = .stopped
         clock.stop(); prepared.stop()
-        for source in players.values { source.release() }
-        players.removeAll(); pictures.removeAll(); requested.removeAll(); plan = nil
+        for source in active.players.values { source.release() }
+        active.players.removeAll(); active.pictures.removeAll(); active.requested.removeAll(); active.plan = nil
     }
     func forceNextFrame() { clock.forceNextFrame() }
 }
@@ -102,13 +125,17 @@ nonisolated final class NetworkMediaFrameClock: @unchecked Sendable {
         var foreground: NetworkFrameResource?
         var background: NetworkFrameResource?
     }
+    private nonisolated enum ClockState {
+        case idle
+        case active(plan: Plan, version: UInt64)
+        case failed(version: UInt64)
+        case stopped
+    }
     typealias Picture = (foreground: NetworkFrameResource?, background: NetworkFrameResource?)
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "com.suku.eucaly.network.media-clock", qos: .userInitiated)
-    private var plan: Plan?
-    private var planVersion: UInt64 = 0
-    private var failedPlanVersion: UInt64?
-    private var stopped = false
+    private var state: ClockState = .idle
+    private var nextPlanVersion: UInt64 = 0
     private var timer: DispatchSourceTimer?
     private var revision: UInt64 = 0
     private var previousRequest: NetworkMediaRenderRequest?
@@ -129,21 +156,33 @@ nonisolated final class NetworkMediaFrameClock: @unchecked Sendable {
         }
     }
     func update(_ plan: Plan) {
-        lock.lock()
-        if !stopped { self.plan = plan; planVersion &+= 1; failedPlanVersion = nil }
-        lock.unlock()
+        lock.withLock {
+            switch state {
+            case .stopped:
+                break
+            case .idle, .active, .failed:
+                nextPlanVersion &+= 1
+                state = .active(plan: plan, version: nextPlanVersion)
+            }
+        }
     }
     func acceptsFailure(version: UInt64) -> Bool {
-        lock.withLock { !stopped && planVersion == version && failedPlanVersion == version }
+        lock.withLock {
+            if case .failed(let failedVersion) = state { return failedVersion == version }
+            return false
+        }
     }
     func forceNextFrame() { queue.async { [self] in previousRequest = nil; tick() } }
     func stop() {
-        lock.lock(); stopped = true; plan = nil; failedPlanVersion = nil; lock.unlock()
+        lock.withLock { state = .stopped }
         queue.async { [self] in timer?.cancel(); timer = nil; previousForeground = nil; previousBackground = nil }
     }
     private func tick() {
-        lock.lock(); let value = stopped ? nil : plan, version = planVersion; lock.unlock()
-        guard let value else { return }
+        let currentPlan: (Plan, UInt64)? = lock.withLock {
+            guard case .active(let plan, let version) = state else { return nil }
+            return (plan, version)
+        }
+        guard let (value, version) = currentPlan else { return }
         do {
             let (foreground, background) = try read(value)
             var request = value.request; request.foreground = foreground != nil; request.background = background != nil
@@ -153,7 +192,7 @@ nonisolated final class NetworkMediaFrameClock: @unchecked Sendable {
             lock.lock(); defer { lock.unlock() }
             // Commit the cache only with the admitted plan. A superseded tick
             // must not suppress the replacement plan's identical first frame.
-            guard !stopped, version == planVersion else { return }
+            guard case .active(_, let activeVersion) = state, activeVersion == version else { return }
             previousRequest = request; previousForeground = foreground; previousBackground = background
             revision &+= 1; request = .init(generation: request.generation, revision: revision, contentEpoch: request.contentEpoch, text: request.text,
                 foreground: request.foreground, background: request.background, foregroundFill: request.foregroundFill,
@@ -163,12 +202,13 @@ nonisolated final class NetworkMediaFrameClock: @unchecked Sendable {
                 producedAtNanoseconds: DispatchTime.now().uptimeNanoseconds)
             deliver(.init(request: request, foreground: foreground, background: background))
         } catch {
-            lock.lock()
-            let current = !stopped && version == planVersion
-            // Quiesce this failed plan while its main-actor callback is queued.
-            // A newer Current can replace it before that callback is delivered.
-            if current { failedPlanVersion = version; plan = nil }
-            lock.unlock()
+            let current = lock.withLock { () -> Bool in
+                guard case .active(_, let activeVersion) = state, activeVersion == version else { return false }
+                // Quiesce this failed plan while its main-actor callback is queued.
+                // A newer Current can replace it before that callback is delivered.
+                state = .failed(version: version)
+                return true
+            }
             if current { failure(self, version, "Network output could not read the shared video frame. Use an SDR video file and choose Retry.") }
         }
     }
@@ -193,7 +233,7 @@ nonisolated final class OutputPreparedMedia: @unchecked Sendable {
     private struct Work: Sendable { let key: Key; let result: @Sendable (Key, NetworkFrameResource?, String?) -> Void }
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "com.suku.eucaly.network.prepare-media", qos: .userInitiated)
-    private var pending: [Int: Work] = [:]
+    private var pending: [MediaSlot: Work] = [:]
     private var scheduled = false
     private struct Cache {
         let url: URL
@@ -205,11 +245,15 @@ nonisolated final class OutputPreparedMedia: @unchecked Sendable {
         let loadIdentity: String?
         let frame: NetworkFrameResource
     }
-    private var cache: [Int: Cache] = [:] // Preparation queue only, at most two entries.
+    private var cache: [MediaSlot: Cache] = [:] // Preparation queue only, at most two entries.
     private var stopped = false
     func request(_ key: Key?, slot: Int, result: @escaping @Sendable (Key, NetworkFrameResource?, String?) -> Void) {
+        guard let mediaSlot = MediaSlot(rawValue: slot) else { return }
+        request(key, slot: mediaSlot, result: result)
+    }
+    func request(_ key: Key?, slot: MediaSlot, result: @escaping @Sendable (Key, NetworkFrameResource?, String?) -> Void) {
         lock.lock(); defer { lock.unlock() }
-        guard !stopped, (0...1).contains(slot) else { return }
+        guard !stopped else { return }
         pending[slot] = key.map { Work(key: $0, result: result) }
         guard !scheduled, !pending.isEmpty else { return }
         scheduled = true; queue.async { [self] in drain() }

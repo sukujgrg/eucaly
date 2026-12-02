@@ -817,6 +817,92 @@ final class WorkspaceOutputTests: XCTestCase {
         XCTAssertEqual(Set(NSApp.windows.map(ObjectIdentifier.init)), controlsBefore)
     }
 
+    func testTabStatusReportsClearedAcrossLiveHiddenHideAndReload() {
+        let f = Fixture(); defer { f.outputs.stopAllOutputs() }
+        f.load(f.a, "Live slide")
+        f.a.showSlides()
+        XCTAssertEqual(f.outputs.tabStatus(workspace: f.a.outputSourceID), "2 outputs · Live")
+
+        // Clear while live reports "Cleared" while preserving snapshot.visible == true.
+        f.a.clearSlides()
+        XCTAssertEqual(f.outputs.tabStatus(workspace: f.a.outputSourceID), "2 outputs · Cleared")
+        XCTAssertTrue(f.outputs.snapshot(for: f.house).visible)
+        XCTAssertTrue(f.outputs.snapshot(for: f.network).visible)
+        XCTAssertTrue(f.a.isPresenting)
+        XCTAssertTrue(f.a.areSlidesVisible)
+
+        // Load-after-Clear transitions cleanly back to "Live".
+        f.load(f.a, "Reloaded after clear")
+        f.a.requestCurrentProjection()
+        XCTAssertEqual(f.outputs.tabStatus(workspace: f.a.outputSourceID), "2 outputs · Live")
+        XCTAssertEqual(f.outputs.snapshot(for: f.house).current.components.first?.text, "Reloaded after clear")
+        XCTAssertTrue(f.outputs.snapshot(for: f.house).visible)
+
+        // Hide-while-Cleared retains "Cleared" while setting snapshot.visible == false.
+        f.a.clearSlides()
+        XCTAssertEqual(f.outputs.tabStatus(workspace: f.a.outputSourceID), "2 outputs · Cleared")
+        XCTAssertTrue(f.outputs.snapshot(for: f.house).visible)
+        f.a.hideSlides()
+        XCTAssertEqual(f.outputs.tabStatus(workspace: f.a.outputSourceID), "2 outputs · Cleared")
+        XCTAssertFalse(f.outputs.snapshot(for: f.house).visible)
+        XCTAssertFalse(f.outputs.snapshot(for: f.network).visible)
+        XCTAssertFalse(f.a.areSlidesVisible)
+
+        // Clear while hidden reports "Cleared" and keeps snapshot.visible == false.
+        f.load(f.a, "Hidden before clear")
+        f.a.showSlides()
+        f.a.hideSlides()
+        XCTAssertEqual(f.outputs.tabStatus(workspace: f.a.outputSourceID), "2 outputs · Hidden")
+        f.a.clearSlides()
+        XCTAssertEqual(f.outputs.tabStatus(workspace: f.a.outputSourceID), "2 outputs · Cleared")
+        XCTAssertFalse(f.outputs.snapshot(for: f.house).visible)
+        XCTAssertFalse(f.outputs.snapshot(for: f.network).visible)
+        XCTAssertFalse(f.a.areSlidesVisible)
+    }
+
+    func testBackgroundOnlyAndStandbyStayNonPresentingAcrossPassiveAndPreviewRefresh() async {
+        let f = Fixture(); defer { f.outputs.stopAllOutputs() }
+        XCTAssertTrue(f.outputs.openBackgroundOutputs(for: f.a))
+        XCTAssertEqual(f.outputs.tabStatus(workspace: f.a.outputSourceID), "1 output · Background")
+        XCTAssertFalse(f.outputs.isPresenting(workspace: f.a.outputSourceID))
+
+        let program = f.outputs.program(f.a.outputSourceID)
+        program.flow.setPreviewSlides(LyricsParser.parseDocument("Verse\nPreview only").slides)
+        f.load(f.a, "Private current")
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        let bgOrder = program.ownership.beginAction()
+        _ = program.ownership.take(program.id, action: bgOrder)
+        f.outputs.passiveLocal(f.a)
+
+        XCTAssertEqual(
+            f.outputs.tabStatus(workspace: f.a.outputSourceID),
+            "1 output · Background",
+            "Passive/preview refreshes must not promote .backgroundOnly into .presenting."
+        )
+        XCTAssertFalse(f.outputs.isPresenting(workspace: f.a.outputSourceID))
+        XCTAssertFalse(f.a.isPresenting)
+        XCTAssertFalse(f.outputs.snapshot(for: f.house).visible)
+
+        f.a.stopPresentation()
+        f.store.selectProfile(OutputProfile.confidenceID, for: f.house)
+        f.outputs.openNativeOutput(f.house)
+        XCTAssertEqual(f.outputs.tabStatus(workspace: f.a.outputSourceID), "1 output · Standby")
+        f.load(f.a, "Private while standby")
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        let standbyOrder = program.ownership.beginAction()
+        _ = program.ownership.take(program.id, action: standbyOrder)
+        f.outputs.passiveLocal(f.a)
+
+        XCTAssertEqual(
+            f.outputs.tabStatus(workspace: f.a.outputSourceID),
+            "1 output · Standby",
+            "Passive/preview refreshes must not promote .standby into .presenting."
+        )
+        XCTAssertFalse(f.outputs.isPresenting(workspace: f.a.outputSourceID))
+        XCTAssertFalse(f.a.isPresenting)
+        XCTAssertFalse(f.outputs.snapshot(for: f.house).visible)
+    }
+
     private func settle() async { try? await Task.sleep(for: .milliseconds(40)) }
     private func waitForPlayback(_ condition: () -> Bool) async throws {
         let deadline = ProcessInfo.processInfo.systemUptime + 6

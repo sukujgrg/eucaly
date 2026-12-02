@@ -52,6 +52,151 @@ final class OutputCoordinator: ObservableObject {
         let reservation: FileRemovalReservation
         let matches: (URL) -> Bool
     }
+    struct FileRemovalOutcome: Equatable {
+        let finished: Bool
+        let remainingPendingPreviewURLsByWorkspace: [UUID: [URL]]
+    }
+    private struct OpenNativeOutput {
+        let driver: any OutputDestinationDriving
+        let target: ProjectionMonitorTarget
+    }
+    private struct WorkspaceIssue: Equatable {
+        let message: String
+        let reason: IssueReason
+    }
+    @MainActor
+    private final class ConfidenceStandbyController {
+        enum StandbyState: Equatable {
+            case eligible
+            case suppressed
+            case openAutomatic
+            case openExplicit
+        }
+
+        enum ScheduleState: Equatable {
+            case idle
+            case scheduled(explicit: Set<UUID>)
+        }
+
+        struct ProfileReconciliation {
+            let cancelledOwners: Set<UUID>
+            let explicitStandbyIDs: Set<UUID>
+            let automaticRetiredIDs: Set<UUID>
+        }
+
+        private var configurations: [OutputDestinationConfiguration]
+        private var confidenceDestinationIDs: Set<UUID>
+        private var states: [UUID: StandbyState] = [:]
+        private var scheduleState: ScheduleState = .idle
+        private var workspaceReady = false
+
+        init(document: OutputProfileDocument, profile: (UUID) -> OutputProfile?) {
+            configurations = document.destinations
+            confidenceDestinationIDs = Set(document.destinations.filter { profile($0.profileID)?.kind == .confidence }.map(\.id))
+        }
+
+        func state(for id: UUID) -> StandbyState {
+            states[id] ?? .eligible
+        }
+
+        func markWorkspaceReady() {
+            workspaceReady = true
+        }
+
+        func markExplicitOpen(_ id: UUID) {
+            states[id] = .openExplicit
+        }
+
+        func markAutomaticOpen(_ id: UUID) {
+            states[id] = .openAutomatic
+        }
+
+        func suppress(_ id: UUID) {
+            states[id] = .suppressed
+        }
+
+        func clearOpenIfNotSuppressed(_ id: UUID) {
+            if states[id] == .openAutomatic || states[id] == .openExplicit {
+                states[id] = .eligible
+            }
+        }
+
+        func reconcileProfiles(
+            document: OutputProfileDocument,
+            profile: (UUID) -> OutputProfile?,
+            openIDs: [UUID],
+            isProgramActive: (UUID) -> Bool
+        ) -> ProfileReconciliation {
+            let previous = configurations
+            configurations = document.destinations
+            let previousConfidence = confidenceDestinationIDs
+            confidenceDestinationIDs = Set(configurations.filter { profile($0.profileID)?.kind == .confidence }.map(\.id))
+
+            var cancelledOwners: Set<UUID> = []
+            for old in previous where old.enabled {
+                let next = configurations.first { $0.id == old.id }
+                if next == nil || next?.enabled == false || next?.workspaceID != old.workspaceID || next?.monitor != old.monitor {
+                    if let owner = old.workspaceID { cancelledOwners.insert(owner) }
+                }
+            }
+
+            let currentIDs = Set(configurations.map(\.id))
+            states = states.filter { currentIDs.contains($0.key) }
+
+            var explicitStandbyIDs: Set<UUID> = []
+            for row in configurations where row.enabled {
+                let old = previous.first { $0.id == row.id }
+                if old?.enabled != true || old?.monitor != row.monitor || old?.workspaceID != row.workspaceID
+                    || (!previousConfidence.contains(row.id) && confidenceDestinationIDs.contains(row.id)) {
+                    if states[row.id] == .suppressed { states[row.id] = .eligible }
+                    if row.isMonitorDestination, confidenceDestinationIDs.contains(row.id) {
+                        explicitStandbyIDs.insert(row.id)
+                    }
+                }
+            }
+
+            var automaticRetiredIDs: Set<UUID> = []
+            for id in openIDs {
+                if states[id] == .openAutomatic, previousConfidence.contains(id), !confidenceDestinationIDs.contains(id),
+                   let owner = configurations.first(where: { $0.id == id })?.workspaceID, !isProgramActive(owner) {
+                    automaticRetiredIDs.insert(id)
+                }
+            }
+
+            return ProfileReconciliation(
+                cancelledOwners: cancelledOwners,
+                explicitStandbyIDs: explicitStandbyIDs,
+                automaticRetiredIDs: automaticRetiredIDs
+            )
+        }
+
+        func schedule(explicitDestinationIDs: Set<UUID> = [], run: @escaping @MainActor (Set<UUID>) -> Void) {
+            switch scheduleState {
+            case .idle:
+                guard workspaceReady || !explicitDestinationIDs.isEmpty else { return }
+                scheduleState = .scheduled(explicit: explicitDestinationIDs)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    let explicit: Set<UUID>
+                    if case .scheduled(let ids) = self.scheduleState { explicit = ids } else { explicit = [] }
+                    self.scheduleState = .idle
+                    run(explicit)
+                }
+            case .scheduled(var existing):
+                existing.formUnion(explicitDestinationIDs)
+                scheduleState = .scheduled(explicit: existing)
+            }
+        }
+
+        func shouldAutoOpen(_ row: OutputDestinationConfiguration, explicit: Set<UUID>, isConfidence: Bool, isOpen: Bool) -> Bool {
+            (workspaceReady || explicit.contains(row.id))
+                && row.monitor != nil
+                && row.workspaceID != nil
+                && isConfidence
+                && !isOpen
+                && state(for: row.id) == .eligible
+        }
+    }
     let profiles: OutputProfileStore
     let displays: ProjectionDisplayManager
     let network: any NetworkOutputDriving
@@ -61,26 +206,18 @@ final class OutputCoordinator: ObservableObject {
     private let driverFactory: @MainActor () -> any OutputDestinationDriving
     private let captureManager: ScreenCaptureManager?
     private var programs: [UUID: OutputWorkspaceProgram] = [:]
-    private var windows: [UUID: any OutputDestinationDriving] = [:]
-    private var targets: [UUID: ProjectionMonitorTarget] = [:]
+    private var openNativeOutputs: [UUID: OpenNativeOutput] = [:]
     private var displayObservation: UUID?
     private var profileObservation: UUID?
     private var captureObservation: AnyCancellable?
     private var legacyMonitorTarget: ProjectionMonitorTarget?
-    private var standbyConfigurations: [OutputDestinationConfiguration]
-    private var confidenceDestinationIDs: Set<UUID>
-    private var standbySuppressed: Set<UUID> = []
-    private var automaticConfidenceWindows: Set<UUID> = []
-    private var explicitStandbyRequests: Set<UUID> = []
-    private var standbyScheduled = false
-    private var workspaceReady = false
+    private let standby: ConfidenceStandbyController
     private var dismissedNetworkPerformance: Set<UUID> = []
     private var dismissedNetworkFailures: [UUID: String] = [:]
-    private var issues: [UUID: String] = [:]
+    private var workspaceIssues: [UUID: WorkspaceIssue] = [:]
     private var pendingFileRemoval: PendingFileRemoval?
     private var fileAcquisitionTickets: [WeakFileAcquisitionTicket] = []
     private enum IssueReason: Equatable { case presentation, contentAdmission, outputAction(UUID), background, assignment(UUID, ProjectionMonitorTarget), disconnected, transfer, capture, fileAction, appearanceEdit, backgroundAudioEdit }
-    private var issueReasons: [UUID: IssueReason] = [:]
     @Published private(set) var focusedWorkspaceID: UUID?
     @Published private(set) var revision: UInt64 = 0
     @Published private(set) var readiness: [UUID: OutputReadiness] = [:]
@@ -124,15 +261,15 @@ final class OutputCoordinator: ObservableObject {
     var media: OutputMediaRuntime { focusedProgram.media }
     var ownership: OutputOwnership { focusedProgram.ownership }
     var actionClock: OutputActionClock { focusedProgram.actionClock }
-    var isRunning: Bool { !windows.isEmpty || !network.activeIDs.isEmpty }
+    var isRunning: Bool { !openNativeOutputs.isEmpty || !network.activeIDs.isEmpty }
     var isPresenting: Bool { isPresenting(workspace: focusedProgram.id) }
     var hasEnabledConfidenceOutput: Bool { hasEnabledConfidenceOutput(workspace: focusedProgram.id) }
     var hasOpenAudienceOutput: Bool { hasOpenAudienceOutput(workspace: focusedProgram.id) }
     var audienceTarget: ProjectionMonitorTarget? { audienceTarget(workspace: focusedProgram.id) }
-    func audienceTarget(workspace: UUID) -> ProjectionMonitorTarget? { audienceDestination(workspace: workspace).flatMap { targets[$0.id] } }
+    func audienceTarget(workspace: UUID) -> ProjectionMonitorTarget? { audienceDestination(workspace: workspace).flatMap { openNativeOutputs[$0.id]?.target } }
     var audienceIdentity: (UInt32?, UUID?) {
-        guard let destination = audienceDestination(workspace: focusedProgram.id), let driver = windows[destination.id] else { return (nil, nil) }
-        return (driver.windowNumber, driver.generation)
+        guard let destination = audienceDestination(workspace: focusedProgram.id), let output = openNativeOutputs[destination.id] else { return (nil, nil) }
+        return (output.driver.windowNumber, output.driver.generation)
     }
 
     init(profiles: OutputProfileStore, displays: ProjectionDisplayManager, retainsPreparedSessions: Bool = false,
@@ -145,8 +282,8 @@ final class OutputCoordinator: ObservableObject {
         self.keyWindow = keyWindow
         self.captureManager = captureManager ?? (AppLaunchContext.isRunningTests ? nil : .shared)
         self.network = network ?? NetworkOutputRouter(); self.sleepPrevention = sleepPrevention; self.driverFactory = driverFactory
-        standbyConfigurations = profiles.document.destinations; legacyMonitorTarget = displays.target
-        confidenceDestinationIDs = Set(profiles.document.destinations.filter { profiles.profile($0.profileID)?.kind == .confidence }.map(\.id))
+        legacyMonitorTarget = displays.target
+        standby = ConfidenceStandbyController(document: profiles.document, profile: { profiles.profile($0) })
         for (index, record) in profiles.document.workspaces.enumerated() {
             programs[record.id] = OutputWorkspaceProgram(id: record.id, media: index == 0 ? media ?? OutputMediaRuntime() : OutputMediaRuntime())
         }
@@ -267,16 +404,21 @@ final class OutputCoordinator: ObservableObject {
     func reportAppearanceEditIssue(_ message: String?, workspace: UUID) {
         guard profiles.document.workspaces.contains(where: { $0.id == workspace }) else { return }
         if let message { setIssue(message, workspace: workspace, reason: .appearanceEdit) }
-        else if case .appearanceEdit? = issueReasons[workspace] { setIssue(nil, workspace: workspace) }
+        else if case .appearanceEdit? = workspaceIssues[workspace]?.reason { setIssue(nil, workspace: workspace) }
     }
     func reportBackgroundAudioEditIssue(_ message: String?, workspace: UUID) {
         guard profiles.document.workspaces.contains(where: { $0.id == workspace }) else { return }
         if let message { setIssue(message, workspace: workspace, reason: .backgroundAudioEdit) }
-        else if case .backgroundAudioEdit? = issueReasons[workspace] { setIssue(nil, workspace: workspace) }
+        else if case .backgroundAudioEdit? = workspaceIssues[workspace]?.reason { setIssue(nil, workspace: workspace) }
     }
     @discardableResult
     func finishFileRemoval(_ reservation: FileRemovalReservation, removed: Bool, resultingURL: URL? = nil) -> Bool {
-        guard let pending = pendingFileRemoval, pending.reservation == reservation else { return false }
+        completeFileRemoval(reservation, removed: removed, resultingURL: resultingURL).finished
+    }
+    func completeFileRemoval(_ reservation: FileRemovalReservation, removed: Bool, resultingURL: URL? = nil) -> FileRemovalOutcome {
+        guard let pending = pendingFileRemoval, pending.reservation == reservation else {
+            return FileRemovalOutcome(finished: false, remainingPendingPreviewURLsByWorkspace: [:])
+        }
         let sourceMatches = pending.matches
         let trashURL = resultingURL?.standardizedFileURL
         let completedMatches: (URL) -> Bool = { url in
@@ -291,15 +433,21 @@ final class OutputCoordinator: ObservableObject {
             }
         }
         pendingFileRemoval = nil
+        var remainingPendingByWorkspace: [UUID: [URL]] = [:]
         for state in Array(programs.values) {
-            if removed { state.flow.removePreviewFile(matching: completedMatches) }
+            if removed {
+                let remaining = state.flow.removePreviewFileReturningRemainingPendingURLs(matching: completedMatches)
+                if !remaining.isEmpty {
+                    remainingPendingByWorkspace[state.id] = remaining
+                }
+            }
             if state.media.finishFileRemoval(reservationID: reservation.id, matching: completedMatches, removed: removed) {
                 // Retry only this operation's deferred unrelated/failed intents.
                 // Other workspaces keep their playback untouched.
                 refreshMedia(state, publish: true)
             }
         }
-        return true
+        return FileRemovalOutcome(finished: true, remainingPendingPreviewURLsByWorkspace: remainingPendingByWorkspace)
     }
     private func currentFileURLs(in session: PresentationSession) -> Set<URL> {
         var urls = Set((session.presentationDocument?.sourceURLs ?? []).map(\.standardizedFileURL))
@@ -341,7 +489,7 @@ final class OutputCoordinator: ObservableObject {
     func reportWindowCaptureIssue(_ message: String?, workspace: UUID) {
         guard profiles.document.workspaces.contains(where: { $0.id == workspace }) else { return }
         if message != nil { setIssue(message, workspace: workspace, reason: .capture) }
-        else if case .capture? = issueReasons[workspace] { setIssue(nil, workspace: workspace) }
+        else if case .capture? = workspaceIssues[workspace]?.reason { setIssue(nil, workspace: workspace) }
     }
     private func receiveWindowCaptureIssue(_ issue: WindowCaptureIssue) {
         if let workspace = issue.workspaceID {
@@ -383,7 +531,7 @@ final class OutputCoordinator: ObservableObject {
             state.retainedSession = nil
         }
         if audioSession?.outputSourceID == id { audioWeak = nil; retainedAudio = nil }
-        issues[id] = nil; issueReasons[id] = nil
+        workspaceIssues[id] = nil
         if focusedWorkspaceID == id { focusedWorkspaceID = profiles.document.workspaces.first?.id }
         changed()
         return true
@@ -405,7 +553,7 @@ final class OutputCoordinator: ObservableObject {
     }
     func workspaceWindowReady(_ session: PresentationSession) {
         guard profiles.document.workspaces.contains(where: { $0.id == session.outputSourceID }) else { return }
-        focusWorkspace(session); workspaceReady = true; scheduleConfidenceStandby()
+        focusWorkspace(session); standby.markWorkspaceReady(); scheduleConfidenceStandby()
     }
     func destination(_ id: UUID) -> OutputDestinationConfiguration? { profiles.document.destinations.first { $0.id == id } }
     func destinations(workspace: UUID) -> [OutputDestinationConfiguration] { profiles.document.destinations.filter { $0.workspaceID == workspace } }
@@ -432,7 +580,7 @@ final class OutputCoordinator: ObservableObject {
             || hasStandaloneLocalAudio(workspace: workspace)
     }
     func hasOpenNativeOutput(workspace: UUID) -> Bool {
-        destinations(workspace: workspace).contains { $0.enabled && $0.isMonitorDestination && windows[$0.id] != nil }
+        destinations(workspace: workspace).contains { $0.enabled && $0.isMonitorDestination && openNativeOutputs[$0.id] != nil }
     }
     func hasStandaloneLocalAudio(workspace: UUID) -> Bool {
         programs[workspace]?.session?.backgroundAudioHasStandaloneLocalRoute == true
@@ -447,14 +595,14 @@ final class OutputCoordinator: ObservableObject {
     }
     func session(for destination: UUID) -> PresentationSession? { self.destination(destination)?.workspaceID.flatMap { programs[$0]?.session } }
     func media(for destination: UUID) -> OutputMediaRuntime? { self.destination(destination)?.workspaceID.flatMap { programs[$0]?.media } }
-    func isOpen(_ id: UUID) -> Bool { windows[id] != nil || network.activeIDs.contains(id) }
+    func isOpen(_ id: UUID) -> Bool { openNativeOutputs[id] != nil || network.activeIDs.contains(id) }
     func isRunning(workspace: UUID) -> Bool { destinations(workspace: workspace).contains { isOpen($0.id) } }
-    func isPresenting(workspace: UUID) -> Bool { programs[workspace]?.started == true && isRunning(workspace: workspace) }
+    func isPresenting(workspace: UUID) -> Bool { programs[workspace]?.isStarted == true && isRunning(workspace: workspace) }
     func hasEnabledConfidenceOutput(workspace: UUID) -> Bool {
         destinations(workspace: workspace).contains { $0.enabled && $0.isMonitorDestination && profiles.profile($0.profileID)?.kind == .confidence }
     }
     func hasOpenAudienceOutput(workspace: UUID) -> Bool {
-        destinations(workspace: workspace).contains { $0.enabled && profiles.profile($0.profileID)?.kind == .audience && windows[$0.id] != nil }
+        destinations(workspace: workspace).contains { $0.enabled && profiles.profile($0.profileID)?.kind == .audience && openNativeOutputs[$0.id] != nil }
     }
     /// Settings and sidebar selection feed the same output appearance model.
     /// Mixed configurations hide together, then show together on the next toggle.
@@ -464,7 +612,7 @@ final class OutputCoordinator: ObservableObject {
         return backgrounds.isEmpty ? nil : backgrounds.contains(where: \.visible)
     }
     private func audienceDestination(workspace: UUID) -> OutputDestinationConfiguration? {
-        destinations(workspace: workspace).first { $0.enabled && $0.isMonitorDestination && profiles.profile($0.profileID)?.kind == .audience && windows[$0.id] != nil }
+        destinations(workspace: workspace).first { $0.enabled && $0.isMonitorDestination && profiles.profile($0.profileID)?.kind == .audience && openNativeOutputs[$0.id] != nil }
     }
     func thumbnailProfile(workspace: UUID) -> OutputProfile {
         let rows = destinations(workspace: workspace).filter(\.enabled)
@@ -484,7 +632,14 @@ final class OutputCoordinator: ObservableObject {
         let count = rows.filter { isOpen($0.id) }.count
         if count > 0 {
             let state = programs[workspace]
-            let activity = state?.started == true ? (state?.snapshot.visible == true ? "Live" : "Hidden") : state?.backgroundOpen == true ? "Background" : "Standby"
+            let activity: String
+            switch state?.phase ?? .standby {
+            case .presenting(.live): activity = "Live"
+            case .presenting(.hidden): activity = "Hidden"
+            case .presenting(.cleared): activity = "Cleared"
+            case .backgroundOnly: activity = "Background"
+            case .standby, .stopped: activity = "Standby"
+            }
             let blank = state?.snapshot.localMedia.map { !OutputContentClassifier.supportsNetworkOutput($0) } == true && rows.contains { $0.isNetworkDestination && isOpen($0.id) }
             return "\(count) output\(count == 1 ? "" : "s") · " + activity + (blank ? " · " + networkOutputNames(rows) + " blank" : "")
         }
@@ -511,7 +666,7 @@ final class OutputCoordinator: ObservableObject {
         if let problem = fileAdmissionProblem(in: session) {
             setIssue(problem, workspace: workspaceID ?? session.outputSourceID, reason: .transfer); return false
         }
-        let transferringProgram = isOpen(id) && row.workspaceID.flatMap { programs[$0]?.started } == true
+        let transferringProgram = isOpen(id) && row.workspaceID.flatMap { programs[$0]?.isStarted } == true
         var proposed = destinations(workspace: session.outputSourceID); proposed.append(row)
         if let slide = session.currentSlide, row.isNetworkDestination, !OutputContentClassifier.supportsNetworkOutput(slide) {
             setIssue("Cannot move \(profiles.destinationLabel(row)) to \(profiles.workspaceName(session.outputSourceID)). \(networkOutputNames([row])) supports lyrics, PDFs, images and video files. Choose supported Current content before moving this output.",
@@ -530,15 +685,14 @@ final class OutputCoordinator: ObservableObject {
         if let previous = row.workspaceID { cancelRequests(program(previous)) }
         let state = program(session.outputSourceID); cancelRequests(state)
         if transferringProgram {
-            let show = state.started ? state.snapshot.visible : true
-            state.started = true
-            accept(session, into: state, visible: show)
+            let show = state.isStarted ? state.snapshot.visible : true
+            accept(session, into: state, visible: show, activate: true)
         }
         profiles.edit { doc in
             if let index = doc.destinations.firstIndex(where: { $0.id == id }) { doc.destinations[index].workspaceID = session.outputSourceID }
         }
         setIssue(nil, workspace: session.outputSourceID)
-        if let workspaceID, case .transfer? = issueReasons[workspaceID] { setIssue(nil, workspace: workspaceID) }
+        if let workspaceID, case .transfer? = workspaceIssues[workspaceID]?.reason { setIssue(nil, workspace: workspaceID) }
         changed()
         return destination(id)?.workspaceID == session.outputSourceID
     }
@@ -551,7 +705,7 @@ final class OutputCoordinator: ObservableObject {
         let state = program(owner)
         // Joining a live program must use its accepted content and visibility.
         // Current may contain a rejected replacement, and Start is not Show.
-        if state.started && isRunning(workspace: owner) {
+        if state.isStarted && isRunning(workspace: owner) {
             let publishesText = state.snapshot.visible
                 && (state.snapshot.localMedia.map(OutputContentClassifier.supportsNetworkOutput) ?? true)
             if let problem = networkRenderProblem(content: publishesText ? state.snapshot.current : .empty, rows: [row]) {
@@ -562,7 +716,7 @@ final class OutputCoordinator: ObservableObject {
                 return
             }
             let rejectedCurrent: Bool = {
-                if case .contentAdmission? = issueReasons[owner] { return !currentMatchesAcceptedProgram(workspace: owner) }
+                if case .contentAdmission? = workspaceIssues[owner]?.reason { return !currentMatchesAcceptedProgram(workspace: owner) }
                 return false
             }()
             if !rejectedCurrent { setIssue(nil, workspace: owner) }
@@ -601,11 +755,10 @@ final class OutputCoordinator: ObservableObject {
             setIssue(profiles.monitorConflictNotice ?? "Choose an available output assigned to this workspace in Manage Outputs before presenting.", workspace: state.id); return false
         }
         if let slide = session.currentSlide, !OutputContentClassifier.supportsNetworkOutput(slide),
-           !rows.contains(where: { windows[$0.id] != nil }) {
+           !rows.contains(where: { openNativeOutputs[$0.id] != nil }) {
             setIssue("This content needs an available native output.", workspace: state.id, reason: .contentAdmission); return false
         }
-        state.started = true
-        accept(session, into: state, visible: show)
+        accept(session, into: state, visible: show, activate: true)
         setIssue(nil, workspace: state.id); changed(workspace: state.id)
         return true
     }
@@ -615,10 +768,11 @@ final class OutputCoordinator: ObservableObject {
         let kind: OutputContentSnapshot.Kind = slide.map {
             $0.videoURL != nil ? .video : $0.pdfURL != nil ? .pdf : $0.imageURL != nil ? .image : $0.captureWindowID != nil ? .capturedWindow : .lyrics
         } ?? .empty
-        state.snapshot = .init(source: state.id, kind: kind, current: OutputContentAdapter.text(for: slide),
+        let next = OutputContentSnapshot(source: state.id, kind: kind, current: OutputContentAdapter.text(for: slide),
             next: session.currentSlideID.flatMap { session.slideIndex(for: $0) }.flatMap { session.slide(at: $0 + 1) }.map { OutputContentAdapter.text(for: $0) },
             visible: visible, revision: state.snapshot.revision &+ 1, documentRevision: session.documentRevision,
             localMedia: slide, acceptedPDF: slide?.pdfURL.flatMap { session.pdfDocumentCache.acceptedSource(for: $0) })
+        state.acceptSnapshot(next, activate: activate)
     }
     private func presentationProblem(for slide: Slide?, rows: [OutputDestinationConfiguration]) -> String? {
         presentationTypeProblem(for: slide, rows: rows)
@@ -643,13 +797,13 @@ final class OutputCoordinator: ObservableObject {
     }
     /// Passive UI query: never prepares a closed workspace or changes output.
     func currentMatchesAcceptedProgram(workspace: UUID) -> Bool {
-        guard let state = programs[workspace], state.started, let session = state.session else { return true }
+        guard let state = programs[workspace], state.isStarted, let session = state.session else { return true }
         if state.snapshot.localMedia == nil && session.currentSlide == nil { return true }
         return state.snapshot.documentRevision == session.documentRevision
             && state.snapshot.localMedia?.id == session.currentSlide?.id
     }
     private func retainedProgramNotice(_ message: String, workspace: UUID) -> String {
-        guard let state = programs[workspace], state.started, isRunning(workspace: workspace),
+        guard let state = programs[workspace], state.isStarted, isRunning(workspace: workspace),
               hasAcceptedForeground(workspace: workspace) else { return message }
         let slide = state.snapshot.localMedia
         let name = (slide?.videoURL ?? slide?.pdfURL ?? slide?.imageURL)?.lastPathComponent
@@ -691,16 +845,15 @@ final class OutputCoordinator: ObservableObject {
         if let session, !profiles.document.workspaces.contains(where: { $0.id == session.outputSourceID }) { return }
         let state = (session.map { program($0.outputSourceID) }) ?? commandProgram
         cancelRequests(state); state.ownership.revoke()
-        if state.snapshot.visible { state.snapshot.visible = false; state.snapshot.revision &+= 1 }
+        state.hide()
         changed(workspace: state.id)
     }
     func clear(for session: PresentationSession? = nil) {
         if let session, !profiles.document.workspaces.contains(where: { $0.id == session.outputSourceID }) { return }
         let state = (session.map { program($0.outputSourceID) }) ?? commandProgram
         cancelRequests(state); state.ownership.revoke()
-        state.snapshot.current = .empty; state.snapshot.next = nil; state.snapshot.localMedia = nil; state.snapshot.acceptedPDF = nil; state.snapshot.kind = .empty
-        state.snapshot.revision &+= 1
-        if case .contentAdmission? = issueReasons[state.id] { setIssue(nil, workspace: state.id) }
+        state.clear()
+        if case .contentAdmission? = workspaceIssues[state.id]?.reason { setIssue(nil, workspace: state.id) }
         changed(workspace: state.id)
     }
     /// Ordinary stop is workspace scoped. Stop All Outputs is deliberately separate.
@@ -715,11 +868,10 @@ final class OutputCoordinator: ObservableObject {
     }
     private func stopProgram(workspace: UUID) {
         guard profiles.document.workspaces.contains(where: { $0.id == workspace }) else { return }
-        let state = program(workspace); cancelRequests(state); state.ownership.revoke(); state.started = false; state.backgroundOpen = false
+        let state = program(workspace); cancelRequests(state); state.stop()
         for row in destinations(workspace: workspace) {
-            standbySuppressed.insert(row.id); closeDestination(row.id); network.stop(row.id)
+            standby.suppress(row.id); closeDestination(row.id); network.stop(row.id)
         }
-        state.snapshot = .init(source: workspace, visible: false, revision: state.snapshot.revision &+ 1)
     }
     func stopAllOutputs() {
         for id in Array(programs.keys) { stopProgram(workspace: id) }
@@ -728,16 +880,16 @@ final class OutputCoordinator: ObservableObject {
     }
     func closeOutput(_ id: UUID) {
         guard let owner = destination(id)?.workspaceID else { return }
-        cancelRequests(program(owner)); standbySuppressed.insert(id)
+        cancelRequests(program(owner)); standby.suppress(id)
         closeDestination(id); network.stop(id); changed(workspace: owner)
     }
     func destinationClosed(_ id: UUID, generation: UUID) {
-        guard windows[id]?.generation == generation else { return }; closeOutput(id)
+        guard openNativeOutputs[id]?.driver.generation == generation else { return }; closeOutput(id)
     }
     private func closeDestination(_ id: UUID) {
-        automaticConfidenceWindows.remove(id)
-        windows.removeValue(forKey: id)?.close(); targets[id] = nil; displays.unlock(owner: id); readiness[id] = .closed
-        if windows.isEmpty { sleepPrevention.stop() }
+        standby.clearOpenIfNotSuppressed(id)
+        openNativeOutputs.removeValue(forKey: id)?.driver.close(); displays.unlock(owner: id); readiness[id] = .closed
+        if openNativeOutputs.isEmpty { sleepPrevention.stop() }
     }
     func openConfidence(_ id: UUID) {
         guard let row = destination(id), row.isMonitorDestination,
@@ -759,7 +911,7 @@ final class OutputCoordinator: ObservableObject {
                      workspace: row.workspaceID, reason: .outputAction(id))
             return
         }
-        automaticConfidenceWindows.remove(id)
+        standby.markExplicitOpen(id)
         setIssue(nil, workspace: row.workspaceID); changed(workspace: row.workspaceID)
     }
     func openBackgroundOutputs(for session: PresentationSession? = nil) -> Bool {
@@ -770,7 +922,7 @@ final class OutputCoordinator: ObservableObject {
         guard openDestinations(destinations(workspace: state.id).filter { $0.enabled && $0.isMonitorDestination }), isRunning(workspace: state.id) else {
             setIssue("Background visuals need an available native output.", workspace: state.id, reason: .background); return false
         }
-        state.backgroundOpen = true; state.snapshot.visible = false; changed(workspace: state.id); return true
+        state.openBackground(); changed(workspace: state.id); return true
     }
     private func availableDestinations(_ rows: [OutputDestinationConfiguration]) -> [OutputDestinationConfiguration] {
         let conflicts = profiles.conflictingDestinationIDs
@@ -778,7 +930,7 @@ final class OutputCoordinator: ObservableObject {
             guard row.enabled, !conflicts.contains(row.id) else { return false }
             if row.networkSettings?.isValid == true { return true }
             guard let target = row.monitor, displays.resolve(target) != nil else { return false }
-            return windows[row.id] != nil || !displays.isReserved(target)
+            return openNativeOutputs[row.id] != nil || !displays.isReserved(target)
         }
     }
     private func openDestinations(_ rows: [OutputDestinationConfiguration]) -> Bool {
@@ -789,27 +941,34 @@ final class OutputCoordinator: ObservableObject {
         }
         return ready
     }
-    private func openDestination(_ row: OutputDestinationConfiguration, activate: Bool) -> Bool {
+    private func openDestination(_ row: OutputDestinationConfiguration, activate: Bool, automatic: Bool = false) -> Bool {
         guard row.workspaceID != nil, profiles.profile(row.profileID) != nil else { return false }
-        if activate { automaticConfidenceWindows.remove(row.id) }
-        if windows[row.id] != nil { return true }
+        if openNativeOutputs[row.id] != nil {
+            if activate || !automatic { standby.markExplicitOpen(row.id) }
+            return true
+        }
         guard let target = row.monitor, let monitor = displays.resolve(target) else { readiness[row.id] = .displayMissing; return false }
         guard !displays.isReserved(target) else { readiness[row.id] = .unavailable; return false }
         let driver = driverFactory()
         guard driver.open(monitor: monitor, coordinator: self, destinationID: row.id, activate: activate) else { readiness[row.id] = .unavailable; return false }
-        windows[row.id] = driver; targets[row.id] = target; displays.lock(target, owner: row.id)
-        readiness[row.id] = .ready; standbySuppressed.remove(row.id); sleepPrevention.start(); return true
+        openNativeOutputs[row.id] = OpenNativeOutput(driver: driver, target: target); displays.lock(target, owner: row.id)
+        readiness[row.id] = .ready
+        if automatic { standby.markAutomaticOpen(row.id) } else { standby.markExplicitOpen(row.id) }
+        sleepPrevention.start(); return true
     }
     private func scheduleConfidenceStandby(explicitDestinationIDs: Set<UUID> = []) {
-        explicitStandbyRequests.formUnion(explicitDestinationIDs)
-        guard workspaceReady || !explicitStandbyRequests.isEmpty, !standbyScheduled else { return }; standbyScheduled = true
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }; self.standbyScheduled = false
-            let explicit = self.explicitStandbyRequests; self.explicitStandbyRequests.removeAll()
-            guard self.profiles.recoveryNotice == nil else { return }
-            for row in self.availableDestinations(self.profiles.document.destinations) where (self.workspaceReady || explicit.contains(row.id)) && row.monitor != nil && row.workspaceID != nil && self.profiles.profile(row.profileID)?.kind == .confidence && self.windows[row.id] == nil && !self.standbySuppressed.contains(row.id) {
-                if self.openDestination(row, activate: false) { self.automaticConfidenceWindows.insert(row.id) }
-                else { self.standbySuppressed.insert(row.id) }
+        standby.schedule(explicitDestinationIDs: explicitDestinationIDs) { [weak self] explicit in
+            guard let self, self.profiles.isEditable else { return }
+            for row in self.availableDestinations(self.profiles.document.destinations)
+                where self.standby.shouldAutoOpen(
+                    row,
+                    explicit: explicit,
+                    isConfidence: self.profiles.profile(row.profileID)?.kind == .confidence,
+                    isOpen: self.openNativeOutputs[row.id] != nil
+                ) {
+                if !self.openDestination(row, activate: false, automatic: true) {
+                    self.standby.suppress(row.id)
+                }
             }
             self.changed()
         }
@@ -818,18 +977,21 @@ final class OutputCoordinator: ObservableObject {
         displays.problem(for: target) ?? profiles.monitorAssignmentProblem(for: target, excluding: destinationID)
     }
     @discardableResult func assignMonitor(_ target: ProjectionMonitorTarget?, to id: UUID) -> Bool {
-        guard windows[id] == nil, let row = destination(id), row.isMonitorDestination else { return false }
+        guard profiles.isEditable, openNativeOutputs[id] == nil,
+              let row = destination(id), row.isMonitorDestination else { return false }
         if let target, let problem = monitorAssignmentProblem(for: target, destinationID: id) {
             // Keep a failed Show request eligible for revalidation after this
             // assignment attempt. Fixing one row need not resolve its content constraint.
             let reason: IssueReason
-            if let owner = row.workspaceID, case .presentation? = issueReasons[owner] { reason = .presentation }
+            if let owner = row.workspaceID, case .presentation? = workspaceIssues[owner]?.reason { reason = .presentation }
             else { reason = .assignment(id, target) }
             setIssue(problem, workspace: row.workspaceID, reason: reason); return false
         }
         if id == profiles.document.destinations.first?.id, !displays.setSelection(target, owner: id) { return false }
-        profiles.edit { doc in if let i = doc.destinations.firstIndex(where: { $0.id == id }) { doc.destinations[i].monitor = target } }
-        if let owner = row.workspaceID, case .assignment? = issueReasons[owner] { setIssue(nil, workspace: owner) }
+        guard profiles.edit({ doc in
+            if let i = doc.destinations.firstIndex(where: { $0.id == id }) { doc.destinations[i].monitor = target }
+        }) else { return false }
+        if let owner = row.workspaceID, case .assignment? = workspaceIssues[owner]?.reason { setIssue(nil, workspace: owner) }
         refreshIssues(); return true
     }
     func destinationStatuses() -> [OutputDestinationStatus] {
@@ -846,54 +1008,46 @@ final class OutputCoordinator: ObservableObject {
                 case .failed: state = .unavailable
                 }
             } else if let target = row.monitor, displays.resolve(target) != nil {
-                state = windows[row.id] != nil ? .ready : displays.isReserved(target) ? .unavailable : .closed
+                state = openNativeOutputs[row.id] != nil ? .ready : displays.isReserved(target) ? .unavailable : .closed
             } else { state = .displayMissing }
             return .init(id: row.id, name: row.name, profileID: row.profileID, readiness: state)
         }
     }
     private func profilesChanged() {
         network.reconcile(profiles.document)
-        let previous = standbyConfigurations; standbyConfigurations = profiles.document.destinations
-        let previousConfidence = confidenceDestinationIDs
-        confidenceDestinationIDs = Set(standbyConfigurations.filter { profiles.profile($0.profileID)?.kind == .confidence }.map(\.id))
-        for old in previous where old.enabled {
-            let next = destination(old.id)
-            if next == nil || next?.enabled == false || next?.workspaceID != old.workspaceID || next?.monitor != old.monitor {
-                if let owner = old.workspaceID { cancelRequests(program(owner)) }
+        let reconciliation = standby.reconcileProfiles(
+            document: profiles.document,
+            profile: { profiles.profile($0) },
+            openIDs: Array(openNativeOutputs.keys),
+            isProgramActive: { owner in
+                programs[owner]?.isStarted == true || programs[owner]?.isBackgroundOpen == true
             }
-        }
-        standbySuppressed.formIntersection(Set(standbyConfigurations.map(\.id)))
-        var explicitStandby: Set<UUID> = []
-        for row in standbyConfigurations where row.enabled {
-            let old = previous.first { $0.id == row.id }
-            if old?.enabled != true || old?.monitor != row.monitor || old?.workspaceID != row.workspaceID
-                || (!previousConfidence.contains(row.id) && confidenceDestinationIDs.contains(row.id)) {
-                standbySuppressed.remove(row.id)
-                if row.isMonitorDestination, confidenceDestinationIDs.contains(row.id) { explicitStandby.insert(row.id) }
-            }
-        }
-        for id in Array(windows.keys) {
-            if automaticConfidenceWindows.contains(id), previousConfidence.contains(id), !confidenceDestinationIDs.contains(id),
-               let owner = destination(id)?.workspaceID, programs[owner]?.started != true, programs[owner]?.backgroundOpen != true {
+        )
+        for owner in reconciliation.cancelledOwners { cancelRequests(program(owner)) }
+        for id in Array(openNativeOutputs.keys) {
+            if reconciliation.automaticRetiredIDs.contains(id) {
                 closeDestination(id); continue
             }
-            if let row = destination(id), row.enabled, row.workspaceID != nil, row.monitor == targets[id], !profiles.conflictingDestinationIDs.contains(id) { continue }
+            if let row = destination(id), row.enabled, row.workspaceID != nil,
+               row.monitor == openNativeOutputs[id]?.target, !profiles.conflictingDestinationIDs.contains(id) { continue }
             closeDestination(id)
         }
         // Resolve saved missing workspace IDs as unassigned, never as the focused tab.
-        refreshIssues(); changed(); scheduleConfidenceStandby(explicitDestinationIDs: explicitStandby)
+        refreshIssues(); changed(); scheduleConfidenceStandby(explicitDestinationIDs: reconciliation.explicitStandbyIDs)
     }
     private func displaysChanged() {
         let selectionChanged = legacyMonitorTarget != displays.target; legacyMonitorTarget = displays.target
-        if selectionChanged, let first = profiles.document.destinations.first, first.isMonitorDestination, windows[first.id] == nil, first.monitor != displays.target {
+        if profiles.isEditable, selectionChanged,
+           let first = profiles.document.destinations.first, first.isMonitorDestination,
+           openNativeOutputs[first.id] == nil, first.monitor != displays.target {
             profiles.edit { $0.destinations[0].monitor = displays.target }
         }
-        for id in Array(windows.keys) {
-            if let target = targets[id], let monitor = displays.resolve(target), windows[id]?.reposition(monitor: monitor) == true { continue }
+        for (id, output) in Array(openNativeOutputs) {
+            if let monitor = displays.resolve(output.target), output.driver.reposition(monitor: monitor) == true { continue }
             if let owner = destination(id)?.workspaceID {
                 cancelRequests(program(owner)); setIssue("An output monitor disconnected. Show Slides to reopen it after reconnecting.", workspace: owner, reason: .disconnected)
             }
-            standbySuppressed.insert(id); closeDestination(id); readiness[id] = .displayMissing
+            standby.suppress(id); closeDestination(id); readiness[id] = .displayMissing
         }
         refreshIssues(); changed(); scheduleConfidenceStandby()
     }
@@ -953,7 +1107,7 @@ final class OutputCoordinator: ObservableObject {
         let playbackReady = live.contains { $0.isMonitorDestination || network.state($0.id) != .starting }
         state.session?.updateBackgroundAudioLocalPlayback(enabled: localBackgroundAudioEnabled(workspace: state.id))
         state.media.updateProgram(slide: state.snapshot.localMedia, session: state.session,
-            running: state.started && !live.isEmpty, visible: state.snapshot.visible && playbackReady,
+            running: state.isStarted && !live.isEmpty, visible: state.snapshot.visible && playbackReady,
             localAudioEnabled: monitorAudioLocally(workspace: state.id) || live.contains { $0.isMonitorDestination },
             documentRevision: state.snapshot.documentRevision,
             canAcquireFile: { [weak self] in self?.fileAdmissionProblem(for: $0) == nil })
@@ -971,15 +1125,11 @@ final class OutputCoordinator: ObservableObject {
     private func changed(workspace: UUID? = nil) {
         for state in Array(programs.values) where workspace == nil || state.id == workspace {
             let running = isRunning(workspace: state.id)
-            if !running {
-                if state.started {
-                    cancelRequests(state)
-                    if state.snapshot.visible { state.snapshot.visible = false; state.snapshot.revision &+= 1 }
-                }
-                state.started = false; state.backgroundOpen = false; state.ownership.revoke()
+            if state.reconcileRunning(running) {
+                cancelRequests(state)
             }
             refreshMedia(state, publish: true)
-            state.session?.applyOutputState(running: state.started && running, visible: state.snapshot.visible)
+            state.session?.applyOutputState(running: state.isStarted && running, visible: state.snapshot.visible)
         }
         publishIssues()
         // Observers must see the completed ownership/media transaction.
@@ -991,10 +1141,10 @@ final class OutputCoordinator: ObservableObject {
         return row.name + (duplicate ? " (" + (row.networkSettings?.sourceName ?? profiles.workspaceName(row.workspaceID)) + ")" : "") + ": " + message
     }
     private func refreshIssues() {
-        for (id, reason) in issueReasons {
+        for (id, current) in workspaceIssues {
             let message: String?
             let rows = destinations(workspace: id).filter(\.enabled)
-            switch reason {
+            switch current.reason {
             case .presentation:
                 // Configuration failures can resolve without accepting Current.
                 message = presentationProblem(for: programs[id]?.session?.currentSlide, rows: rows)
@@ -1002,9 +1152,9 @@ final class OutputCoordinator: ObservableObject {
             case .contentAdmission:
                 // Changing configuration or preparing a new Current does not
                 // establish that the rejected replacement reached live output.
-                message = issues[id]
+                message = current.message
             case .outputAction(let destinationID):
-                message = destination(destinationID) == nil ? nil : issues[id]
+                message = destination(destinationID) == nil ? nil : current.message
             case .background:
                 message = availableDestinations(rows).contains { $0.monitor != nil } ? nil : "Background visuals need an available native output."
             case .assignment(let destinationID, let target):
@@ -1014,19 +1164,18 @@ final class OutputCoordinator: ObservableObject {
             case .transfer:
                 // A failed move leaves ownership unchanged. Keep its explanation
                 // in the requesting workspace until retry succeeds or dismissal.
-                message = issues[id]
+                message = current.message
             case .capture, .fileAction, .appearanceEdit, .backgroundAudioEdit:
-                message = issues[id]
+                message = current.message
             }
-            setIssue(message, workspace: id, reason: reason)
+            setIssue(message, workspace: id, reason: current.reason)
         }
     }
     private func setIssue(_ message: String?, workspace: UUID?, reason: IssueReason = .presentation) {
         guard let workspace else { issue = message; return }
-        let nextReason = message == nil ? nil : reason
-        if issues[workspace] != message || issueReasons[workspace] != nextReason { objectWillChange.send() }
-        issues[workspace] = message
-        issueReasons[workspace] = nextReason
+        let next = message.map { WorkspaceIssue(message: $0, reason: reason) }
+        if workspaceIssues[workspace] != next { objectWillChange.send() }
+        workspaceIssues[workspace] = next
         publishIssues()
     }
     /// Settings can inspect the saved owner's issue without changing controls
@@ -1042,9 +1191,9 @@ final class OutputCoordinator: ObservableObject {
             guard !dismissedNetworkPerformance.contains(row.id), let notice = network.performanceNotice(row.id) else { return nil }
             return networkMessage(notice, id: row.id)
         }
-        let actionIssue = issues[id].map { message in
-            if case .contentAdmission? = issueReasons[id] { return retainedProgramNotice(message, workspace: id) }
-            return message
+        let actionIssue = workspaceIssues[id].map { current in
+            if case .contentAdmission = current.reason { return retainedProgramNotice(current.message, workspace: id) }
+            return current.message
         }
         let retainedIssue = actionIssue == nil && programs[id]?.snapshot.visible == true
             && hasAcceptedForeground(workspace: id) && !currentMatchesAcceptedProgram(workspace: id)
@@ -1078,11 +1227,11 @@ final class OutputCoordinator: ObservableObject {
     }
 
     deinit {
-        let displays = displays, profiles = profiles, displayObservation = displayObservation, profileObservation = profileObservation, windows = windows
+        let displays = displays, profiles = profiles, displayObservation = displayObservation, profileObservation = profileObservation, openNativeOutputs = openNativeOutputs
         DispatchQueue.main.async {
             if let displayObservation { displays.removeObserver(displayObservation) }
             if let profileObservation { profiles.removeObserver(profileObservation) }
-            for (id, driver) in windows { driver.close(); displays.unlock(owner: id) }
+            for (id, output) in openNativeOutputs { output.driver.close(); displays.unlock(owner: id) }
         }
     }
 }

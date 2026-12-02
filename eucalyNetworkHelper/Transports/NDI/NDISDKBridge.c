@@ -16,22 +16,33 @@ struct eucaly_ndi {
 };
 
 eucaly_ndi *eucaly_ndi_open(const char *path, char *error, size_t error_size) {
+    if (!path) {
+        if (error && error_size > 0) snprintf(error, error_size, "The installed NDI runtime path is missing.");
+        return NULL;
+    }
     eucaly_ndi *ndi = calloc(1, sizeof(*ndi));
     if (!ndi) return NULL;
     ndi->library = dlopen(path, RTLD_LOCAL | RTLD_NOW);
     if (!ndi->library) {
-        snprintf(error, error_size, "The installed NDI runtime could not be loaded.");
+        if (error && error_size > 0) snprintf(error, error_size, "The installed NDI runtime could not be loaded.");
         free(ndi); return NULL;
     }
     const NDIlib_v6_3 *(*load)(void) = dlsym(ndi->library, "NDIlib_v6_3_load");
     if (!load || !(ndi->api = load()) || !ndi->api->initialize()) {
-        snprintf(error, error_size, "Install a compatible NDI 6.3 runtime (tested with 6.3.2).");
+        if (error && error_size > 0) snprintf(error, error_size, "Install a compatible NDI 6.3 runtime (tested with 6.3.2).");
         dlclose(ndi->library); free(ndi); return NULL;
     }
     return ndi;
 }
-const char *eucaly_ndi_version(eucaly_ndi *ndi) { return ndi->api->version(); }
+const char *eucaly_ndi_version(eucaly_ndi *ndi) {
+    if (!ndi || !ndi->api) return "";
+    return ndi->api->version();
+}
 bool eucaly_ndi_create_sender(eucaly_ndi *ndi, const char *name) {
+    if (!ndi || !ndi->api || !name || ndi->sender) return false;
+#if DEBUG
+    if (ndi->receiver) return false;
+#endif
     NDIlib_send_create_t settings = {0};
     settings.p_ndi_name = name;
     // The helper's monotonic scheduler supplies cadence; NDI cannot block control.
@@ -40,14 +51,17 @@ bool eucaly_ndi_create_sender(eucaly_ndi *ndi, const char *name) {
     return ndi->sender != NULL;
 }
 const char *eucaly_ndi_source_name(eucaly_ndi *ndi) {
+    if (!ndi || !ndi->api || !ndi->sender) return NULL;
     const NDIlib_source_t *source = ndi->api->send_get_source_name(ndi->sender);
     return source ? source->p_ndi_name : NULL;
 }
 int eucaly_ndi_connections(eucaly_ndi *ndi) {
+    if (!ndi || !ndi->api || !ndi->sender) return 0;
     return ndi->api->send_get_no_connections(ndi->sender, 0);
 }
 static void send_video(eucaly_ndi *ndi, void *bytes, int width, int height,
                        int stride, NDIlib_FourCC_video_type_e format, int64_t timecode) {
+    if (!ndi || !ndi->api || !ndi->sender || !bytes) return;
     NDIlib_video_frame_v2_t frame = {0};
     frame.xres = width; frame.yres = height;
     frame.FourCC = format;
@@ -67,9 +81,11 @@ void eucaly_ndi_send_yuv(eucaly_ndi *ndi, void *bytes, int width, int height,
                alpha ? NDIlib_FourCC_video_type_UYVA : NDIlib_FourCC_video_type_UYVY, timecode);
 }
 void eucaly_ndi_flush(eucaly_ndi *ndi) {
-    if (ndi->sender) ndi->api->send_send_video_async_v2(ndi->sender, NULL);
+    if (!ndi || !ndi->api || !ndi->sender) return;
+    ndi->api->send_send_video_async_v2(ndi->sender, NULL);
 }
 void eucaly_ndi_send_audio(eucaly_ndi *ndi, const void *bytes, int64_t sample_time) {
+    if (!ndi || !ndi->api || !ndi->sender || !bytes) return;
     NDIlib_audio_frame_v3_t frame = {0};
     frame.sample_rate = 48000; frame.no_channels = 2; frame.no_samples = 960;
     frame.FourCC = NDIlib_FourCC_audio_type_FLTP;
@@ -79,14 +95,19 @@ void eucaly_ndi_send_audio(eucaly_ndi *ndi, const void *bytes, int64_t sample_ti
 }
 void eucaly_ndi_close(eucaly_ndi *ndi) {
     if (!ndi) return;
-    if (ndi->sender) ndi->api->send_destroy(ndi->sender);
+    if (ndi->api) {
+        if (ndi->sender) { ndi->api->send_destroy(ndi->sender); ndi->sender = NULL; }
 #if DEBUG
-    if (ndi->receiver) ndi->api->recv_destroy(ndi->receiver);
+        if (ndi->receiver) { ndi->api->recv_destroy(ndi->receiver); ndi->receiver = NULL; }
 #endif
-    ndi->api->destroy(); dlclose(ndi->library); free(ndi);
+        ndi->api->destroy();
+    }
+    if (ndi->library) dlclose(ndi->library);
+    free(ndi);
 }
 #if DEBUG
 bool eucaly_ndi_create_probe(eucaly_ndi *ndi, const char *source, bool audio_only) {
+    if (!ndi || !ndi->api || !source || ndi->sender || ndi->receiver) return false;
     NDIlib_find_create_t find_settings = {0};
     find_settings.show_local_sources = true;
     NDIlib_find_instance_t finder = ndi->api->find_create_v2(&find_settings);
@@ -114,6 +135,7 @@ bool eucaly_ndi_create_probe(eucaly_ndi *ndi, const char *source, bool audio_onl
     return ndi->receiver != NULL;
 }
 int eucaly_ndi_probe_frame(eucaly_ndi *ndi, void *bytes, size_t capacity, int64_t *timecode) {
+    if (!ndi || !ndi->api || !ndi->receiver || !bytes || !timecode) return -1;
     NDIlib_video_frame_v2_t frame = {0};
     NDIlib_frame_type_e type = ndi->api->recv_capture_v2(ndi->receiver, &frame, NULL, NULL, 100);
     if (type == NDIlib_frame_type_none || type == NDIlib_frame_type_status_change
@@ -134,6 +156,7 @@ int eucaly_ndi_probe_frame(eucaly_ndi *ndi, void *bytes, size_t capacity, int64_
     return valid ? 1 : -1;
 }
 int eucaly_ndi_probe_audio(eucaly_ndi *ndi, eucaly_ndi_audio_observation *observation) {
+    if (!ndi || !ndi->api || !ndi->receiver || !observation) return -1;
     NDIlib_audio_frame_v3_t frame = {0};
     NDIlib_frame_type_e type = ndi->api->recv_capture_v3(ndi->receiver, NULL, &frame, NULL, 100);
     if (type == NDIlib_frame_type_none || type == NDIlib_frame_type_status_change || type == NDIlib_frame_type_source_change) return 0;

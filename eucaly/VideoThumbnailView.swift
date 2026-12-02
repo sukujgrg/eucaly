@@ -4,12 +4,13 @@ import AppKit
 struct VideoThumbnailView: View {
     let url: URL
     let size: CGSize
-    @State private var thumbnail: NSImage?
+    @State private var displayState: ThumbnailDisplayState = .loading
     @State private var thumbnailTask: Task<Void, Never>?
 
     var body: some View {
         Group {
-            if let thumbnail = thumbnail {
+            switch displayState {
+            case .loaded(let thumbnail):
                 ZStack {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(Color.black)
@@ -31,7 +32,22 @@ struct VideoThumbnailView: View {
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .shadow(color: Color.black.opacity(0.18), radius: 6, x: 0, y: 2)
-            } else {
+            case .failed:
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.black.opacity(0.6))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(Color.white.opacity(0.08), lineWidth: 1)
+                        )
+                    Image(systemName: "play.circle.fill")
+                        .font(.system(size: 40))
+                        .foregroundStyle(.white.opacity(0.6))
+                        .accessibilityLabel("Video thumbnail unavailable")
+                }
+                .frame(width: size.width, height: size.height)
+                .shadow(color: Color.black.opacity(0.18), radius: 6, x: 0, y: 2)
+            case .loading:
                 ZStack {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(Color.black.opacity(0.6))
@@ -63,11 +79,11 @@ struct VideoThumbnailView: View {
     }
 
     private func resetAndLoad() {
-        thumbnail = nil
+        displayState = .loading
         scheduleThumbnailLoad()
     }
 
-    private func scheduleThumbnailLoad(debounce: Bool = false) {
+    private func scheduleThumbnailLoad(debounce: Bool = false, retryCount: Int = 0) {
         thumbnailTask?.cancel()
         let requestSize = ThumbnailCacheSizing.quantizedSize(from: size)
         thumbnailTask = Task {
@@ -79,42 +95,20 @@ struct VideoThumbnailView: View {
             let result = await MediaThumbnailLoader.load(for: url, size: requestSize, kind: .video)
             guard !Task.isCancelled else { return }
             switch result {
-            case .loaded(let image): thumbnail = image
+            case .loaded(let image):
+                displayState = .loaded(image)
             case .sourceChanged:
-                thumbnail = nil
-                scheduleThumbnailLoad()
-            case .failed: thumbnail = createPlaceholderImage()
-            case .cancelled: break
+                if retryCount < ThumbnailDisplayState.maximumSourceChangedRetries {
+                    displayState = .loading
+                    scheduleThumbnailLoad(retryCount: retryCount + 1)
+                } else {
+                    displayState = .failed
+                }
+            case .failed:
+                displayState = .failed
+            case .cancelled:
+                break
             }
         }
-    }
-
-    private func createPlaceholderImage() -> NSImage {
-        let image = NSImage(size: NSSize(width: size.width, height: size.height))
-        image.lockFocus()
-
-        // Draw dark background
-        NSColor.black.setFill()
-        NSRect(origin: .zero, size: NSSize(width: size.width, height: size.height)).fill()
-
-        // Draw play icon text
-        let iconSize: CGFloat = min(size.width, size.height) * 0.3
-        let iconRect = NSRect(
-            x: (size.width - iconSize) / 2,
-            y: (size.height - iconSize) / 2,
-            width: iconSize,
-            height: iconSize
-        )
-
-        NSColor.white.withAlphaComponent(0.6).setFill()
-        let path = NSBezierPath()
-        path.move(to: NSPoint(x: iconRect.minX, y: iconRect.minY))
-        path.line(to: NSPoint(x: iconRect.maxX, y: iconRect.midY))
-        path.line(to: NSPoint(x: iconRect.minX, y: iconRect.maxY))
-        path.close()
-        path.fill()
-
-        image.unlockFocus()
-        return image
     }
 }

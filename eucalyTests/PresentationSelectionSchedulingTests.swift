@@ -88,6 +88,146 @@ final class PresentationSelectionSchedulingTests: XCTestCase {
         XCTAssertNil(session.currentSlideID)
     }
 
+    func testApplyOutputStateDoesNotScheduleRedundantPassiveLocalFeedback() async {
+        let store = OutputProfileStore()
+        var output = OutputDestinationConfiguration(
+            name: "Feedback Guard NDI",
+            profileID: OutputProfile.audienceID,
+            monitor: nil
+        )
+        output.ndi = .init(sourceName: "Feedback Guard")
+        store.edit { $0.destinations = [output] }
+        let transport = RecordingNetworkOutput()
+        let displays = ProjectionDisplayManager(displays: { [] })
+        let outputs = OutputCoordinator(profiles: store, displays: displays, network: transport)
+        defer { outputs.stopAllOutputs() }
+        let session = PresentationSession(
+            projectionDisplays: displays,
+            outputCoordinator: outputs,
+            workspaceID: OutputWorkspaceRecord.primaryID
+        )
+        session.setSlides(makeSlides())
+        session.showSlides()
+        await drainMainQueue()
+
+        let revisionBefore = outputs.revision
+        let snapshotRevisionBefore = outputs.snapshot(for: output.id).revision
+        let publishedBefore = transport.snapshots.count
+        var changeCount = 0
+        let observation = session.objectWillChange.sink { changeCount += 1 }
+
+        session.applyOutputState(running: true, visible: false)
+        XCTAssertGreaterThan(changeCount, 0)
+        XCTAssertTrue(session.isPresenting)
+        XCTAssertFalse(session.areSlidesVisible)
+
+        await drainMainQueue()
+
+        XCTAssertEqual(
+            outputs.revision,
+            revisionBefore,
+            "applyOutputState(running:visible:) must not schedule a redundant passiveLocal callback."
+        )
+        XCTAssertEqual(outputs.snapshot(for: output.id).revision, snapshotRevisionBefore)
+        XCTAssertEqual(transport.snapshots.count, publishedBefore)
+        XCTAssertFalse(session.areSlidesVisible, "Redundant passiveLocal must not overwrite applied visibility.")
+
+        let changesBeforeNoOp = changeCount
+        session.applyOutputState(running: true, visible: false)
+        XCTAssertEqual(changeCount, changesBeforeNoOp, "Unchanged applyOutputState must not republish objectWillChange.")
+
+        let revisionBeforeStop = outputs.revision
+        let snapshotRevisionBeforeStop = outputs.snapshot(for: output.id).revision
+        let publishedBeforeStop = transport.snapshots.count
+        session.applyOutputState(running: false, visible: false)
+        await drainMainQueue()
+
+        XCTAssertFalse(session.isPresenting)
+        XCTAssertEqual(outputs.revision, revisionBeforeStop)
+        XCTAssertEqual(outputs.snapshot(for: output.id).revision, snapshotRevisionBeforeStop)
+        XCTAssertEqual(transport.snapshots.count, publishedBeforeStop)
+        withExtendedLifetime(observation) {}
+    }
+
+    func testShowSlidesAndStopPresentationDoNotScheduleRedundantPassiveLocal() async {
+        let store = OutputProfileStore()
+        var output = OutputDestinationConfiguration(
+            name: "Show Stop Guard NDI",
+            profileID: OutputProfile.audienceID,
+            monitor: nil
+        )
+        output.ndi = .init(sourceName: "Show Stop Guard")
+        store.edit { $0.destinations = [output] }
+        let transport = RecordingNetworkOutput()
+        let displays = ProjectionDisplayManager(displays: { [] })
+        let outputs = OutputCoordinator(profiles: store, displays: displays, network: transport)
+        defer { outputs.stopAllOutputs() }
+        let session = PresentationSession(
+            projectionDisplays: displays,
+            outputCoordinator: outputs,
+            workspaceID: OutputWorkspaceRecord.primaryID
+        )
+        session.setSlides(makeSlides())
+        await drainMainQueue()
+
+        var changeCount = 0
+        let observation = session.objectWillChange.sink { changeCount += 1 }
+
+        // showSlides() applies output state synchronously; it must not enqueue a deferred passiveLocal bump.
+        session.showSlides()
+        XCTAssertTrue(session.isPresenting)
+        XCTAssertTrue(session.areSlidesVisible)
+        XCTAssertEqual(changeCount, 1, "showSlides() must publish objectWillChange once via applyOutputState, not twice.")
+        let revisionAfterShow = outputs.revision
+        let snapshotRevisionAfterShow = outputs.snapshot(for: output.id).revision
+        let publishedAfterShow = transport.snapshots.count
+        await drainMainQueue()
+        XCTAssertEqual(outputs.revision, revisionAfterShow, "showSlides() must not enqueue a redundant passiveLocal revision bump.")
+        XCTAssertEqual(outputs.snapshot(for: output.id).revision, snapshotRevisionAfterShow)
+        XCTAssertEqual(transport.snapshots.count, publishedAfterShow)
+
+        // Recovering from hidden via showSlides() must also avoid a redundant passiveLocal bump.
+        session.hideSlides()
+        await drainMainQueue()
+        changeCount = 0
+        session.showSlides()
+        XCTAssertEqual(changeCount, 1)
+        let revisionAfterUnhide = outputs.revision
+        let snapshotRevisionAfterUnhide = outputs.snapshot(for: output.id).revision
+        let publishedAfterUnhide = transport.snapshots.count
+        await drainMainQueue()
+        XCTAssertEqual(outputs.revision, revisionAfterUnhide)
+        XCTAssertEqual(outputs.snapshot(for: output.id).revision, snapshotRevisionAfterUnhide)
+        XCTAssertEqual(transport.snapshots.count, publishedAfterUnhide)
+
+        // stopPresentation() must not enqueue a deferred passiveLocal or double-publish objectWillChange,
+        // even if showSlides() immediately re-establishes ownership in the same main turn.
+        changeCount = 0
+        session.stopPresentation()
+        XCTAssertFalse(session.isPresenting)
+        XCTAssertEqual(changeCount, 1, "stopPresentation() must publish objectWillChange once via applyOutputState, not twice.")
+        session.showSlides()
+        let revisionAfterRestart = outputs.revision
+        let snapshotRevisionAfterRestart = outputs.snapshot(for: output.id).revision
+        let publishedAfterRestart = transport.snapshots.count
+        await drainMainQueue()
+        XCTAssertEqual(outputs.revision, revisionAfterRestart, "stopPresentation() must not leave a queued passiveLocal behind.")
+        XCTAssertEqual(outputs.snapshot(for: output.id).revision, snapshotRevisionAfterRestart)
+        XCTAssertEqual(transport.snapshots.count, publishedAfterRestart)
+
+        changeCount = 0
+        session.stopPresentation()
+        XCTAssertEqual(changeCount, 1)
+        let revisionAfterFinalStop = outputs.revision
+        let snapshotRevisionAfterFinalStop = outputs.snapshot(for: output.id).revision
+        let publishedAfterFinalStop = transport.snapshots.count
+        await drainMainQueue()
+        XCTAssertEqual(outputs.revision, revisionAfterFinalStop)
+        XCTAssertEqual(outputs.snapshot(for: output.id).revision, snapshotRevisionAfterFinalStop)
+        XCTAssertEqual(transport.snapshots.count, publishedAfterFinalStop)
+        withExtendedLifetime(observation) {}
+    }
+
     private func drainMainQueue() async {
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async { continuation.resume() }

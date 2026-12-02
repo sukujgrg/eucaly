@@ -1,6 +1,8 @@
 import XCTest
 import AppKit
+import Combine
 import CoreGraphics
+import SwiftUI
 @testable import eucaly
 
 final class PDFThumbnailCoordinatorTests: XCTestCase {
@@ -196,6 +198,199 @@ final class PDFThumbnailCoordinatorTests: XCTestCase {
         XCTAssertEqual(revision.modificationDate, filesystemDate)
     }
 
+    @MainActor
+    func testPDFThumbnailViewFailureClearsStaleImagePreservesResizeAndRecoversOnReload() async throws {
+        let directoryURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("eucaly-pdf-thumb-view-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directoryURL) }
+
+        let pdfURL = directoryURL.appendingPathComponent("deck.pdf")
+        let initialSize = CGSize(width: 120, height: 90)
+        let model = PDFThumbnailHostModel(url: pdfURL, pageIndex: 0, size: initialSize)
+        let host = NSHostingView(rootView: PDFThumbnailHostView(model: model))
+        let window = NSWindow(
+            contentRect: CGRect(origin: .zero, size: initialSize),
+            styleMask: .borderless,
+            backing: .buffered,
+            defer: false
+        )
+        window.animationBehavior = .none
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.setFrameOrigin(NSPoint(x: -10000, y: -10000))
+        window.orderBack(nil)
+        host.frame = CGRect(origin: .zero, size: initialSize)
+        host.layoutSubtreeIfNeeded()
+        defer {
+            window.orderOut(nil)
+            window.contentView = nil
+        }
+
+        func resize(to newSize: CGSize) {
+            model.size = newSize
+            window.setContentSize(newSize)
+            host.frame = CGRect(origin: .zero, size: newSize)
+            host.layoutSubtreeIfNeeded()
+        }
+
+        // 1. Initial load of a missing PDF enters failed placeholder state.
+        await Task.yield()
+        try await untilMainActor("missing PDF renders failure placeholder", timeout: 4) {
+            host.layoutSubtreeIfNeeded()
+            return !self.hasProgressIndicator(in: host)
+                && self.hasPlaceholderContent(in: host)
+        }
+
+        // 2. Writing a valid green PDF and triggering reload via resize resets failure and renders green.
+        let green = NSColor(srgbRed: 0, green: 1, blue: 0, alpha: 1).cgColor
+        try writePDF(to: pdfURL, pageColors: [green])
+        resize(to: CGSize(width: 140, height: 105))
+        try await untilMainActor("valid green PDF recovers from initial failure", timeout: 5) {
+            host.layoutSubtreeIfNeeded()
+            guard !self.hasProgressIndicator(in: host),
+                  let center = self.centerColor(of: host) else { return false }
+            return self.isDominantGreen(center)
+        }
+
+        // 3. Resizing while valid must preserve the already-loaded green image without flashing a spinner.
+        resize(to: CGSize(width: 160, height: 120))
+        // Allow SwiftUI's .onChange(of: requestSize) to run while staying inside the 80ms debounce window.
+        try await Task.sleep(for: .milliseconds(25))
+        host.layoutSubtreeIfNeeded()
+        XCTAssertFalse(
+            hasProgressIndicator(in: host),
+            "Resizing a loaded PDF thumbnail must preserve its image without flashing a loading spinner."
+        )
+        let colorDuringResize = try XCTUnwrap(centerColor(of: host))
+        XCTAssertTrue(
+            isDominantGreen(colorDuringResize),
+            "Resizing a loaded PDF thumbnail must keep displaying the previously loaded image until the new render finishes."
+        )
+
+        // 4. Failing after a previously loaded thumbnail must clear stale pixels and show the placeholder.
+        try FileManager.default.removeItem(at: pdfURL)
+        resize(to: CGSize(width: 180, height: 135))
+        try await untilMainActor("failed reload clears stale PDF thumbnail and displays placeholder", timeout: 4) {
+            host.layoutSubtreeIfNeeded()
+            guard !self.hasProgressIndicator(in: host),
+                  let center = self.centerColor(of: host) else { return false }
+            return !self.isDominantGreen(center)
+                && self.hasPlaceholderContent(in: host)
+        }
+
+        // 5. Replacing with a valid blue PDF recovers from the failed state again.
+        let blue = NSColor(srgbRed: 0, green: 0, blue: 1, alpha: 1).cgColor
+        try writePDF(to: pdfURL, pageColors: [blue])
+        resize(to: CGSize(width: 200, height: 150))
+        try await untilMainActor("valid blue PDF recovers after failed reload", timeout: 5) {
+            host.layoutSubtreeIfNeeded()
+            guard !self.hasProgressIndicator(in: host),
+                  let center = self.centerColor(of: host) else { return false }
+            return self.isDominantBlue(center)
+        }
+
+        // 6. Failing on an invalid pageIndex and recovering via URL/pageIndex change exercises resetAndLoad().
+        model.pageIndex = 5
+        host.layoutSubtreeIfNeeded()
+        try await untilMainActor("out-of-range pageIndex enters failed placeholder", timeout: 4) {
+            host.layoutSubtreeIfNeeded()
+            guard !self.hasProgressIndicator(in: host),
+                  let center = self.centerColor(of: host) else { return false }
+            return !self.isDominantBlue(center)
+                && self.hasPlaceholderContent(in: host)
+        }
+
+        let red = NSColor(srgbRed: 1, green: 0, blue: 0, alpha: 1).cgColor
+        let replacementURL = directoryURL.appendingPathComponent("replacement.pdf")
+        try writePDF(to: replacementURL, pageColors: [red, green])
+        model.url = replacementURL
+        model.pageIndex = 0
+        host.layoutSubtreeIfNeeded()
+        try await untilMainActor("changing url and pageIndex recovers cleanly from failed state via resetAndLoad", timeout: 5) {
+            host.layoutSubtreeIfNeeded()
+            guard !self.hasProgressIndicator(in: host),
+                  let center = self.centerColor(of: host) else { return false }
+            return self.isDominantRed(center)
+        }
+    }
+
+    @MainActor
+    private func untilMainActor(_ description: String, timeout: TimeInterval, _ condition: () -> Bool) async throws {
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        while !condition(), ProcessInfo.processInfo.systemUptime < deadline {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        guard condition() else {
+            XCTFail("Timed out: \(description)")
+            throw NSError(domain: "PDFThumbnailCoordinatorTests", code: 2)
+        }
+    }
+
+    @MainActor
+    private func centerColor(of view: NSView) -> NSColor? {
+        guard view.bounds.width > 0, view.bounds.height > 0,
+              let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        return bitmap.colorAt(x: bitmap.pixelsWide / 2, y: bitmap.pixelsHigh / 2)?.usingColorSpace(.sRGB)
+    }
+
+    private func isDominantRed(_ color: NSColor) -> Bool {
+        color.redComponent - max(color.greenComponent, color.blueComponent) > 0.45
+    }
+
+    private func isDominantGreen(_ color: NSColor) -> Bool {
+        color.greenComponent - max(color.redComponent, color.blueComponent) > 0.45
+    }
+
+    private func isDominantBlue(_ color: NSColor) -> Bool {
+        color.blueComponent - max(color.redComponent, color.greenComponent) > 0.45
+    }
+
+    @MainActor
+    private func accessibilityDescendants(of root: Any) -> [any NSAccessibilityProtocol] {
+        var visited: Set<ObjectIdentifier> = []
+        func collect(_ object: Any) -> [any NSAccessibilityProtocol] {
+            guard let element = object as? any NSAccessibilityProtocol,
+                  visited.insert(ObjectIdentifier(element)).inserted else { return [] }
+            return [element] + (element.accessibilityChildren() ?? []).flatMap(collect)
+        }
+        return collect(root)
+    }
+
+    @MainActor
+    private func hasProgressIndicator(in view: NSView) -> Bool {
+        if view is NSProgressIndicator { return true }
+        if view.subviews.contains(where: { hasProgressIndicator(in: $0) }) { return true }
+        return accessibilityDescendants(of: view).contains { $0.accessibilityRole() == .progressIndicator }
+    }
+
+    @MainActor
+    private func hasPlaceholderContent(in view: NSView) -> Bool {
+        guard view.bounds.width > 0, view.bounds.height > 0,
+              let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return false }
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        guard let background = bitmap.colorAt(x: min(bitmap.pixelsWide - 1, 10), y: min(bitmap.pixelsHigh - 1, 10))?.usingColorSpace(.sRGB) else {
+            return false
+        }
+        let bgLuma = 0.2126 * background.redComponent + 0.7152 * background.greenComponent + 0.0722 * background.blueComponent
+        // Sample the middle band where PDFPagePlaceholderView draws doc.richtext + "Page 1".
+        let midX = bitmap.pixelsWide / 2
+        let midY = bitmap.pixelsHigh / 2
+        let spanX = max(1, bitmap.pixelsWide / 4)
+        let spanY = max(1, bitmap.pixelsHigh / 3)
+        for y in stride(from: max(0, midY - spanY), to: min(bitmap.pixelsHigh, midY + spanY), by: 2) {
+            for x in stride(from: max(0, midX - spanX), to: min(bitmap.pixelsWide, midX + spanX), by: 2) {
+                guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                let luma = 0.2126 * color.redComponent + 0.7152 * color.greenComponent + 0.0722 * color.blueComponent
+                if abs(luma - bgLuma) > 0.12 {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     private static func revision(timeIntervalSince1970: TimeInterval, size: Int64) -> PDFSourceRevision {
         PDFSourceRevision(
             modificationDate: Date(timeIntervalSince1970: timeIntervalSince1970),
@@ -236,5 +431,27 @@ final class PDFThumbnailCoordinatorTests: XCTestCase {
             context.endPDFPage()
         }
         context.closePDF()
+    }
+}
+
+@MainActor
+private final class PDFThumbnailHostModel: ObservableObject {
+    @Published var url: URL
+    @Published var pageIndex: Int
+    @Published var size: CGSize
+
+    init(url: URL, pageIndex: Int, size: CGSize) {
+        self.url = url
+        self.pageIndex = pageIndex
+        self.size = size
+    }
+}
+
+private struct PDFThumbnailHostView: View {
+    @ObservedObject var model: PDFThumbnailHostModel
+
+    var body: some View {
+        PDFThumbnailView(url: model.url, pageIndex: model.pageIndex, size: model.size)
+            .environment(\.accessibilityEnabled, true)
     }
 }

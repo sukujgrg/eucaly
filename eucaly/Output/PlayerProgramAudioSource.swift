@@ -5,6 +5,49 @@
 /// at resume and deliver steady PCM after its programme deadline. Neither its
 /// effects latency nor its missing samples belong in the transmitted programme.
 nonisolated private final class PlayerAssetAudioDecoder: @unchecked Sendable {
+    private nonisolated enum Status: Equatable {
+        case idle
+        case preparing
+        case ready
+        case failed(String)
+        case stopped
+
+        var isOperational: Bool {
+            switch self {
+            case .idle, .preparing, .ready: return true
+            case .failed, .stopped: return false
+            }
+        }
+    }
+
+    private nonisolated struct SourceConfiguration {
+        let asset: AVAsset
+        let tracks: [AVAssetTrack]
+        let audioMix: AVAudioMix?
+    }
+
+    private nonisolated struct ReadingPipeline {
+        let config: SourceConfiguration
+        let reader: AVAssetReader
+        let output: AVAssetReaderAudioMixOutput
+        var timer: DispatchSourceTimer?
+        var decodedEnd: CMTime
+    }
+
+    private nonisolated struct ExhaustedPipeline {
+        let config: SourceConfiguration
+        var timer: DispatchSourceTimer?
+        var decodedEnd: CMTime
+    }
+
+    private nonisolated enum Pipeline {
+        case unconfigured
+        case silent
+        case reading(ReadingPipeline)
+        case exhausted(ExhaustedPipeline)
+        case terminated
+    }
+
     let id = UUID()
     private struct Packet {
         let sequence: UInt64
@@ -25,24 +68,20 @@ nonisolated private final class PlayerAssetAudioDecoder: @unchecked Sendable {
     private var cache: [Packet] = []
     private var nextSequence: UInt64 = 0
     private var timebase: CMTimebase?
-    private var active = true
-    private var prepared = false
-    private var failure: String?
+    private var status: Status = .idle
     private var preparedTrackCount = 0
     private var discardedThrough = CMTime.zero
     private var wakePending = false
-    var isPrepared: Bool { lock.withLock { prepared } }
-    var failureReason: String? { lock.withLock { failure } }
+    var isPrepared: Bool { lock.withLock { status == .ready } }
+    var failureReason: String? {
+        lock.withLock {
+            if case .failed(let reason) = status { return reason }
+            return nil
+        }
+    }
     var trackCount: Int { lock.withLock { preparedTrackCount } }
-    // Reader, output and timer belong exclusively to the decoding queue.
-    private var asset: AVAsset?
-    private var tracks: [AVAssetTrack] = []
-    private var audioMix: AVAudioMix?
-    private var reader: AVAssetReader?
-    private var output: AVAssetReaderAudioMixOutput?
-    private var timer: DispatchSourceTimer?
-    private var decodedEnd = CMTime.zero
-    private var exhausted = false
+    // Pipeline (reader, output and timer) belongs exclusively to the decoding queue.
+    private var pipeline: Pipeline = .unconfigured
 
     func add(_ mixer: ProgramAudioBus, background: Bool) {
         lock.lock(); defer { lock.unlock() }
@@ -53,7 +92,7 @@ nonisolated private final class PlayerAssetAudioDecoder: @unchecked Sendable {
         } else {
             mixer.setBackground(background, id: id)
             clients[key] = Client(mixer, background: background)
-            if let failure { mixer.sourceFailed(id, reason: failure) }
+            if case .failed(let reason) = status { mixer.sourceFailed(id, reason: reason) }
             flush()
         }
     }
@@ -76,7 +115,7 @@ nonisolated private final class PlayerAssetAudioDecoder: @unchecked Sendable {
         let gain = current ? (programGain?.value ?? (player.isMuted ? 0 : player.volume)) : 0
         let paused = player.rate == 0
         lock.lock()
-        guard active else { lock.unlock(); return }
+        guard status != .stopped else { lock.unlock(); return }
         timebase = base
         for client in clients.values { client.mixer?.setPlaybackClock(base, gain: gain, id: id, paused: paused) }
         flush(); lock.unlock()
@@ -92,45 +131,95 @@ nonisolated private final class PlayerAssetAudioDecoder: @unchecked Sendable {
         }
     }
     func prepare(asset: AVAsset, tracks: [AVAssetTrack], audioMix: AVAudioMix?) {
+        let shouldPrepare = lock.withLock { () -> Bool in
+            guard status.isOperational else { return false }
+            if status == .idle { status = .preparing }
+            return true
+        }
+        guard shouldPrepare else { return }
         queue.async { [self] in
-            guard lock.withLock({ active }) else { return }
-            self.asset = asset; self.tracks = tracks; self.audioMix = audioMix
+            guard lock.withLock({ status.isOperational }) else { terminatePipeline(); return }
             lock.withLock { preparedTrackCount = tracks.count }
-            guard !tracks.isEmpty else { lock.withLock { prepared = true }; return }
+            guard !tracks.isEmpty else {
+                pipeline = .silent
+                lock.withLock { if status.isOperational { status = .ready } }
+                return
+            }
+            let config = SourceConfiguration(asset: asset, tracks: tracks, audioMix: audioMix)
             let position = lock.withLock { timebase.map(CMTimebaseGetTime) } ?? .zero
-            reset(at: position.isNumeric ? max(.zero, position - CMTime(value: 960, timescale: 48000)) : .zero)
+            reset(config: config, timer: nil, at: position.isNumeric ? max(.zero, position - CMTime(value: 960, timescale: 48000)) : .zero)
             pump()
-            guard lock.withLock({ active && failure == nil }) else { return }
+            guard lock.withLock({ status.isOperational }) else { terminatePipeline(); return }
             let timer = DispatchSource.makeTimerSource(queue: queue)
             timer.schedule(deadline: .now(), repeating: .milliseconds(20), leeway: .milliseconds(2))
             timer.setEventHandler { [weak self] in self?.pump() }
-            self.timer = timer; timer.resume()
+            attachTimer(timer)
+            timer.resume()
         }
     }
-    private func reset(at time: CMTime) {
-        reader?.cancelReading(); reader = nil; output = nil
-        exhausted = false; decodedEnd = time
+    private func attachTimer(_ timer: DispatchSourceTimer) {
+        switch pipeline {
+        case .reading(var state):
+            state.timer?.cancel()
+            state.timer = timer
+            pipeline = .reading(state)
+        case .exhausted(var state):
+            state.timer?.cancel()
+            state.timer = timer
+            pipeline = .exhausted(state)
+        case .unconfigured, .silent, .terminated:
+            timer.cancel()
+        }
+    }
+    private func reset(config: SourceConfiguration, timer: DispatchSourceTimer?, at time: CMTime) {
+        if case .reading(let existing) = pipeline {
+            existing.reader.cancelReading()
+        }
         lock.withLock { cache.removeAll(); discardedThrough = time }
-        guard let asset, !tracks.isEmpty else { return }
+        guard !config.tracks.isEmpty else {
+            timer?.cancel()
+            pipeline = .silent
+            return
+        }
         do {
-            let reader = try AVAssetReader(asset: asset)
-            let output = AVAssetReaderAudioMixOutput(audioTracks: tracks, audioSettings: [
+            let reader = try AVAssetReader(asset: config.asset)
+            let output = AVAssetReaderAudioMixOutput(audioTracks: config.tracks, audioSettings: [
                 AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 48000,
                 AVNumberOfChannelsKey: 2, AVLinearPCMBitDepthKey: 32,
                 AVLinearPCMIsFloatKey: true, AVLinearPCMIsNonInterleaved: true
             ])
-            output.audioMix = audioMix
+            output.audioMix = config.audioMix
             output.alwaysCopiesSampleData = false
             reader.timeRange = CMTimeRange(start: max(.zero, time), duration: .positiveInfinity)
-            guard reader.canAdd(output) else { fail("The media's programme audio cannot be decoded."); return }
+            guard reader.canAdd(output) else {
+                timer?.cancel()
+                pipeline = .terminated
+                fail("The media's programme audio cannot be decoded.")
+                return
+            }
             reader.add(output)
-            guard reader.startReading() else { fail("The media's programme audio decoder could not start."); return }
-            self.reader = reader; self.output = output
-        } catch { fail("The media's programme audio could not be opened.") }
+            guard reader.startReading() else {
+                timer?.cancel()
+                pipeline = .terminated
+                fail("The media's programme audio decoder could not start.")
+                return
+            }
+            pipeline = .reading(ReadingPipeline(
+                config: config,
+                reader: reader,
+                output: output,
+                timer: timer,
+                decodedEnd: time
+            ))
+        } catch {
+            timer?.cancel()
+            pipeline = .terminated
+            fail("The media's programme audio could not be opened.")
+        }
     }
     private func wake() {
         let needed = lock.withLock {
-            guard active, failure == nil, !wakePending else { return false }
+            guard status.isOperational, !wakePending else { return false }
             wakePending = true; return true
         }
         if needed {
@@ -138,96 +227,178 @@ nonisolated private final class PlayerAssetAudioDecoder: @unchecked Sendable {
         }
     }
     private func pump() {
-        let state = lock.withLock { (active && failure == nil, timebase, discardedThrough) }
-        guard state.0, output != nil else { return }
+        let state = lock.withLock { (status.isOperational, timebase, discardedThrough) }
+        guard state.0 else { return }
         let playbackTime = state.1.map(CMTimebaseGetTime).flatMap { $0.isNumeric ? $0 : nil } ?? .zero
         // A scheduled/prerolled player may temporarily map host time before
         // asset zero. There is nothing earlier to decode: retain the prepared
         // beginning instead of repeatedly rebuilding the reader at zero. This
         // clamps only the decode cursor; mixer clocks keep the real mapping.
         let now = max(.zero, playbackTime)
-        // Reposition only when playback leaves the retained decoded interval.
-        if now < state.2 - CMTime(value: 1, timescale: 48000)
-            || (!exhausted && now > decodedEnd + CMTime(value: 9600, timescale: 48000)) {
-            reset(at: max(.zero, now - CMTime(value: 960, timescale: 48000)))
-        }
-        guard let output else { return }
-        let horizon = max(.zero, now) + CMTime(value: 48000, timescale: 48000)
-        if !exhausted {
-            for _ in 0..<16 {
-                guard decodedEnd < horizon else { break }
-                guard let sample = output.copyNextSampleBuffer() else {
-                    if reader?.status == .failed { fail("Programme audio decoding failed. Choose Retry to restart this source."); return }
-                    exhausted = true; break
+
+        switch pipeline {
+        case .unconfigured, .silent, .terminated:
+            return
+        case .exhausted(let exhaustedState):
+            if now < state.2 - CMTime(value: 1, timescale: 48000) {
+                reset(
+                    config: exhaustedState.config,
+                    timer: exhaustedState.timer,
+                    at: max(.zero, now - CMTime(value: 960, timescale: 48000))
+                )
+            } else {
+                lock.withLock {
+                    guard status.isOperational else { return }
+                    status = .ready
+                    flush()
                 }
-                guard let description = CMSampleBufferGetFormatDescription(sample) else { fail("Programme audio has no PCM format."); return }
-                let format = AVAudioFormat(cmAudioFormatDescription: description)
-                let frames = CMSampleBufferGetNumSamples(sample)
-                guard frames > 0, frames <= ProgramAudioBus.maximumBufferedBytes / 8 else {
-                    fail("Programme audio exceeded its bounded PCM buffer size."); return
-                }
-                let fits = lock.withLock {
-                    var bytes = cache.reduce(0, { $0 + $1.bytes })
-                    let cutoff = now - CMTime(value: 960, timescale: 48000)
-                    // Retain rendered history as well as lookahead. An internal
-                    // player-clock rewind may request it again. Evict only when
-                    // the existing bounds require it, keeping unplayed PCM.
-                    while (cache.count >= 256 || bytes + frames * 8 > ProgramAudioBus.maximumBufferedBytes),
-                          let oldest = cache.first, oldest.end < cutoff {
-                        bytes -= cache.removeFirst().bytes
-                        discardedThrough = max(discardedThrough, oldest.end)
-                    }
-                    return cache.count < 256 && bytes + frames * 8 <= ProgramAudioBus.maximumBufferedBytes
-                }
-                guard fits,
-                      format.sampleRate == 48000, format.channelCount == 2,
-                      format.commonFormat == .pcmFormatFloat32, !format.isInterleaved,
-                      let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)) else {
-                    fail("Programme audio returned an unsupported PCM buffer."); return
-                }
-                pcm.frameLength = AVAudioFrameCount(frames)
-                guard CMSampleBufferCopyPCMDataIntoAudioBufferList(sample, at: 0, frameCount: Int32(frames), into: pcm.mutableAudioBufferList) == noErr else {
-                    fail("Programme audio PCM could not be copied."); return
-                }
-                let start = CMSampleBufferGetPresentationTimeStamp(sample)
-                let duration = CMSampleBufferGetDuration(sample)
-                guard start.isNumeric, duration.isNumeric, duration > .zero else {
-                    fail("Programme audio returned an invalid asset range."); return
-                }
-                let input = ProgramAudioBus.Input(pcm, at: start, duration: duration)
-                decodedEnd = CMTimeRangeGetEnd(input.range)
-                lock.lock()
-                guard active, failure == nil else { lock.unlock(); return }
-                cache.append(Packet(sequence: nextSequence, input: input)); nextSequence &+= 1
-                let bytes = cache.reduce(0) { $0 + $1.bytes }, packets = cache.count
-                flush(); lock.unlock()
-                #if DEBUG
-                NetworkAudioTrace.record("asset-source", queued: bytes, source: id,
-                    mediaSample: start.convertScale(48000, method: .roundHalfAwayFromZero).value,
-                    frames: frames, covered: packets, sampleRate: format.sampleRate)
-                NetworkAudioTrace.record("asset-range-end", source: id,
-                    mediaSample: decodedEnd.convertScale(48000, method: .roundHalfAwayFromZero).value)
-                #endif
+                return
+            }
+        case .reading(let readingState):
+            // Reposition only when playback leaves the retained decoded interval.
+            if now < state.2 - CMTime(value: 1, timescale: 48000)
+                || now > readingState.decodedEnd + CMTime(value: 9600, timescale: 48000) {
+                reset(
+                    config: readingState.config,
+                    timer: readingState.timer,
+                    at: max(.zero, now - CMTime(value: 960, timescale: 48000))
+                )
             }
         }
+
+        guard case .reading(var reading) = pipeline else { return }
+        let horizon = max(.zero, now) + CMTime(value: 48000, timescale: 48000)
+        var reachedEOF = false
+        for _ in 0..<16 {
+            guard reading.decodedEnd < horizon else { break }
+            guard let sample = reading.output.copyNextSampleBuffer() else {
+                if reading.reader.status == .failed {
+                    fail("Programme audio decoding failed. Choose Retry to restart this source.")
+                    return
+                }
+                reachedEOF = true
+                break
+            }
+            guard let description = CMSampleBufferGetFormatDescription(sample) else { fail("Programme audio has no PCM format."); return }
+            let format = AVAudioFormat(cmAudioFormatDescription: description)
+            let frames = CMSampleBufferGetNumSamples(sample)
+            guard frames > 0, frames <= ProgramAudioBus.maximumBufferedBytes / 8 else {
+                fail("Programme audio exceeded its bounded PCM buffer size."); return
+            }
+            let fits = lock.withLock {
+                var bytes = cache.reduce(0, { $0 + $1.bytes })
+                let cutoff = now - CMTime(value: 960, timescale: 48000)
+                // Retain rendered history as well as lookahead. An internal
+                // player-clock rewind may request it again. Evict only when
+                // the existing bounds require it, keeping unplayed PCM.
+                while (cache.count >= 256 || bytes + frames * 8 > ProgramAudioBus.maximumBufferedBytes),
+                      let oldest = cache.first, oldest.end < cutoff {
+                    bytes -= cache.removeFirst().bytes
+                    discardedThrough = max(discardedThrough, oldest.end)
+                }
+                return cache.count < 256 && bytes + frames * 8 <= ProgramAudioBus.maximumBufferedBytes
+            }
+            guard fits,
+                  format.sampleRate == 48000, format.channelCount == 2,
+                  format.commonFormat == .pcmFormatFloat32, !format.isInterleaved,
+                  let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)) else {
+                fail("Programme audio returned an unsupported PCM buffer."); return
+            }
+            pcm.frameLength = AVAudioFrameCount(frames)
+            guard CMSampleBufferCopyPCMDataIntoAudioBufferList(sample, at: 0, frameCount: Int32(frames), into: pcm.mutableAudioBufferList) == noErr else {
+                fail("Programme audio PCM could not be copied."); return
+            }
+            let start = CMSampleBufferGetPresentationTimeStamp(sample)
+            let duration = CMSampleBufferGetDuration(sample)
+            guard start.isNumeric, duration.isNumeric, duration > .zero else {
+                fail("Programme audio returned an invalid asset range."); return
+            }
+            let input = ProgramAudioBus.Input(pcm, at: start, duration: duration)
+            reading.decodedEnd = CMTimeRangeGetEnd(input.range)
+            lock.lock()
+            guard status.isOperational else { lock.unlock(); return }
+            cache.append(Packet(sequence: nextSequence, input: input)); nextSequence &+= 1
+            let bytes = cache.reduce(0) { $0 + $1.bytes }, packets = cache.count
+            flush(); lock.unlock()
+            #if DEBUG
+            NetworkAudioTrace.record("asset-source", queued: bytes, source: id,
+                mediaSample: start.convertScale(48000, method: .roundHalfAwayFromZero).value,
+                frames: frames, covered: packets, sampleRate: format.sampleRate)
+            NetworkAudioTrace.record("asset-range-end", source: id,
+                mediaSample: reading.decodedEnd.convertScale(48000, method: .roundHalfAwayFromZero).value)
+            #endif
+        }
+
+        if reachedEOF {
+            reading.reader.cancelReading()
+            pipeline = .exhausted(ExhaustedPipeline(
+                config: reading.config,
+                timer: reading.timer,
+                decodedEnd: reading.decodedEnd
+            ))
+        } else {
+            pipeline = .reading(reading)
+        }
+        let becameReady = reading.decodedEnd >= horizon || reachedEOF
         lock.withLock {
-            if decodedEnd >= horizon || exhausted { prepared = true }
+            guard status.isOperational else { return }
+            if becameReady { status = .ready }
             flush()
         }
     }
+    private func terminatePipeline() {
+        switch pipeline {
+        case .reading(let state):
+            state.timer?.cancel()
+            state.reader.cancelReading()
+        case .exhausted(let state):
+            state.timer?.cancel()
+        case .unconfigured, .silent, .terminated:
+            break
+        }
+        pipeline = .terminated
+    }
     func fail(_ reason: String) {
         lock.lock()
-        guard active, failure == nil else { lock.unlock(); return }
-        failure = reason; prepared = false
+        guard status.isOperational else { lock.unlock(); return }
+        status = .failed(reason)
         for client in clients.values { client.mixer?.sourceFailed(id, reason: reason) }
         lock.unlock()
-    }
-    func stop() {
-        lock.withLock { active = false; cache.removeAll(); clients.removeAll() }
         queue.async { [self] in
-            timer?.cancel(); timer = nil; reader?.cancelReading(); reader = nil; output = nil; asset = nil
+            terminatePipeline()
         }
     }
+    func stop() {
+        lock.withLock {
+            status = .stopped
+            cache.removeAll()
+            clients.removeAll()
+        }
+        queue.async { [self] in
+            terminatePipeline()
+        }
+    }
+    #if DEBUG
+    func simulateFailureForTests(_ reason: String) {
+        fail(reason)
+    }
+    func pipelineSnapshotForTests() async -> (isTerminated: Bool, hasTimer: Bool, hasReader: Bool) {
+        await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                switch pipeline {
+                case .reading(let state):
+                    continuation.resume(returning: (false, state.timer != nil, true))
+                case .exhausted(let state):
+                    continuation.resume(returning: (false, state.timer != nil, false))
+                case .terminated:
+                    continuation.resume(returning: (true, false, false))
+                case .unconfigured, .silent:
+                    continuation.resume(returning: (false, false, false))
+                }
+            }
+        }
+    }
+    #endif
 }
 
 @MainActor
@@ -348,4 +519,12 @@ final class PlayerProgramAudioSource {
             if Self.sources[key] === shared { Self.sources[key] = nil }
         }
     }
+    #if DEBUG
+    func simulateFailureForTests(_ reason: String) {
+        shared.source.simulateFailureForTests(reason)
+    }
+    func pipelineSnapshotForTests() async -> (isTerminated: Bool, hasTimer: Bool, hasReader: Bool) {
+        await shared.source.pipelineSnapshotForTests()
+    }
+    #endif
 }

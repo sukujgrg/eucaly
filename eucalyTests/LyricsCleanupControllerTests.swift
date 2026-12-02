@@ -440,6 +440,141 @@ final class LyricsCleanupControllerTests: XCTestCase {
         XCTAssertTrue(review.cancelButton.keyEquivalentModifierMask.isEmpty)
         XCTAssertEqual(review.proposedTextView.accessibilityLabel(), "Proposed lyrics, editable")
     }
+
+    func testMismatchedRegenerationDisablesApplyAlongsideMismatchError() async throws {
+        let fixture = CleanupReviewFixture()
+        defer { fixture.close() }
+        let results = CleanupResultSequence([
+            LyricsCleanupResult(original: "Original", proposed: "Cleaned proposal", changes: [], notes: []),
+            LyricsCleanupResult(original: "Unrelated draft", proposed: "Mismatched proposal", changes: [], notes: [])
+        ])
+        let controller = fixture.controller(generate: { _, _ in
+            await results.next()
+        })
+        fixture.present(controller, source: "Original")
+        await controller.pendingTask?.value
+        let review = try XCTUnwrap(controller.reviewViewController)
+        XCTAssertTrue(review.applyButton.isEnabled)
+        XCTAssertEqual(review.proposedTextView.string, "Cleaned proposal")
+
+        review.resetButton.performClick(nil)
+        await controller.pendingTask?.value
+
+        XCTAssertTrue(review.statusLabel.stringValue.contains("didn’t match this draft"))
+        XCTAssertFalse(
+            review.applyButton.isEnabled,
+            "Apply must be disabled when the latest preview failed with a mismatch error"
+        )
+        XCTAssertFalse(
+            review.proposedTextView.isEditable,
+            "Proposal editing must be disabled without an accepted result"
+        )
+        XCTAssertTrue(review.resetButton.isEnabled)
+        review.applyButton.performClick(nil)
+        XCTAssertTrue(fixture.applied.isEmpty)
+        XCTAssertTrue(controller.isPresented)
+    }
+
+    func testResetClearsManualEditsAndUnlocksOptionsWhileRegenerating() async throws {
+        let fixture = CleanupReviewFixture()
+        defer { fixture.close() }
+        let gate = CleanupReviewGate(expected: 2)
+        let controller = fixture.controller(generate: { source, options in
+            await gate.wait(source, options)
+        })
+        fixture.present(controller, source: "Original")
+        let initialTask = try XCTUnwrap(controller.pendingTask)
+        await gate.waitUntilCount(1)
+        await gate.resolve(0, proposed: "Generated proposal")
+        await initialTask.value
+
+        let review = try XCTUnwrap(controller.reviewViewController)
+        review.proposedTextView.string = "Manually edited proposal"
+        review.proposedTextView.didChangeText()
+        XCTAssertTrue(review.optionButtons.allSatisfy { !$0.isEnabled })
+        XCTAssertTrue(review.editingHint.stringValue.contains("Your edits are included"))
+
+        review.resetButton.performClick(nil)
+        let resetTask = try XCTUnwrap(controller.pendingTask)
+        await gate.waitUntilCount(2)
+
+        let statusWhileResetting = review.statusLabel.stringValue
+        let applyEnabledWhileResetting = review.applyButton.isEnabled
+        let optionsEnabledWhileResetting = review.optionButtons.allSatisfy(\.isEnabled)
+        let hintWhileResetting = review.editingHint.stringValue
+
+        await gate.resolve(1, proposed: "Fresh proposal")
+        await resetTask.value
+
+        XCTAssertEqual(statusWhileResetting, "Preparing suggestions…")
+        XCTAssertFalse(applyEnabledWhileResetting)
+        XCTAssertTrue(
+            optionsEnabledWhileResetting,
+            "Reset Preview must clear stale manual edits and unlock options while regenerating"
+        )
+        XCTAssertFalse(
+            hintWhileResetting.contains("Your edits are included"),
+            "Hint text must not claim manual edits are included while resetting"
+        )
+        XCTAssertEqual(review.proposedTextView.string, "Fresh proposal")
+        XCTAssertTrue(fixture.applied.isEmpty)
+    }
+
+    func testEmptyCleanupMessagesAutoCollapseExpandedNotesPanel() async throws {
+        let fixture = CleanupReviewFixture()
+        defer { fixture.close() }
+        let results = CleanupResultSequence([
+            LyricsCleanupResult(
+                original: "Original",
+                proposed: "Cleaned with note",
+                changes: [],
+                notes: ["Credits stay in the file and are excluded from lyric slides."]
+            ),
+            LyricsCleanupResult(
+                original: "Original",
+                proposed: "Cleaned without notes",
+                changes: [],
+                notes: []
+            )
+        ])
+        let controller = fixture.controller(generate: { _, _ in
+            await results.next()
+        })
+        fixture.present(controller, source: "Original")
+        await controller.pendingTask?.value
+        let review = try XCTUnwrap(controller.reviewViewController)
+        let panel = try XCTUnwrap(fixture.panels.last)
+        panel.layoutIfNeeded()
+        review.view.layoutSubtreeIfNeeded()
+
+        XCTAssertTrue(review.notesDisclosureButton.isEnabled)
+        XCTAssertFalse(review.areNotesExpanded)
+        review.notesDisclosureButton.performClick(nil)
+        review.view.layoutSubtreeIfNeeded()
+        XCTAssertTrue(review.areNotesExpanded)
+        XCTAssertEqual(review.notesDisclosureButton.state, .on)
+        XCTAssertTrue(review.notesDisclosureButton.isAccessibilityExpanded())
+        XCTAssertFalse(review.summaryTextView.isHiddenOrHasHiddenAncestor)
+
+        review.optionsDisclosureButton.performClick(nil)
+        review.optionButtons[5].performClick(nil)
+        await controller.pendingTask?.value
+        review.view.layoutSubtreeIfNeeded()
+
+        XCTAssertFalse(review.notesDisclosureButton.isEnabled)
+        XCTAssertEqual(review.notesDisclosureButton.title, "Changes and notes")
+        XCTAssertEqual(review.summaryTextView.string, "")
+        XCTAssertFalse(
+            review.areNotesExpanded,
+            "Empty cleanup messages must auto-collapse an expanded notes panel"
+        )
+        XCTAssertEqual(review.notesDisclosureButton.state, .off)
+        XCTAssertFalse(review.notesDisclosureButton.isAccessibilityExpanded())
+        XCTAssertTrue(
+            review.summaryTextView.isHiddenOrHasHiddenAncestor,
+            "Empty notes scroll view must be hidden rather than stuck open"
+        )
+    }
 }
 
 @MainActor
@@ -537,6 +672,21 @@ private actor CleanupOptionsRecorder {
     }
 
     func snapshots() -> [LyricsCleanupOptions] { captured }
+}
+
+private actor CleanupResultSequence {
+    private let results: [LyricsCleanupResult]
+    private var index = 0
+
+    init(_ results: [LyricsCleanupResult]) {
+        self.results = results
+    }
+
+    func next() -> LyricsCleanupResult {
+        let current = results[min(index, results.count - 1)]
+        index += 1
+        return current
+    }
 }
 
 @MainActor

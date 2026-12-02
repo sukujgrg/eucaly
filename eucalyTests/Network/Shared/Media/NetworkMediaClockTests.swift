@@ -56,6 +56,46 @@ final class NetworkMediaClockTests: XCTestCase {
         XCTAssertEqual(log.failureCount, 0)
     }
 
+    func testIdleClockRejectsFailuresAndFailedPlanQuiescesUntilReplaced() async throws {
+        let log = MediaClockLog(), generation = UUID()
+        let clock = NetworkMediaFrameClock(read: { plan in
+            if plan.request.colour.red == 1 { throw NetworkHelperWire.Failure.unavailable }
+            return (nil, nil)
+        }, deliver: log.receive, failure: log.failed)
+        defer { clock.stop() }
+
+        // Idle clock accepts no failure version and emits nothing on forceNextFrame.
+        XCTAssertFalse(clock.acceptsFailure(version: 0))
+        XCTAssertFalse(clock.acceptsFailure(version: 1))
+        clock.forceNextFrame()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(log.failureCount, 0)
+        XCTAssertNil(log.lastPicture)
+
+        // Failed plan reports once and quiesces across forced ticks until replaced.
+        clock.update(.init(request: .init(generation: generation, revision: 1, colour: .init(red: 1))))
+        try await until { log.failedVersion != nil }
+        let failedVersion = try XCTUnwrap(log.failedVersion)
+        clock.forceNextFrame()
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(log.failureCount, 1, "A failed plan must quiesce instead of re-firing on subsequent ticks.")
+        XCTAssertTrue(clock.acceptsFailure(version: failedVersion))
+
+        // Replacing with a valid plan exits failed state and resumes delivery.
+        clock.update(.init(request: .init(generation: generation, revision: 2, colour: .init(green: 1))))
+        XCTAssertFalse(clock.acceptsFailure(version: failedVersion))
+        try await until { log.lastPicture?.request.colour.green == 1 }
+        XCTAssertEqual(log.failureCount, 1)
+
+        // Repeated stop() calls are idempotent and ignore subsequent updates.
+        clock.stop()
+        clock.stop()
+        clock.update(.init(request: .init(generation: generation, revision: 3, colour: .init(blue: 1))))
+        clock.forceNextFrame()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(log.lastPicture?.request.colour.green, 1)
+    }
+
     private func until(_ check: () -> Bool) async throws {
         let deadline = ProcessInfo.processInfo.systemUptime + 2
         while !check(), ProcessInfo.processInfo.systemUptime < deadline { try await Task.sleep(for: .milliseconds(10)) }

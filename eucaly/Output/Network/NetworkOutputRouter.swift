@@ -68,13 +68,35 @@ final class NetworkOutputRouter: ObservableObject, NetworkOutputDriving {
     var stateChanged: ((UUID, NetworkOutputState) -> Void)?
     @Published private(set) var states: [UUID: NetworkOutputState] = [:]
     @Published private(set) var statistics: [UUID: NetworkHelperStatus] = [:]
+    private enum EntryPhase: Equatable {
+        case starting
+        case live(connections: Int)
+        case retiring(failureReason: String?)
+
+        var isLive: Bool {
+            if case .live = self { return true }
+            return false
+        }
+
+        var isRetiring: Bool {
+            if case .retiring = self { return true }
+            return false
+        }
+
+        var outputState: NetworkOutputState {
+            switch self {
+            case .starting: .starting
+            case .live(let connections): connections > 0 ? .sending(connections) : .publishing
+            case .retiring(let reason): .stopping(reason)
+            }
+        }
+    }
     private final class Entry {
         let generation = UUID()
         let supervisor: any NetworkSenderDriving
         let technology: NetworkOutputTechnology
         var settings: NetworkOutputSettings
-        var ready = false
-        var retiring = false
+        var phase: EntryPhase = .starting
         let route = NetworkContentRoute()
         let audio: NetworkProgramAudio
         var media: OutputMediaFrameBroker?
@@ -91,14 +113,14 @@ final class NetworkOutputRouter: ObservableObject, NetworkOutputDriving {
          senderFactory: @escaping @MainActor (@escaping @Sendable (NetworkHelperSupervisor.Event) -> Void) -> any NetworkSenderDriving = { NetworkHelperSupervisor(event: $0) }) {
         self.sleep = sleep; self.senderFactory = senderFactory
     }
-    var activeIDs: Set<UUID> { Set(entries.keys.filter { states[$0]?.active == true && entries[$0]?.retiring == false }) }
+    var activeIDs: Set<UUID> { Set(entries.keys.filter { states[$0]?.active == true && entries[$0]?.phase.isRetiring == false }) }
     func state(_ id: UUID) -> NetworkOutputState { states[id] ?? .stopped }
     func performanceNotice(_ id: UUID) -> String? { state(id).active ? statistics[id]?.performanceNotice : nil }
     func start(_ destination: OutputDestinationConfiguration) -> Bool {
         guard !shuttingDown, destination.enabled, let settings = destination.networkSettings,
               let technology = destination.networkTechnology, settings.isValid else { return false }
         if let entry = entries[destination.id] {
-            return !entry.retiring && state(destination.id).active && entry.technology == technology
+            return !entry.phase.isRetiring && state(destination.id).active && entry.technology == technology
                 && !settings.requiresRestart(comparedTo: entry.settings)
         }
         let id = destination.id
@@ -107,18 +129,16 @@ final class NetworkOutputRouter: ObservableObject, NetworkOutputDriving {
         }
         let entry = Entry(settings: settings, technology: technology, supervisor: supervisor, musicRoute: musicRoute)
         entry.audio.sourceFailed = { [weak self, weak entry] reason in
-            guard let self, let entry, self.entries[id] === entry, !entry.retiring else { return }
+            guard let self, let entry, self.entries[id] === entry, !entry.phase.isRetiring else { return }
             self.fail(id, reason)
         }
-        entries[id] = entry; statistics[id] = nil; setState(.starting, for: id)
+        entries[id] = entry; statistics[id] = nil; transition(entry, for: id, to: .starting)
         supervisor.startSender(generation: entry.generation, configuration: .init(purpose: .sender, sourceName: settings.sourceName, technology: technology))
         return true
     }
     func stop(_ id: UUID) {
-        guard let entry = entries[id], !entry.retiring else { return }
-        entry.retiring = true; entry.route.invalidate(); entry.media?.stop(); entry.media = nil; entry.supervisor.stop()
-        entry.audio.stop()
-        setState(.stopping(nil), for: id)
+        guard let entry = entries[id], !entry.phase.isRetiring else { return }
+        retire(entry, for: id, failureReason: nil)
     }
     func shutdown() async {
         shuttingDown = true
@@ -153,18 +173,18 @@ final class NetworkOutputRouter: ObservableObject, NetworkOutputDriving {
                 entry.supervisor.selectContent(epoch: lease.epoch)
             }
             let route = entry.route, epoch = lease.epoch, supervisor = entry.supervisor, generation = entry.generation
-            let targets: [NetworkAudioDistribution.Target] = entry.ready ? [.init(id: id, send: { block in
+            let targets: [NetworkAudioDistribution.Target] = entry.phase.isLive ? [.init(id: id, send: { block in
                 route.admitAudio(block, epoch: epoch) { supervisor.sendAudio($0, generation: generation, contentEpoch: epoch) }
             })] : []
             entry.audio.update(targets: targets, music: document.backgroundAudioDestinationID, preparing: true,
                 wantsVideo: snapshot.visible && snapshot.kind == .video, runtime: media, session: audioSession)
             // A retained decoder failure can retire this entry synchronously.
-            guard entries[id] === entry, !entry.retiring else { continue }
+            guard entries[id] === entry, !entry.phase.isRetiring else { continue }
             if entry.media == nil {
                 entry.media = OutputMediaFrameBroker(generation: generation, deliver: { submission in
                     route.admit(submission, epoch: epoch, deliver: supervisor.renderMedia)
                 }) { [weak self, weak entry] reason in
-                    guard let self, let entry, self.entries[id] === entry, !entry.retiring, route.isCurrent(epoch) else { return }
+                    guard let self, let entry, self.entries[id] === entry, !entry.phase.isRetiring, route.isCurrent(epoch) else { return }
                     self.fail(id, reason)
                 }
             }
@@ -177,17 +197,17 @@ final class NetworkOutputRouter: ObservableObject, NetworkOutputDriving {
         guard let entry = entries[id] else { return }
         switch event {
         case .ready(let generation):
-            guard generation == entry.generation, !entry.retiring else { return }
-            entry.ready = true; setState(.publishing, for: id)
+            guard generation == entry.generation, case .starting = entry.phase else { return }
+            transition(entry, for: id, to: .live(connections: max(0, statistics[id]?.connections ?? 0)))
             entry.media?.forceNextFrame()
         case .status(let generation, let status):
-            guard generation == entry.generation, !entry.retiring else { return }
+            guard generation == entry.generation, !entry.phase.isRetiring else { return }
             let previousNotice = performanceNotice(id), previousState = state(id)
             statistics[id] = status
-            if entry.ready { setState(status.connections > 0 ? .sending(status.connections) : .publishing, for: id) }
+            if entry.phase.isLive { transition(entry, for: id, to: .live(connections: max(0, status.connections))) }
             if previousState == state(id), previousNotice != performanceNotice(id) { stateChanged?(id, state(id)) }
         case .failed(let generation, let reason):
-            guard generation == entry.generation, !entry.retiring else { return }
+            guard generation == entry.generation, !entry.phase.isRetiring else { return }
             fail(id, reason)
         case .exited(let generation):
             guard generation == entry.generation else { return }
@@ -197,15 +217,32 @@ final class NetworkOutputRouter: ObservableObject, NetworkOutputDriving {
     }
     private func finishRetirement(_ id: UUID, entry: Entry) {
         guard entries[id] === entry else { return }
+        let retiringPhase = entry.phase
+        entry.route.invalidate()
         entry.media?.stop(); entry.media = nil; entry.audio.stop()
         entries[id] = nil
-        if case .stopping(let reason) = state(id) { setState(reason.map(NetworkOutputState.failed) ?? .stopped, for: id) }
-        else if state(id).active { setState(.failed("\(entry.technology.title) output stopped unexpectedly. Choose Retry or Show Slides."), for: id) }
+        statistics[id] = nil
+        switch retiringPhase {
+        case .retiring(let reason):
+            setState(reason.map(NetworkOutputState.failed) ?? .stopped, for: id)
+        case .starting, .live:
+            setState(.failed("\(entry.technology.title) output stopped unexpectedly. Choose Retry or Show Slides."), for: id)
+        }
     }
     private func fail(_ id: UUID, _ reason: String) {
-        if let entry = entries[id] { entry.retiring = true; entry.route.invalidate(); entry.media?.stop(); entry.media = nil; entry.supervisor.stop() }
-        entries[id]?.audio.stop()
-        setState(.stopping(reason), for: id)
+        guard let entry = entries[id], !entry.phase.isRetiring else { return }
+        retire(entry, for: id, failureReason: reason)
+    }
+    private func retire(_ entry: Entry, for id: UUID, failureReason: String?) {
+        entry.route.invalidate()
+        entry.media?.stop(); entry.media = nil
+        entry.supervisor.stop()
+        entry.audio.stop()
+        transition(entry, for: id, to: .retiring(failureReason: failureReason))
+    }
+    private func transition(_ entry: Entry, for id: UUID, to phase: EntryPhase) {
+        entry.phase = phase
+        setState(phase.outputState, for: id)
     }
     private func setState(_ state: NetworkOutputState, for id: UUID) {
         guard states[id] != state else { return }

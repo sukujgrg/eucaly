@@ -6,8 +6,7 @@ struct PDFThumbnailView: View {
     let url: URL
     let pageIndex: Int
     let size: CGSize
-    @State private var thumbnail: NSImage?
-    @State private var didFailToLoadThumbnail = false
+    @State private var displayState: ThumbnailDisplayState = .loading
     @State private var thumbnailTask: Task<Void, Never>?
     @State private var loadGeneration = UUID()
 
@@ -18,15 +17,16 @@ struct PDFThumbnailView: View {
 
     var body: some View {
         Group {
-            if let thumbnail = thumbnail {
+            switch displayState {
+            case .loaded(let thumbnail):
                 Image(nsImage: thumbnail)
                     .resizable()
                     .aspectRatio(thumbnail.size, contentMode: .fit)
                     .frame(width: size.width, height: size.height)
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            } else if didFailToLoadThumbnail {
+            case .failed:
                 PDFPagePlaceholderView(pageIndex: pageIndex, size: size)
-            } else {
+            case .loading:
                 ZStack {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(Color.black.opacity(0.08))
@@ -58,8 +58,7 @@ struct PDFThumbnailView: View {
     }
 
     private func resetAndLoad() {
-        thumbnail = nil
-        didFailToLoadThumbnail = false
+        displayState = .loading
         scheduleThumbnailLoad()
     }
 
@@ -85,10 +84,11 @@ struct PDFThumbnailView: View {
             size: thumbnailSize
         ) {
             guard !Task.isCancelled, loadGeneration == generation else { return }
-            thumbnail = cached
+            displayState = .loaded(cached)
             return
         }
 
+        var revisionMismatchRetries = 0
         while !Task.isCancelled, loadGeneration == generation {
             let outcome = await PDFThumbnailCoordinator.shared.thumbnail(
                 for: url,
@@ -103,6 +103,11 @@ struct PDFThumbnailView: View {
                 let currentRevision = await PDFSourceRevision.currentAsync(for: url)
                 guard !Task.isCancelled, loadGeneration == generation else { return }
                 guard currentRevision == revision else {
+                    revisionMismatchRetries += 1
+                    guard revisionMismatchRetries <= ThumbnailDisplayState.maximumSourceChangedRetries else {
+                        displayState = .failed
+                        return
+                    }
                     try? await Task.sleep(nanoseconds: busyRetryDelayNanoseconds)
                     continue
                 }
@@ -119,12 +124,12 @@ struct PDFThumbnailView: View {
                         sourceModificationDate: modificationDate
                     )
                 }
-                thumbnail = image
+                displayState = .loaded(image)
                 return
             case .busy:
                 try? await Task.sleep(nanoseconds: busyRetryDelayNanoseconds)
             case .failed:
-                didFailToLoadThumbnail = true
+                displayState = .failed
                 return
             }
         }

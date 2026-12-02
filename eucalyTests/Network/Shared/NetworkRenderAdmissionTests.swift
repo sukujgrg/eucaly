@@ -72,4 +72,55 @@ final class NetworkRenderAdmissionTests: XCTestCase {
         XCTAssertLessThanOrEqual(try NetworkHelperWire.encode(packet).count, capacity)
         XCTAssertNil(NetworkRenderAdmission.problem(content: content, profile: largest))
     }
+
+    func testContentRouteInvalidationIsTerminalAndRejectsReselection() {
+        let route = NetworkContentRoute()
+        let ownerA = UUID(), ownerB = UUID(), generation = UUID()
+        let submission = NetworkMediaSubmission(request: .init(generation: generation, revision: 0), foreground: nil, background: nil)
+        let audioBlock = NetworkAudioBlock(sampleTime: 0, pcm: Data(count: NetworkAudioBlock.samples * 2 * 4))
+
+        let initial = route.select(ownerA)
+        XCTAssertTrue(initial.changed)
+        XCTAssertTrue(route.isCurrent(initial.epoch))
+
+        var admittedFrames = 0
+        var admittedAudio = 0
+        route.admit(submission, epoch: initial.epoch) { _ in admittedFrames += 1 }
+        route.admitAudio(audioBlock, epoch: initial.epoch) { _ in admittedAudio += 1 }
+        XCTAssertEqual(admittedFrames, 1)
+        XCTAssertEqual(admittedAudio, 1)
+
+        route.invalidate()
+        XCTAssertFalse(route.isCurrent(initial.epoch))
+        route.admit(submission, epoch: initial.epoch) { _ in admittedFrames += 1 }
+        route.admitAudio(audioBlock, epoch: initial.epoch) { _ in admittedAudio += 1 }
+        XCTAssertEqual(admittedFrames, 1)
+        XCTAssertEqual(admittedAudio, 1)
+
+        // Bug #18: invalidate() must be strictly terminal. Calling select(sameOwner),
+        // select(otherOwner), or select(nil) afterward must never re-admit frames or audio.
+        let sameOwner = route.select(ownerA)
+        XCTAssertFalse(sameOwner.changed)
+        XCTAssertFalse(route.isCurrent(sameOwner.epoch), "Re-selecting the same owner after invalidate() must not become current")
+        route.admit(submission, epoch: sameOwner.epoch) { _ in admittedFrames += 1 }
+        route.admitAudio(audioBlock, epoch: sameOwner.epoch) { _ in admittedAudio += 1 }
+        XCTAssertEqual(admittedFrames, 1, "Re-selecting the same owner after invalidate() must not admit video")
+        XCTAssertEqual(admittedAudio, 1, "Re-selecting the same owner after invalidate() must not admit audio")
+
+        let otherOwner = route.select(ownerB)
+        XCTAssertFalse(otherOwner.changed, "Selecting a new owner after invalidate() must be rejected")
+        XCTAssertFalse(route.isCurrent(otherOwner.epoch), "Selecting a new owner after invalidate() must not become current")
+        route.admit(submission, epoch: otherOwner.epoch) { _ in admittedFrames += 1 }
+        route.admitAudio(audioBlock, epoch: otherOwner.epoch) { _ in admittedAudio += 1 }
+        XCTAssertEqual(admittedFrames, 1, "Selecting a new owner after invalidate() must not admit video")
+        XCTAssertEqual(admittedAudio, 1, "Selecting a new owner after invalidate() must not admit audio")
+
+        let clearedOwner = route.select(nil)
+        XCTAssertFalse(clearedOwner.changed, "Selecting nil after invalidate() must be rejected")
+        XCTAssertFalse(route.isCurrent(clearedOwner.epoch), "Selecting nil after invalidate() must not become current")
+        route.admit(submission, epoch: clearedOwner.epoch) { _ in admittedFrames += 1 }
+        route.admitAudio(audioBlock, epoch: clearedOwner.epoch) { _ in admittedAudio += 1 }
+        XCTAssertEqual(admittedFrames, 1, "Selecting nil after invalidate() must not admit video")
+        XCTAssertEqual(admittedAudio, 1, "Selecting nil after invalidate() must not admit audio")
+    }
 }

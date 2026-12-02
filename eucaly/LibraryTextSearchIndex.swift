@@ -59,11 +59,21 @@ actor LibraryTextSearchIndex {
         }
     }
 
-    private var connection: LibrarySearchDatabaseConnection?
-    private var db: OpaquePointer? { connection?.handle }
+    nonisolated private enum DatabaseState {
+        case closed(lastError: Int32)
+        case open(LibrarySearchDatabaseConnection)
+        case needsQuarantine(code: Int32)
+
+        var lastErrorCode: Int32 {
+            switch self {
+            case .closed(let code), .needsQuarantine(let code): code
+            case .open: SQLITE_OK
+            }
+        }
+    }
+
+    private var databaseState: DatabaseState = .closed(lastError: SQLITE_OK)
     private var onConnectionClosed: (@Sendable (Int32) -> Void)?
-    private var cachedSearchScope: Set<String>?
-    private var lastDatabaseCode: Int32 = SQLITE_OK
     private let databaseURL: URL
 #if DEBUG
     private var failNextCommit = false
@@ -99,16 +109,17 @@ actor LibraryTextSearchIndex {
         discoveredFiles: [LibraryDiscoveredFileModel]
     ) -> MetadataSyncResult {
         guard !Task.isCancelled else { return .cancelled }
-        guard openDatabaseIfNeeded(), let db else {
+        guard let connection = openDatabaseIfNeeded() else {
             return Task.isCancelled ? .cancelled : failedSync(from: discoveredFiles)
         }
+        let db = connection.handle
 
         let rootPath = root.standardizedFileURL.path
         let scanToken = UUID().uuidString
         let existing = existingMetadata(rootPath: rootPath, db: db)
 
         guard execute("BEGIN IMMEDIATE TRANSACTION;", db: db) else {
-            return failedSync(from: discoveredFiles)
+            return failedSync(from: discoveredFiles, connection: connection)
         }
 
         var didFinishTransaction = false
@@ -178,7 +189,7 @@ actor LibraryTextSearchIndex {
                 scanToken: scanToken,
                 db: db
             ) else {
-                return failedSync(from: discoveredFiles)
+                return failedSync(from: discoveredFiles, connection: connection)
             }
 
             if shouldReplaceContent {
@@ -188,7 +199,7 @@ actor LibraryTextSearchIndex {
                     content: content,
                     db: db
                 ) else {
-                    return failedSync(from: discoveredFiles)
+                    return failedSync(from: discoveredFiles, connection: connection)
                 }
             }
 
@@ -205,7 +216,7 @@ actor LibraryTextSearchIndex {
         }
 
         guard removeStaleMetadata(rootPath: rootPath, scanToken: scanToken, db: db) else {
-            return failedSync(from: discoveredFiles)
+            return failedSync(from: discoveredFiles, connection: connection)
         }
 
 #if DEBUG
@@ -215,7 +226,7 @@ actor LibraryTextSearchIndex {
 #endif
         guard !Task.isCancelled else { return .cancelled }
         guard execute("COMMIT;", db: db) else {
-            return failedSync(from: discoveredFiles)
+            return failedSync(from: discoveredFiles, connection: connection)
         }
         didFinishTransaction = true
 
@@ -227,7 +238,8 @@ actor LibraryTextSearchIndex {
     }
 
     func cachedLibraryMetadata(root: URL) -> [FileMetadata] {
-        guard openDatabaseIfNeeded(), let db else { return [] }
+        guard let connection = openDatabaseIfNeeded() else { return [] }
+        let db = connection.handle
 
         let sql = """
         SELECT path, title, kind, relative_sort_key, title_format_version
@@ -280,12 +292,13 @@ actor LibraryTextSearchIndex {
     func search(query: String, scopeFiles: [URL]? = nil, limit: Int = 250) -> [SearchResult] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= LibrarySearchModel.minimumCharacterCount else { return [] }
-        guard openDatabaseIfNeeded(), let db else { return [] }
+        guard let connection = openDatabaseIfNeeded() else { return [] }
+        let db = connection.handle
 
         let ftsQuery = matchQuery(for: trimmed)
         guard !ftsQuery.isEmpty else { return [] }
         if let scopeFiles {
-            guard !scopeFiles.isEmpty, prepareSearchScope(scopeFiles, db: db) else { return [] }
+            guard !scopeFiles.isEmpty, prepareSearchScope(scopeFiles, connection: connection) else { return [] }
         }
 
         // Scope before ranking/limiting so retained roots and audio rows cannot
@@ -355,11 +368,12 @@ actor LibraryTextSearchIndex {
     }
 
     /// Exact paths avoid root-prefix ambiguity and keep SQL bindings bounded for
-    /// large libraries. TEMP state belongs to this actor's database connection.
-    private func prepareSearchScope(_ urls: [URL], db: OpaquePointer) -> Bool {
+    /// large libraries. TEMP state belongs to the connection handle itself.
+    private func prepareSearchScope(_ urls: [URL], connection: LibrarySearchDatabaseConnection) -> Bool {
         let paths = Set(urls.map { $0.standardizedFileURL.path })
-        guard paths != cachedSearchScope else { return true }
-        cachedSearchScope = nil
+        guard paths != connection.cachedSearchScope else { return true }
+        let db = connection.handle
+        connection.cachedSearchScope = nil
         guard execute("CREATE TEMP TABLE IF NOT EXISTS library_search_scope(path TEXT PRIMARY KEY) WITHOUT ROWID;", db: db),
               execute("DELETE FROM temp.library_search_scope;", db: db)
         else { return false }
@@ -378,7 +392,7 @@ actor LibraryTextSearchIndex {
             sqlite3_reset(statement)
             sqlite3_clear_bindings(statement)
         }
-        cachedSearchScope = paths
+        connection.cachedSearchScope = paths
         return true
     }
 
@@ -415,16 +429,25 @@ actor LibraryTextSearchIndex {
         return "\"\(phrase)\"*"
     }
 
-    @discardableResult
-    private func openDatabaseIfNeeded() -> Bool {
-        let damaged = Self.isCorruption(lastDatabaseCode)
-        if !damaged, db != nil { return true }
-        if !damaged, openDatabase() { return true }
-        guard !Task.isCancelled, Self.isCorruption(lastDatabaseCode) else { return false }
+    private func openDatabaseIfNeeded() -> LibrarySearchDatabaseConnection? {
+        switch databaseState {
+        case .open(let connection):
+            return connection
+        case .closed:
+            if let connection = openDatabase() {
+                return connection
+            }
+            guard case .needsQuarantine = databaseState else { return nil }
+            return quarantineAndReopen()
+        case .needsQuarantine:
+            return quarantineAndReopen()
+        }
+    }
+
+    private func quarantineAndReopen() -> LibrarySearchDatabaseConnection? {
+        guard !Task.isCancelled, case .needsQuarantine = databaseState else { return nil }
         // This database is derived data. Preserve the corrupt bytes, and rebuild
         // once per request; permission/busy/full failures never enter this path.
-        connection = nil
-        cachedSearchScope = nil
         let quarantine = databaseURL.appendingPathExtension("corrupt-\(UUID().uuidString)")
 #if DEBUG
         let beforeQuarantine = beforeNextQuarantine
@@ -442,16 +465,19 @@ actor LibraryTextSearchIndex {
                         to: URL(fileURLWithPath: quarantine.path + suffix))
                 }
             }
-        } catch { lastDatabaseCode = SQLITE_CANTOPEN; return false }
+        } catch {
+            databaseState = .closed(lastError: SQLITE_CANTOPEN)
+            return nil
+        }
         // Quarantine completed. Corruption describes the retired file, not the
         // next open; cancellation here must leave an ordinary rebuild pending.
-        lastDatabaseCode = SQLITE_OK
+        databaseState = .closed(lastError: SQLITE_OK)
 #if DEBUG
         let afterQuarantine = afterNextQuarantine
         afterNextQuarantine = nil
         afterQuarantine?()
 #endif
-        guard !Task.isCancelled else { return false }
+        guard !Task.isCancelled else { return nil }
         return openDatabase()
     }
 
@@ -459,25 +485,25 @@ actor LibraryTextSearchIndex {
         code & 0xff == SQLITE_CORRUPT || code & 0xff == SQLITE_NOTADB
     }
 
-    private func openDatabase() -> Bool {
-
+    private func openDatabase() -> LibrarySearchDatabaseConnection? {
         do {
             try FileManager.default.createDirectory(
                 at: databaseURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         } catch {
-            lastDatabaseCode = SQLITE_CANTOPEN
-            return false
+            databaseState = .closed(lastError: SQLITE_CANTOPEN)
+            return nil
         }
 
         var pointer: OpaquePointer?
         let flags = SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
         guard sqlite3_open_v2(databaseURL.path, &pointer, flags, nil) == SQLITE_OK, let pointer else {
-            lastDatabaseCode = pointer.map { sqlite3_errcode($0) } ?? SQLITE_CANTOPEN
+            let code = pointer.map { sqlite3_errcode($0) } ?? SQLITE_CANTOPEN
             if pointer != nil { sqlite3_close(pointer) }
-            return false
+            databaseState = Self.isCorruption(code) ? .needsQuarantine(code: code) : .closed(lastError: code)
+            return nil
         }
 
-        connection = LibrarySearchDatabaseConnection(handle: pointer, onClose: onConnectionClosed)
+        let connection = LibrarySearchDatabaseConnection(handle: pointer, onClose: onConnectionClosed)
 
         let createTableSQL = """
         CREATE VIRTUAL TABLE IF NOT EXISTS file_index USING fts5(
@@ -488,9 +514,9 @@ actor LibraryTextSearchIndex {
         );
         """
         guard execute(createTableSQL, db: pointer) else {
-            lastDatabaseCode = sqlite3_errcode(pointer)
-            connection = nil
-            return false
+            let code = sqlite3_errcode(pointer)
+            databaseState = Self.isCorruption(code) ? .needsQuarantine(code: code) : .closed(lastError: code)
+            return nil
         }
         let createMetadataSQL = """
         CREATE TABLE IF NOT EXISTS library_file_metadata(
@@ -515,12 +541,12 @@ actor LibraryTextSearchIndex {
             "CREATE INDEX IF NOT EXISTS library_file_metadata_root_path_index ON library_file_metadata(root_path);",
             db: pointer
         ) else {
-            lastDatabaseCode = sqlite3_errcode(pointer)
-            connection = nil
-            return false
+            let code = sqlite3_errcode(pointer)
+            databaseState = Self.isCorruption(code) ? .needsQuarantine(code: code) : .closed(lastError: code)
+            return nil
         }
-        lastDatabaseCode = SQLITE_OK
-        return true
+        databaseState = .open(connection)
+        return connection
     }
 
     /// Title labels are derived data. Old rows are refreshed once during sync,
@@ -784,9 +810,14 @@ actor LibraryTextSearchIndex {
         }
     }
 
-    private func failedSync(from discoveredFiles: [LibraryDiscoveredFileModel]) -> MetadataSyncResult {
-        let code = db.map { sqlite3_errcode($0) } ?? lastDatabaseCode
-        lastDatabaseCode = code
+    private func failedSync(
+        from discoveredFiles: [LibraryDiscoveredFileModel],
+        connection: LibrarySearchDatabaseConnection? = nil
+    ) -> MetadataSyncResult {
+        let code = connection.map { sqlite3_errcode($0.handle) } ?? databaseState.lastErrorCode
+        if Self.isCorruption(code) {
+            databaseState = .needsQuarantine(code: code)
+        }
         return .failed(fallbackMetadata(from: discoveredFiles), IndexingFailure(databaseCode: code))
     }
 
@@ -829,8 +860,11 @@ actor LibraryTextSearchIndex {
 
 /// SQLite handles are C resources; actor storage releasing an OpaquePointer
 /// does not close them. No statements outlive an index method's defer.
+/// The TEMP scope table belongs to this SQLite handle, so caching its path set
+/// here guarantees every reopened connection starts with an empty scope cache.
 nonisolated private final class LibrarySearchDatabaseConnection {
     let handle: OpaquePointer
+    var cachedSearchScope: Set<String>?
     private let onClose: (@Sendable (Int32) -> Void)?
     init(handle: OpaquePointer, onClose: (@Sendable (Int32) -> Void)?) {
         self.handle = handle

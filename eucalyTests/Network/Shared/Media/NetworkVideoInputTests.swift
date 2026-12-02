@@ -253,6 +253,64 @@ final class NetworkVideoInputTests: XCTestCase {
         XCTAssertNil(try source.latest(), "A frame completing after shutdown must be rejected")
     }
 
+    func testStoppedVideoFrameSourceNeverSurfacesPreparationFailure() async throws {
+        // 1. Missing player item stopped immediately must never surface a preparation failure.
+        let emptyPlayer = AVPlayer()
+        let emptySource = NetworkVideoFrameSource(player: emptyPlayer)
+        emptySource.stop()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertNil(try emptySource.latest(), "A stopped source with no item must stay stopped instead of surfacing Failure.format")
+
+        // 2. Corrupt local asset: verify preparation fails while active, then stop() clears failure semantics.
+        let corruptURL = FileManager.default.temporaryDirectory.appendingPathComponent("eucaly-corrupt-video-\(UUID()).mov")
+        try Data("not a valid quicktime movie".utf8).write(to: corruptURL)
+        defer { try? FileManager.default.removeItem(at: corruptURL) }
+
+        let failingPlayer = AVPlayer(url: corruptURL)
+        let failingSource = NetworkVideoFrameSource(player: failingPlayer)
+        defer { failingSource.stop(); failingPlayer.pause() }
+        var observedFailure = false
+        try await until {
+            do {
+                _ = try failingSource.latest()
+                return false
+            } catch is NetworkVideoFrameSource.Failure {
+                observedFailure = true
+                return true
+            }
+        }
+        XCTAssertTrue(observedFailure)
+        failingSource.stop()
+        XCTAssertNil(try failingSource.latest(), "Stopping a failed source must return nil rather than rethrowing the prior failure")
+
+        // 3. Corrupt local asset stopped before preparation completes must never overwrite stopped with failed.
+        let racingPlayer = AVPlayer(url: corruptURL)
+        let racingSource = NetworkVideoFrameSource(player: racingPlayer)
+        racingSource.stop()
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertNil(try racingSource.latest(), "Preparation failing after stop() must not overwrite stopped state")
+        XCTAssertNil(racingPlayer.videoOutput)
+
+        // 4. Valid asset stopped synchronously inside makeOutput must not attach videoOutput or surface frames.
+        let validURL = try await Task.detached { try await NetworkRegressionTests.makePortraitVideoFixture(tagged: true) }.value
+        defer { try? FileManager.default.removeItem(at: validURL) }
+        let validPlayer = AVPlayer(url: validURL)
+        @MainActor final class SourceBox { var source: NetworkVideoFrameSource? }
+        let box = SourceBox()
+        let invokedMakeOutput = expectation(description: "makeOutput invoked")
+        let source = NetworkVideoFrameSource(player: validPlayer, makeOutput: { pixelFormat in
+            box.source?.stop()
+            invokedMakeOutput.fulfill()
+            return NetworkVideoFrameSource.makeOutput(pixelFormat: pixelFormat)
+        })
+        box.source = source
+        defer { source.stop(); validPlayer.pause() }
+        await fulfillment(of: [invokedMakeOutput], timeout: 5)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertNil(validPlayer.videoOutput, "Stopping during output construction must not attach a late AVPlayerVideoOutput")
+        XCTAssertNil(try source.latest())
+    }
+
     private func nv12(matrix: NetworkMediaInput.Matrix, fullRange: Bool) throws -> NetworkFrameResource {
         let palettes: [[UInt8]]
         switch (matrix, fullRange) {
