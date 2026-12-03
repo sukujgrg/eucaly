@@ -24,7 +24,7 @@ final class NetworkRegressionTests: XCTestCase {
         defer { broker.stop(); helper.stop(); outputs.media.stop() }
         try await until { events.ready }
         var profile = store.audience; profile.background.visible = false
-        broker.update(.init(source: nil, kind: .video, current: .empty, next: nil, visible: true, revision: 1, localMedia: slide), profile: profile, runtime: outputs.media)
+        broker.update(.init(source: nil, current: .empty, next: nil, visible: true, revision: 1, localMedia: slide), profile: profile, runtime: outputs.media)
         try await until { events.pixel(1120, 540)?.2 ?? 0 > 180 || events.failure != nil }
         XCTAssertNil(events.failure)
         let left = try XCTUnwrap(events.pixel(100, 540))
@@ -33,7 +33,7 @@ final class NetworkRegressionTests: XCTestCase {
         XCTAssertGreaterThan(try XCTUnwrap(events.pixel(1120, 540)).2, 180, "The original top half rotates to the right")
         session.videoFill = true
         outputs.media.updateProgram(slide: slide, session: session, running: true, visible: true)
-        broker.update(.init(source: nil, kind: .video, current: .empty, next: nil, visible: true, revision: 2, localMedia: slide), profile: profile, runtime: outputs.media)
+        broker.update(.init(source: nil, current: .empty, next: nil, visible: true, revision: 2, localMedia: slide), profile: profile, runtime: outputs.media)
         try await until { events.pixel(100, 540)?.0 ?? 0 > 180 || events.failure != nil }
         XCTAssertNil(events.failure)
         XCTAssertGreaterThan(try XCTUnwrap(events.pixel(1800, 540)).2, 180, "Fill must crop using the rotated aspect ratio")
