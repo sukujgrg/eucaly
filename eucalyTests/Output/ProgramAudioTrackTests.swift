@@ -322,6 +322,181 @@ final class ProgramAudioTrackTests: XCTestCase {
         XCTAssertEqual(PlayerProgramAudioSource.activeSharedSourceCountForTests, baseline)
     }
 
+    func testFailedDecoderDoesNotPushClockUpdatesOrFlushCachedPCMToMixers() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("program-audio-failed-no-flush-\(UUID()).caf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2))
+        do {
+            let file = try AVAudioFile(forWriting: url, settings: format.settings)
+            let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 144000))
+            pcm.frameLength = 144000
+            for channel in 0..<2 { pcm.floatChannelData![channel].initialize(repeating: 0.25, count: 144000) }
+            try file.write(from: pcm)
+        }
+
+        let player = AVPlayer(url: url)
+        player.volume = 0
+        let gain = ProgramAudioGain()
+        let firstBus = ProgramAudioBus { _, _ in }
+        let first = PlayerProgramAudioSource(player: player, mixer: firstBus, programGain: gain)
+        defer {
+            first.stop()
+            player.pause()
+            firstBus.stop()
+        }
+
+        let deadline = ProcessInfo.processInfo.systemUptime + 6
+        while !first.isPrepared {
+            guard ProcessInfo.processInfo.systemUptime < deadline else {
+                return XCTFail("Audio decoder did not become prepared")
+            }
+            first.refresh()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let prerolled = await player.preroll(atRate: 1)
+        XCTAssertTrue(prerolled)
+        player.play()
+        while player.timeControlStatus != .playing {
+            guard ProcessInfo.processInfo.systemUptime < deadline else {
+                return XCTFail("Player did not enter playing state")
+            }
+            first.refresh()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        first.refresh()
+
+        // Fail the prepared decoder while it has decoded PCM and a running timebase.
+        let reason = "Simulated failed decoder."
+        first.simulateFailureForTests(reason)
+        XCTAssertEqual(first.failureReason, reason)
+
+        // 1. A newly added mixer receives sourceFailed, never cached PCM.
+        let secondMetrics = TrackAudioMetrics()
+        let secondBus = ProgramAudioBus { secondMetrics.consume($0, at: $1) }
+        let failureNotified = expectation(description: "New mixer notified of failed decoder")
+        var notifiedFailure: (UUID, String)?
+        secondBus.setSourceFailureHandler { id, message in
+            Task { @MainActor in
+                notifiedFailure = (id, message)
+                failureNotified.fulfill()
+            }
+        }
+        let second = PlayerProgramAudioSource(player: player, mixer: secondBus, programGain: gain)
+        defer {
+            second.stop()
+            secondBus.stop()
+        }
+        await fulfillment(of: [failureNotified], timeout: 2)
+        XCTAssertEqual(notifiedFailure?.0, first.sourceID)
+        XCTAssertEqual(notifiedFailure?.1, reason)
+
+        let now = CMClockGetTime(CMClockGetHostTimeClock())
+        let start = now.convertScale(48000, method: .roundHalfAwayFromZero).value + 4800
+        secondMetrics.begin(at: start, end: start + 4800)
+        secondBus.start(at: now)
+        while !secondMetrics.snapshot.complete {
+            guard ProcessInfo.processInfo.systemUptime < deadline else {
+                return XCTFail("Second mixer measurement did not finish")
+            }
+            second.refresh()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(secondMetrics.snapshot.frames, 4800)
+        XCTAssertEqual(secondMetrics.snapshot.rms, [0, 0], "Failed decoder must not flush cached PCM to newly added mixers.")
+
+        // 2. Calling update()/refresh() after failure must not push playback clock updates either.
+        // Pre-load non-zero PCM with default source gain == 0 and no clocks; if update() pushed a
+        // PlaybackClock with gain == 1.0, thirdBus would render audible 0.25 PCM instead of silence.
+        let thirdMetrics = TrackAudioMetrics()
+        let thirdBus = ProgramAudioBus { thirdMetrics.consume($0, at: $1) }
+        let manualPCM = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 144000))
+        manualPCM.frameLength = 144000
+        for channel in 0..<2 { manualPCM.floatChannelData![channel].initialize(repeating: 0.25, count: 144000) }
+        thirdBus.append([ProgramAudioBus.Input(manualPCM, at: .zero)], id: first.sourceID)
+
+        let third = PlayerProgramAudioSource(player: player, mixer: thirdBus, programGain: gain)
+        defer {
+            third.stop()
+            thirdBus.stop()
+        }
+        let clockCheckNow = CMClockGetTime(CMClockGetHostTimeClock())
+        let clockCheckStart = clockCheckNow.convertScale(48000, method: .roundHalfAwayFromZero).value + 4800
+        thirdMetrics.begin(at: clockCheckStart, end: clockCheckStart + 4800)
+        thirdBus.start(at: clockCheckNow)
+        while !thirdMetrics.snapshot.complete {
+            guard ProcessInfo.processInfo.systemUptime < deadline else {
+                return XCTFail("Third mixer clock check did not finish")
+            }
+            first.refresh()
+            third.refresh()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(thirdMetrics.snapshot.frames, 4800)
+        XCTAssertEqual(thirdMetrics.snapshot.rms, [0, 0], "Failed decoder must not push playback clock updates on refresh/update.")
+    }
+
+    func testNetworkProgramAudioStopAndRestartIgnoresInFlightStaleUpdateDelivery() async throws {
+        var created: [(bus: ProgramAudioBus, deliver: ProgramAudioBus.StemDelivery)] = []
+        let audio = NetworkProgramAudio(makeBus: { deliver in
+            let bus = ProgramAudioBus(deliverStems: deliver)
+            created.append((bus, deliver))
+            return bus
+        })
+        let runtime = OutputMediaRuntime()
+        defer {
+            audio.stop()
+            runtime.stop()
+        }
+
+        // Start session 1 in preparing mode so its bus exists.
+        audio.update(targets: [], music: nil, preparing: true, wantsVideo: false, runtime: runtime, session: nil)
+        XCTAssertEqual(created.count, 1)
+        let firstSession = created[0]
+
+        // Pause session 1's serial bus queue deterministically so the stale updateDelivery stays in flight.
+        let gateEntered = expectation(description: "First session bus queue paused before stale updateDelivery")
+        let releaseGate = DispatchSemaphore(value: 0)
+        defer { releaseGate.signal() }
+        firstSession.bus.updateDelivery {
+            gateEntered.fulfill()
+            _ = releaseGate.wait(timeout: .now() + 2)
+        }
+        await fulfillment(of: [gateEntered], timeout: 2)
+
+        let counter = AudioDeliveryCounter()
+        let staleTarget = NetworkAudioDistribution.Target(id: UUID(), send: { _ in counter.recordStale() })
+        audio.update(targets: [staleTarget], music: nil, preparing: false, wantsVideo: false, runtime: runtime, session: nil)
+
+        // Stop session 1 and immediately restart session 2 with a fresh target while stale updateDelivery is still queued.
+        audio.stop()
+        let freshTarget = NetworkAudioDistribution.Target(id: UUID(), send: { _ in counter.recordFresh() })
+        audio.update(targets: [freshTarget], music: nil, preparing: false, wantsVideo: false, runtime: runtime, session: nil)
+        XCTAssertEqual(created.count, 2)
+        let secondSession = created[1]
+
+        // Wait until session 2 has applied its fresh target on its own bus queue.
+        _ = await secondSession.bus.lifecycleSnapshotForTests()
+
+        // Now release session 1's bus queue so its queued stale updateDelivery runs AFTER session 2 configured freshTarget.
+        releaseGate.signal()
+        let firstSnapshot = await firstSession.bus.lifecycleSnapshotForTests()
+        XCTAssertEqual(firstSnapshot.phase, "stopped")
+
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2))
+        let programPCM = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 960))
+        let backgroundPCM = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 960))
+        programPCM.frameLength = 960
+        backgroundPCM.frameLength = 960
+        let time = AVAudioTime(sampleTime: 0, atRate: 48000)
+
+        let freshBefore = counter.freshCount
+        firstSession.deliver(programPCM, backgroundPCM, time)
+        secondSession.deliver(programPCM, backgroundPCM, time)
+
+        XCTAssertEqual(counter.staleCount, 0, "An in-flight updateDelivery from a stopped session must never deliver to stale targets.")
+        XCTAssertGreaterThanOrEqual(counter.freshCount, freshBefore + 1, "Restarted session must continue delivering to its active target.")
+    }
+
     private func assertBothTracks(_ result: TrackAudioMetrics.Snapshot,
                                   file: StaticString = #filePath, line: UInt = #line) {
         print("Independent tracks: frames=\(result.frames), silent=\(result.silent), RMS=\(result.rms)")
@@ -361,4 +536,14 @@ nonisolated private final class TrackAudioMetrics: @unchecked Sendable {
         value.frames += finish - begin
         value.complete = time.sampleTime + Int64(pcm.frameLength) >= end
     }
+}
+
+nonisolated private final class AudioDeliveryCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stale = 0
+    private var fresh = 0
+    var staleCount: Int { lock.withLock { stale } }
+    var freshCount: Int { lock.withLock { fresh } }
+    func recordStale() { lock.withLock { stale += 1 } }
+    func recordFresh() { lock.withLock { fresh += 1 } }
 }
