@@ -66,7 +66,7 @@ final class OutputMediaRuntime {
         // A deferred resolution is intent, not an acquired resource. Its exact
         // reservation releases it for retry after failure or an unrelated removal.
         case deferred(url: URL, reservationID: UUID)
-        case resolved(url: URL, securityScoped: Bool)
+        case resolved(url: URL, access: SecurityScopedAccess)
         case unavailable
     }
 
@@ -320,9 +320,9 @@ final class OutputMediaRuntime {
         switch state {
         case .resolving(let task, _):
             task.cancel()
-        case .resolved(let url, true):
-            url.stopAccessingSecurityScopedResource()
-        case .resolved(_, false), .deferred, .unavailable:
+        case .resolved(_, let access):
+            access.release()
+        case .deferred, .unavailable:
             break
         }
     }
@@ -357,8 +357,7 @@ final class OutputMediaRuntime {
                         changed()
                         return
                     case .allowed:
-                        let securityScoped = url.startAccessingSecurityScopedResource()
-                        self.bookmarks[bookmark] = .resolved(url: url, securityScoped: securityScoped)
+                        self.bookmarks[bookmark] = .resolved(url: url, access: SecurityScopedAccess(url: url))
                         changed()
                         return
                     }
@@ -417,13 +416,8 @@ final class OutputMediaRuntime {
             active.invalidateMediaHandles()
         }
         for state in bookmarks.values {
-            switch state {
-            case .resolving(let task, _):
+            if case .resolving(let task, _) = state {
                 task.cancel()
-            case .resolved(let url, true):
-                url.stopAccessingSecurityScopedResource()
-            case .resolved(_, false), .deferred, .unavailable:
-                break
             }
         }
     }
