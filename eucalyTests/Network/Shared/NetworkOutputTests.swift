@@ -164,6 +164,14 @@ final class NetworkOutputTests: XCTestCase {
         XCTAssertNotNil(router.performanceNotice(stoppedDestination.id))
         router.stop(stoppedDestination.id)
         XCTAssertEqual(router.state(stoppedDestination.id), .stopping(nil))
+        XCTAssertNil(router.statistics[stoppedDestination.id], "retire must clear stale statistics immediately while stopping")
+        XCTAssertNil(router.performanceNotice(stoppedDestination.id))
+        XCTAssertFalse(router.activeIDs.contains(stoppedDestination.id))
+        XCTAssertFalse(router.start(stoppedDestination), "A retiring generation must not report active on start")
+        // Late status while retiring must not repopulate statistics.
+        stopSender.emitStatus(sampleStatus)
+        try await Task.sleep(for: .milliseconds(25))
+        XCTAssertNil(router.statistics[stoppedDestination.id], "Late status while retiring must not repopulate statistics")
         stopSender.emitExit()
         try await waitUntil { router.state(stoppedDestination.id) == .stopped }
         XCTAssertNil(router.statistics[stoppedDestination.id], "finishRetirement must clear stale statistics on explicit stop")
@@ -184,6 +192,8 @@ final class NetworkOutputTests: XCTestCase {
         try await waitUntil { router.state(failedDestination.id) == .sending(2) && router.statistics[failedDestination.id] != nil }
         failSender.emitFailure("Injected transport failure")
         try await waitUntil { router.state(failedDestination.id) == .stopping("Injected transport failure") }
+        XCTAssertNil(router.statistics[failedDestination.id], "retire must clear stale statistics immediately on failure")
+        XCTAssertNil(router.performanceNotice(failedDestination.id))
         failSender.emitExit()
         try await waitUntil { router.state(failedDestination.id) == .failed("Injected transport failure") }
         XCTAssertNil(router.statistics[failedDestination.id], "finishRetirement must clear stale statistics on failure")
