@@ -212,18 +212,22 @@ nonisolated final class NetworkMediaFrameClock: @unchecked Sendable {
             request.foregroundGeometry = foreground?.geometry; request.backgroundGeometry = background?.geometry
             request.foregroundInput = foreground?.input ?? .init(); request.backgroundInput = background?.input ?? .init()
             guard request != previousRequest || foreground !== previousForeground || background !== previousBackground else { return }
-            lock.lock(); defer { lock.unlock() }
-            // Commit the cache only with the admitted plan. A superseded tick
-            // must not suppress the replacement plan's identical first frame.
-            guard case .active(_, let activeVersion) = state, activeVersion == version else { return }
-            previousRequest = request; previousForeground = foreground; previousBackground = background
-            revision &+= 1; request = .init(generation: request.generation, revision: revision, contentEpoch: request.contentEpoch, text: request.text,
-                foreground: request.foreground, background: request.background, foregroundFill: request.foregroundFill,
-                backgroundFill: request.backgroundFill, dimming: request.dimming, colour: request.colour,
-                foregroundGeometry: request.foregroundGeometry, backgroundGeometry: request.backgroundGeometry,
-                foregroundInput: request.foregroundInput, backgroundInput: request.backgroundInput,
-                producedAtNanoseconds: DispatchTime.now().uptimeNanoseconds)
-            deliver(.init(request: request, foreground: foreground, background: background))
+            let submission: NetworkMediaSubmission? = lock.withLock {
+                // Commit the cache only with the admitted plan. A superseded tick
+                // must not suppress the replacement plan's identical first frame.
+                guard case .active(_, let activeVersion) = state, activeVersion == version else { return nil }
+                previousRequest = request; previousForeground = foreground; previousBackground = background
+                revision &+= 1
+                let stamped = NetworkMediaRenderRequest(
+                    generation: request.generation, revision: revision, contentEpoch: request.contentEpoch, text: request.text,
+                    foreground: request.foreground, background: request.background, foregroundFill: request.foregroundFill,
+                    backgroundFill: request.backgroundFill, dimming: request.dimming, colour: request.colour,
+                    foregroundGeometry: request.foregroundGeometry, backgroundGeometry: request.backgroundGeometry,
+                    foregroundInput: request.foregroundInput, backgroundInput: request.backgroundInput,
+                    producedAtNanoseconds: DispatchTime.now().uptimeNanoseconds)
+                return NetworkMediaSubmission(request: stamped, foreground: foreground, background: background)
+            }
+            if let submission { deliver(submission) }
         } catch {
             let current = lock.withLock { () -> Bool in
                 guard case .active(_, let activeVersion) = state, activeVersion == version else { return false }
