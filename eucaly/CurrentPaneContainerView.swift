@@ -16,8 +16,13 @@ struct CurrentPaneContainerView: View {
     let onEditCurrentLyrics: () -> Void
     let onClearCurrent: (() -> Void)?
     @FocusState.Binding var focusedDetailTarget: DetailFocusTarget?
+    var controlPlane: WorkspaceControlPlane? = nil
     @State private var videoSeekDraft: Double = 0
     @State private var isSeekingVideo: Bool = false
+
+    private var resolvedControlPlane: WorkspaceControlPlane {
+        controlPlane ?? session.outputCoordinator.makeControlPlane()
+    }
 
     var body: some View {
         let document = session.presentationDocument
@@ -137,7 +142,9 @@ struct CurrentPaneContainerView: View {
                                                 accessibilityTitleIncludesSource: multiSource,
                                                 onTap: {
                                                     focusCurrentThumbnails()
-                                                    flow.selectCurrentSlide(slide.id, in: session)
+                                                    _ = resolvedControlPlane.execute(
+                                                        .selectSlide(workspaceID: session.outputSourceID, index: index)
+                                                    )
                                                 }
                                             )
                                             .id(slide.id)
@@ -228,7 +235,7 @@ struct CurrentPaneContainerView: View {
     private var videoControls: some View {
         HStack(spacing: 8) {
             Button {
-                session.toggleVideoPlayback()
+                _ = resolvedControlPlane.execute(.toggleVideoPlayback(workspaceID: session.outputSourceID))
             } label: {
                 Label(
                     session.videoPlaybackActionTitle,
@@ -240,7 +247,9 @@ struct CurrentPaneContainerView: View {
             .help(playbackProgress.videoPlaybackState.failure ?? session.videoPlaybackActionTitle)
 
             Button {
-                session.videoMuted.toggle()
+                _ = resolvedControlPlane.execute(
+                    .setVideoMuted(workspaceID: session.outputSourceID, muted: !session.videoMuted)
+                )
             } label: {
                 Label(
                     session.videoMuted ? "Unmute" : "Mute",
@@ -249,7 +258,16 @@ struct CurrentPaneContainerView: View {
             }
             .help("Mute or unmute video audio on every output, including NDI and local monitoring. For local listening through the default macOS audio output, use Output → Listen on This Mac.")
 
-            Toggle(isOn: $session.videoLoop) {
+            Toggle(
+                isOn: Binding(
+                    get: { session.videoLoop },
+                    set: { newValue in
+                        _ = resolvedControlPlane.execute(
+                            .setVideoLooping(workspaceID: session.outputSourceID, looping: newValue)
+                        )
+                    }
+                )
+            ) {
                 Label("Loop", systemImage: session.videoLoop ? "repeat.1" : "repeat")
             }
             .toggleStyle(.button)
@@ -273,7 +291,9 @@ struct CurrentPaneContainerView: View {
                     set: { newValue in
                         videoSeekDraft = newValue
                         if playbackProgress.videoDuration > 0 {
-                            session.seekVideo(to: newValue)
+                            _ = resolvedControlPlane.execute(
+                                .seekVideo(workspaceID: session.outputSourceID, seconds: newValue)
+                            )
                         }
                     }
                 ),
@@ -311,7 +331,7 @@ struct CurrentPaneContainerView: View {
             onClearCurrent()
             return
         }
-        flow.clearCurrentDocument(in: session)
+        _ = resolvedControlPlane.execute(.clear(workspaceID: session.outputSourceID))
         flow.isCurrentCollapsed = true
         focusedDetailTarget = nil
     }

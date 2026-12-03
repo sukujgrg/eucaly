@@ -708,7 +708,7 @@ final class SidebarOutlineController {
                 if let phaseEvent = sender.pointerClickPhase.event {
                     let phaseMatchesInitial = initialPhase.event?.eventNumber == phaseEvent.eventNumber
                     if !phaseMatchesInitial || activatesDefaultAction || phaseEvent.clickCount != 2 {
-                        sender.pointerClickPhase = .idle
+                        sender.clearPointerClick()
                     }
                 }
             }
@@ -722,7 +722,7 @@ final class SidebarOutlineController {
                currentEvent.window === sender.window,
                currentEvent.type == .leftMouseDown,
                currentEvent.eventNumber != phaseEvent.eventNumber {
-                sender.pointerClickPhase = .idle
+                sender.clearPointerClick()
             }
             let event = sender.pointerClickPhase.event
                 ?? NSApp.currentEvent.flatMap { $0.window === sender.window ? $0 : nil }
@@ -1002,11 +1002,11 @@ final class SidebarOutlineController {
         private func requestSelection(_ proposedIDs: Set<SidebarOutlineItemID>, primary: SidebarOutlineItemID?) -> Bool {
             let pointerEvent = outlineView?.pointerClickPhase.event
             if let pointerEvent {
-                outlineView?.pointerClickPhase = .selectionEvaluated(pointerEvent, accepted: false)
+                outlineView?.markPointerClickHandled(pointerEvent, accepted: false)
             }
             let accepted = onSelectionChange(proposedIDs, primary)
-            if let pointerEvent, outlineView?.pointerClickPhase.event?.eventNumber == pointerEvent.eventNumber {
-                outlineView?.pointerClickPhase = .selectionEvaluated(pointerEvent, accepted: accepted)
+            if let pointerEvent {
+                outlineView?.markPointerClickHandled(pointerEvent, accepted: accepted)
             }
             if accepted {
                 focusedContainerID = nil
@@ -1283,8 +1283,21 @@ private final class ReusableSidebarNSOutlineView: NSOutlineView, NSGestureRecogn
     var verticalMoveHandler: ((SidebarOutlineNavigationDirection) -> Bool)?
     var containerMoveHandler: (() -> Bool)?
     var childMoveHandler: (() -> Bool)?
-    var pointerClickPhase: PointerClickPhase = .idle
+    private(set) var pointerClickPhase: PointerClickPhase = .idle
     private let pointerObserver = NSClickGestureRecognizer(target: nil, action: nil)
+
+    func beginPointerClick(_ event: NSEvent) {
+        pointerClickPhase = .began(event)
+    }
+
+    func markPointerClickHandled(_ event: NSEvent, accepted: Bool) {
+        guard pointerClickPhase.event?.eventNumber == event.eventNumber else { return }
+        pointerClickPhase = .selectionEvaluated(event, accepted: accepted)
+    }
+
+    func clearPointerClick() {
+        pointerClickPhase = .idle
+    }
 
     private var acceptsSidebarInput: Bool {
         dataSource != nil && window != nil && !isHiddenOrHasHiddenAncestor
@@ -1299,20 +1312,20 @@ private final class ReusableSidebarNSOutlineView: NSOutlineView, NSGestureRecogn
     func retirePointerObservation() {
         pointerObserver.delegate = nil
         removeGestureRecognizer(pointerObserver)
-        pointerClickPhase = .idle
+        clearPointerClick()
     }
 
     func gestureRecognizer(_ gestureRecognizer: NSGestureRecognizer, shouldAttemptToRecognizeWith event: NSEvent) -> Bool {
         guard gestureRecognizer === pointerObserver, acceptsSidebarInput, event.type == .leftMouseDown else { return false }
         guard !isInsideInteractiveButton(for: event) else { return false }
-        pointerClickPhase = .began(event)
+        beginPointerClick(event)
         // Observe the new primary-click stream before native table gestures,
         // then opt out without recognizing, delaying or preventing their input.
         return false
     }
 
     override func mouseDown(with event: NSEvent) {
-        defer { pointerClickPhase = .idle }
+        defer { clearPointerClick() }
         super.mouseDown(with: event)
     }
 
@@ -1365,7 +1378,7 @@ private final class ReusableSidebarNSOutlineView: NSOutlineView, NSGestureRecogn
 
     override func keyDown(with event: NSEvent) {
         guard acceptsSidebarInput else { return }
-        pointerClickPhase = .idle
+        clearPointerClick()
         let disallowedModifiers: NSEvent.ModifierFlags = [.command, .control, .option, .shift]
         if event.modifierFlags.intersection(disallowedModifiers).isEmpty {
             if event.isARepeat && [UInt16(49), 36, 76].contains(event.keyCode) {

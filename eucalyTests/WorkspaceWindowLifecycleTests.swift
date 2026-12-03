@@ -621,16 +621,18 @@ final class WorkspaceWindowLifecycleTests: XCTestCase {
                       "OutputWorkspaceWindows and OutputWorkspaceCommands must share one WorkspaceControlPlane")
 
         let controlPlane = try XCTUnwrap(controls.commands.controlPlane)
+        var didToggleCallbacks = 0
         let toolbarController = PresentationToolbarController(
             session: hub.session,
             updates: AppUpdateViewModel(driver: WorkspaceUpdateDriver()),
             thumbnailDefaults: defaults,
-            toggleSlides: { _ = controlPlane.execute(.toggleSlides(workspaceID: homeID)) },
+            toggleSlides: { didToggleCallbacks += 1 },
             searchLibrary: {},
             manageOutputs: {},
             controlPlane: controlPlane
         )
         defer { toolbarController.retire() }
+        XCTAssertTrue(toolbarController.quickControls.controlPlane === controlPlane)
 
         let slidesItem = try XCTUnwrap(toolbarController.toolbar(
             toolbarController.toolbar,
@@ -644,16 +646,66 @@ final class WorkspaceWindowLifecycleTests: XCTestCase {
         XCTAssertFalse(toolbarController.validateToolbarItem(slidesItem))
         _ = NSApp.sendAction(action, to: slidesItem.target, from: slidesItem)
         XCTAssertFalse(hub.session.isPresenting)
+        XCTAssertEqual(didToggleCallbacks, 0)
 
-        // Loaded Current enables Show Slides and toggles live presentation via controlPlane.
+        // Loaded Current enables Show Slides and toggles live presentation directly via controlPlane.
         hub.load("Verse\nToolbar control plane")
         XCTAssertNil(controlPlane.preflight(.toggleSlides(workspaceID: homeID)))
         XCTAssertTrue(toolbarController.validateToolbarItem(slidesItem))
         _ = NSApp.sendAction(action, to: slidesItem.target, from: slidesItem)
         XCTAssertTrue(hub.session.isPresenting)
         XCTAssertTrue(hub.session.areSlidesVisible)
+        XCTAssertEqual(didToggleCallbacks, 1)
 
         _ = NSApp.sendAction(action, to: slidesItem.target, from: slidesItem)
+        XCTAssertTrue(hub.session.isPresenting)
+        XCTAssertFalse(hub.session.areSlidesVisible)
+        XCTAssertEqual(didToggleCallbacks, 2)
+    }
+
+    func testEscapeCancelOperationRoutesThroughControlPlaneAndHidesSlides() throws {
+        let hub = LocalOutputHarness()
+        let windows = makeWorkspaceWindows(outputs: hub.outputs)
+        let homeID = hub.session.outputSourceID
+        let host = try XCTUnwrap(windows.open(homeID))
+        let window = try XCTUnwrap(host.window as? OutputWorkspaceWindow)
+        defer {
+            for openWindow in windows.windows.values { openWindow.close() }
+            hub.outputs.stopAllOutputs()
+        }
+
+        XCTAssertTrue(window.controlPlane === windows.controlPlane,
+                      "Attaching workspace controls must wire the shared WorkspaceControlPlane onto OutputWorkspaceWindow")
+
+        hub.load("Verse\nEscape hides through control plane")
+        XCTAssertTrue(windows.controlPlane.execute(.show(workspaceID: homeID)).isExecuted)
+        XCTAssertTrue(hub.session.isPresenting)
+        XCTAssertTrue(hub.session.areSlidesVisible)
+
+        window.cancelOperation(nil)
+        XCTAssertTrue(hub.session.isPresenting, "Escape hides slides without stopping the output")
+        XCTAssertFalse(hub.session.areSlidesVisible)
+        XCTAssertEqual(windows.controlPlane.workspaceSnapshot(workspace: homeID)?.programPhase, .presenting(.hidden))
+
+        // Repeating Escape while slides are already hidden is a no-op.
+        let hiddenClock = hub.session.outputActionClock.current
+        window.cancelOperation(nil)
+        XCTAssertEqual(hub.session.outputActionClock.current, hiddenClock)
+        XCTAssertFalse(hub.session.areSlidesVisible)
+
+        // Closing the controls window clears both workspaceSession and controlPlane.
+        window.close()
+        XCTAssertNil(window.workspaceSession)
+        XCTAssertNil(window.controlPlane)
+
+        // Standalone OutputWorkspaceWindow without an attached controlPlane still falls back cleanly.
+        XCTAssertTrue(windows.controlPlane.execute(.show(workspaceID: homeID)).isExecuted)
+        XCTAssertTrue(hub.session.areSlidesVisible)
+        let standalone = OutputWorkspaceWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
+        standalone.isReleasedWhenClosed = false
+        defer { standalone.close() }
+        standalone.workspaceSession = hub.session
+        standalone.cancelOperation(nil)
         XCTAssertTrue(hub.session.isPresenting)
         XCTAssertFalse(hub.session.areSlidesVisible)
     }
