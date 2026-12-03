@@ -188,7 +188,7 @@ final class WorkspaceAudioPreferenceTests: XCTestCase {
         var item = try XCTUnwrap(menus.outputMenu.item(withTitle: "Listen on This Mac"))
         XCTAssertTrue(menus.validateMenuItem(item)); XCTAssertEqual(item.state, .off)
         hub.load("Verse\nNative audio")
-        hub.session.showSlides()
+        _ = hub.outputs.makeControlPlane().execute(.show(workspaceID: hub.session.outputSourceID))
         menus.menuNeedsUpdate(menus.outputMenu)
         item = try XCTUnwrap(menus.outputMenu.item(withTitle: "Listen on This Mac"))
         XCTAssertFalse(menus.validateMenuItem(item)); XCTAssertEqual(item.state, .on)

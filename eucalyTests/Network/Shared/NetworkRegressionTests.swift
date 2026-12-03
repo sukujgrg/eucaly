@@ -78,7 +78,7 @@ final class NetworkRegressionTests: XCTestCase {
         store.edit { $0.destinations[0].enabled = false; $0.destinations.append(destination) }
         let outputs = OutputCoordinator(profiles: store, displays: ProjectionDisplayManager(displays: { [] }), network: driver)
         let session = PresentationSession(projectionDisplays: outputs.displays, outputCoordinator: outputs)
-        session.setSlides(LyricsParser.parseDocument("Verse\nTest").slides); session.showSlides()
+        session.setSlides(LyricsParser.parseDocument("Verse\nTest").slides); _ = outputs.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         try await until { driver.state(destination.id) == .publishing }
         let controller = ManageOutputsController(coordinator: outputs)
         let window = NSWindow(contentRect: .init(x: -10000, y: -10000, width: 820, height: 650), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)

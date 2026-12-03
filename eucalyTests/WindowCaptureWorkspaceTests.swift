@@ -75,7 +75,7 @@ final class WindowCaptureWorkspaceTests: XCTestCase {
         defer { f.outputs.stopAllOutputs() }
         f.a.setSlides(LyricsParser.parseDocument("Verse\nA Current").slides)
         f.b.setSlides(LyricsParser.parseDocument("Verse\nB Current").slides)
-        f.a.showSlides()
+        _ = f.outputs.makeControlPlane().execute(.show(workspaceID: f.a.outputSourceID))
         // setSlides/Show schedule a passive publication on the main queue.
         // Finish those earlier transactions before measuring picker effects.
         let settled = expectation(description: "Initial Current and output publications finish")
@@ -270,7 +270,7 @@ final class WindowCaptureWorkspaceTests: XCTestCase {
         defer { f.outputs.stopAllOutputs() }
         let manager = selectedWindowManager()
         f.a.setSlides([windowSlide()])
-        f.a.showSlides()
+        _ = f.outputs.makeControlPlane().execute(.show(workspaceID: f.a.outputSourceID))
         f.a.hideSlides()
         f.a.setSlides(LyricsParser.parseDocument("Verse\nReplacement").slides)
 
@@ -342,7 +342,7 @@ final class WindowCaptureWorkspaceTests: XCTestCase {
         let picker = PickerDriver()
         let manager = selectedWindowManager(captureConsumerCount: { _ in 1 }, pickerDriver: picker)
         f.a.setSlides([windowSlide()])
-        f.a.showSlides()
+        _ = f.outputs.makeControlPlane().execute(.show(workspaceID: f.a.outputSourceID))
         f.outputs.program(f.b.outputSourceID).flow.setPreviewSlides([windowSlide()])
         XCTAssertTrue(manager.presentWindowPicker(workspaceID: f.b.outputSourceID))
         let failed = expectation(description: "Failed presentation releases its request")

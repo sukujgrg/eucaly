@@ -165,7 +165,6 @@ nonisolated struct OutputContentSnapshot {
     // Origin workspace of the accepted snapshot, including a privately retained
     // snapshot after output loss. OutputOwnership separately gates publication.
     var source: UUID?
-    var kind: Kind = .empty
     var current = OutputTextContent.empty
     var next: OutputTextContent?
     var visible = true
@@ -174,6 +173,23 @@ nonisolated struct OutputContentSnapshot {
     // Native media references remain local to eucaly.
     var localMedia: Slide?
     var acceptedPDF: AcceptedPDFSource?
+
+    var kind: Kind {
+        switch localMedia?.content {
+        case .video:
+            return .video
+        case .pdf:
+            return .pdf
+        case .image:
+            return .image
+        case .capturedWindow:
+            return .capturedWindow
+        case .lyrics:
+            return .lyrics
+        case nil:
+            return !current.isEmpty ? (current.kind == .lyrics ? .lyrics : .text) : .empty
+        }
+    }
 }
 
 nonisolated extension OutputProfileDocument {

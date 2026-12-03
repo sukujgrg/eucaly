@@ -87,7 +87,7 @@ private final class BackgroundAudioSlot {
     var hasStandaloneLocalRoute = false
     private var generation = UUID()
     private(set) var player: AVPlayer?
-    private var resourceScope: URL?
+    private var resourceScope: SecurityScopedAccess?
     private var endObserver: NSObjectProtocol?
     private var timeObserver: Any?
     var onWillChange: (() -> Void)?
@@ -96,7 +96,7 @@ private final class BackgroundAudioSlot {
 
     var referencedFileURLs: Set<URL> {
         var urls: Set<URL> = []
-        for url in [url, resourceScope, (player?.currentItem?.asset as? AVURLAsset)?.url].compactMap({ $0 }) {
+        for url in [url, resourceScope?.url, (player?.currentItem?.asset as? AVURLAsset)?.url].compactMap({ $0 }) {
             urls.insert(url.standardizedFileURL)
         }
         return urls
@@ -162,7 +162,7 @@ private final class BackgroundAudioSlot {
         removeEndObserver()
         player = nil
         hasStandaloneLocalRoute = false
-        resourceScope?.stopAccessingSecurityScopedResource()
+        resourceScope?.release()
         resourceScope = nil
         setPlaybackState(.stopped)
     }
@@ -174,7 +174,10 @@ private final class BackgroundAudioSlot {
         onDidEnd: @escaping @MainActor () -> Void,
         onPeriodicTick: @escaping @MainActor () -> Void
     ) -> AVPlayer {
-        if url.startAccessingSecurityScopedResource() { resourceScope = url }
+        resourceScope?.release()
+        resourceScope = nil
+        let access = SecurityScopedAccess(url: url)
+        if access.didStartAccess { resourceScope = access }
         hasStandaloneLocalRoute = standaloneLocalRoute
         let newPlayer = AVPlayer(url: url)
         gain.set(Float(volume))
@@ -231,7 +234,6 @@ private final class BackgroundAudioSlot {
 
     deinit {
         player?.pause()
-        resourceScope?.stopAccessingSecurityScopedResource()
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         if let timeObserver, let player { player.removeTimeObserver(timeObserver) }
     }
@@ -264,37 +266,14 @@ final class PresentationSession: NSObject, ObservableObject {
 
     @Published private(set) var currentDeck = CurrentDeckState()
     var presentationDocument: PresentationDocument? { currentDeck.document }
-    /// Prefer `setSlides` / `setPresentationDocument`. Direct assignment syncs the
-    /// presentation document for tests and legacy call sites.
-    var slides: [Slide] {
-        get { currentDeck.slides }
-        set {
-            currentDeck = CurrentDeckState(
-                document: newValue.isEmpty ? nil : .slides(newValue),
-                lyricsSourceURL: newValue.isEmpty ? nil : currentDeck.lyricsSourceURL,
-                documentRevision: currentDeck.documentRevision &+ 1
-            )
-            scheduleOutputChange()
-        }
-    }
+    var slides: [Slide] { currentDeck.slides }
     var currentLyricsSourceURL: URL? { currentDeck.lyricsSourceURL }
     var pdfSlideSource: PDFSlideSource? { currentDeck.pdfSlideSource }
     @Published var currentSlideID: Slide.ID? { didSet { scheduleOutputChange() } }
     private(set) var outputPresentationState: OutputPresentationState = .stopped
     var isPresenting: Bool {
-        get {
-            if case .presenting = outputPresentationState { return true }
-            return false
-        }
-        set {
-            let next: OutputPresentationState = newValue
-                ? .presenting(slidesVisible: isPresenting ? areSlidesVisible : true)
-                : .stopped
-            guard outputPresentationState != next else { return }
-            objectWillChange.send()
-            outputPresentationState = next
-            scheduleOutputChange()
-        }
+        if case .presenting = outputPresentationState { return true }
+        return false
     }
     @Published var videoMuted = false { didSet { outputCoordinator.refreshMedia() } }
     @Published var videoPaused = false { didSet { outputCoordinator.refreshMedia() } }
@@ -313,8 +292,7 @@ final class PresentationSession: NSObject, ObservableObject {
         return nil
     }
     var isBackgroundVisualVisible: Bool {
-        get { outputCoordinator.backgroundVisualState(workspace: outputSourceID).isVisible }
-        set { setFallbackBackgroundVisualVisible(newValue) }
+        outputCoordinator.backgroundVisualState(workspace: outputSourceID).isVisible
     }
     var fallbackBackgroundVisual: (url: URL, visible: Bool)? {
         guard case .selected(let url, _, let visible) = backgroundVisual else { return nil }
@@ -332,16 +310,8 @@ final class PresentationSession: NSObject, ObservableObject {
     var backgroundAudioLoop: Bool { backgroundAudio.loop }
     var backgroundAudioVolume: Double { backgroundAudio.volume }
     var areSlidesVisible: Bool {
-        get {
-            if case .presenting(let slidesVisible) = outputPresentationState { return slidesVisible }
-            return false
-        }
-        set {
-            guard case .presenting(let current) = outputPresentationState, current != newValue else { return }
-            objectWillChange.send()
-            outputPresentationState = .presenting(slidesVisible: newValue)
-            scheduleOutputChange()
-        }
+        if case .presenting(let slidesVisible) = outputPresentationState { return slidesVisible }
+        return false
     }
 
     private var currentResourceScope: SecurityScopedAccess?
@@ -616,43 +586,13 @@ final class PresentationSession: NSObject, ObservableObject {
         resetVideoPlaybackProgress()
     }
 
-    func stopPresentation() {
-        outputCoordinator.stop(for: self)
-        isPresenting = false
-    }
-
-    func showSlides() {
-        guard outputCoordinator.presentLocal(self) else { return }
-        areSlidesVisible = true
-    }
-
-    /// Slide commands require Current content; output and background controls
-    /// can still open their destinations independently.
-    func toggleSlidesVisibility() {
-        guard !isEmpty else { return }
-        if isPresenting && areSlidesVisible {
-            hideSlides()
-        } else {
-            if currentSlide == nil { currentSlideID = firstSlideID }
-            showSlides()
-        }
-    }
-
     func hideSlides() {
         guard isPresenting else { return }
-        areSlidesVisible = false
-        if outputCoordinator.isRunning(workspace: outputSourceID) { outputCoordinator.hide(for: self) }
-    }
-
-    func toggleBackgroundVisualVisibility() {
-        let state = outputCoordinator.backgroundVisualState(workspace: outputSourceID)
-        guard state.hasAvailableVisual else { return }
-        if !isPresenting && !outputCoordinator.hasOpenAudienceOutput(workspace: outputSourceID) {
-            guard outputCoordinator.setAudienceBackgroundVisibility(true, for: self) else { return }
-            guard outputCoordinator.openBackgroundOutputs(for: self) else { return }
-            return
+        if outputCoordinator.isRunning(workspace: outputSourceID) {
+            outputCoordinator.hide(for: self)
+        } else {
+            applyOutputState(running: true, visible: false)
         }
-        outputCoordinator.setAudienceBackgroundVisibility(!state.isVisible, for: self)
     }
 
     func moveSelection(_ delta: Int) {
@@ -1160,7 +1100,16 @@ final class PresentationWindow: NSWindow {
 
     private var commandSession: PresentationSession? { outputCoordinator?.commandSession(for: self) }
 
-    private func requestHideSlides() { commandSession?.hideSlides() }
+    private func requestHideSlides() {
+        guard let outputCoordinator,
+              let workspaceID = outputCoordinator.commandWorkspaceID(for: self) else { return }
+        let plane: WorkspaceControlPlane = if let app = NSApp?.delegate as? AppDelegate, app.outputs === outputCoordinator {
+            app.controlPlane
+        } else {
+            outputCoordinator.makeControlPlane()
+        }
+        _ = plane.execute(.hide(workspaceID: workspaceID))
+    }
 
     private func requestMoveSelection(_ delta: Int) {
         commandSession?.moveSelection(delta)

@@ -46,7 +46,7 @@ final class OMTMediaIntegrationTests: XCTestCase {
 
         do {
             XCTAssertTrue(session.setPDFSlideSource(.init(url: pdf, pageCount: 2)))
-            session.showSlides()
+            _ = outputs.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
             try await until("OMT accepted-PDF sender") {
                 senderEvents.state.readyCount == 1 && (router.statistics[row.id]?.submittedFrames ?? 0) > 0
             }

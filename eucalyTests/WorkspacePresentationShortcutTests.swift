@@ -322,8 +322,8 @@ final class WorkspacePresentationShortcutTests: XCTestCase {
                 driverFactory: { FakeOutputDriver() })
             home = outputs.session(workspace: OutputWorkspaceRecord.primaryID)
             peer = outputs.session(workspace: peerID)
-            home.setSlides(LyricsParser.parseDocument("Verse\nHouse Current").slides); home.showSlides()
-            peer.setSlides(LyricsParser.parseDocument("Verse\nOnline Current").slides); peer.showSlides()
+            home.setSlides(LyricsParser.parseDocument("Verse\nHouse Current").slides); _ = outputs.makeControlPlane().execute(.show(workspaceID: home.outputSourceID))
+            peer.setSlides(LyricsParser.parseDocument("Verse\nOnline Current").slides); _ = outputs.makeControlPlane().execute(.show(workspaceID: peer.outputSourceID))
             window = OutputWorkspaceWindow(contentRect: .init(x: 100, y: 100, width: 1060, height: 660),
                 styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false; window.animationBehavior = .none; window.workspaceSession = home

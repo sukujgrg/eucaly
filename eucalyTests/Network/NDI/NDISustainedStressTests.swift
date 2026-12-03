@@ -58,7 +58,7 @@ final class NDISustainedStressTests: XCTestCase {
             retainsPreparedSessions: true, network: router)
         let home = outputs.session(workspace: OutputWorkspaceRecord.primaryID)
         home.setSlides([.init(index: 0, content: .video(fixture), label: externalMedia?.lastPathComponent ?? "Continuous stereo tone and video")])
-        home.showSlides()
+        _ = outputs.makeControlPlane().execute(.show(workspaceID: home.outputSourceID))
         defer { outputs.stopAllOutputs() }
         let player = try XCTUnwrap(outputs.media.program)
         try await until("steady diagnostic sender ready") { (router.statistics[row.id]?.submittedFrames ?? 0) > 3 }
@@ -194,7 +194,7 @@ final class NDISustainedStressTests: XCTestCase {
         home.videoLoop = true
         home.setSlides([Slide(index: 0, content: .video(url), label: "Stress video")])
         online.setSlides(LyricsParser.parseDocument("Verse\nStress Online · தமிழ் · Ελληνικά").slides)
-        home.showSlides()
+        _ = outputs.makeControlPlane().execute(.show(workspaceID: home.outputSourceID))
         var probes: [NDIStressProbe] = []
         defer { probes.forEach { $0.cancel() }; outputs.stopAllOutputs() }
         try await until("both senders ready") {

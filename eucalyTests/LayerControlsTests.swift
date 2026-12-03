@@ -10,7 +10,8 @@ final class LayerControlsTests: XCTestCase {
         let displays = ProjectionDisplayManager(displays: { [monitor] }); displays.select(monitor.target)
         let outputs = OutputCoordinator(profiles: OutputProfileStore(monitor: monitor.target), displays: displays, driverFactory: { FakeOutputDriver() })
         let session = PresentationSession(projectionDisplays: displays, outputCoordinator: outputs)
-        session.setSlides(LyricsParser.parseDocument("Verse\nLayer test").slides); session.showSlides()
+        session.setSlides(LyricsParser.parseDocument("Verse\nLayer test").slides)
+        _ = outputs.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         return (outputs, session)
     }
 
@@ -25,9 +26,8 @@ final class LayerControlsTests: XCTestCase {
 
             // Setup: presenting with slides and background visible
             session.setBackgroundVisual(tempURL)
-            session.isPresenting = true
-            session.areSlidesVisible = true
-            session.isBackgroundVisualVisible = true
+            session.applyOutputState(running: true, visible: true)
+            session.setFallbackBackgroundVisualVisible(true)
 
             // Action: ESC hides slides
             session.hideSlides()
@@ -48,9 +48,8 @@ final class LayerControlsTests: XCTestCase {
             FileManager.default.createFile(atPath: tempURL.path, contents: Data([0x00]), attributes: nil)
 
             session.setBackgroundVisual(tempURL)
-            session.isPresenting = true
-            session.areSlidesVisible = true
-            session.isBackgroundVisualVisible = true
+            session.applyOutputState(running: true, visible: true)
+            session.setFallbackBackgroundVisualVisible(true)
 
             // First toggle: hide slides
             session.hideSlides()
@@ -58,7 +57,7 @@ final class LayerControlsTests: XCTestCase {
             let firstBg = session.isBackgroundVisualVisible
 
             // Second toggle: show slides
-            session.showSlides()
+            _ = outputs.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
             let secondSlides = session.areSlidesVisible
             let secondBg = session.isBackgroundVisualVisible
 
@@ -79,16 +78,18 @@ final class LayerControlsTests: XCTestCase {
                 .appendingPathComponent("eucaly-test-cmdb.jpg")
             FileManager.default.createFile(atPath: tempURL.path, contents: Data([0x00]), attributes: nil)
 
+            let plane = fixture.outputs.makeControlPlane()
+            fixture.load("Verse\nLayer test")
             session.setBackgroundVisual(tempURL)
-            session.showSlides()
+            _ = plane.execute(.show(workspaceID: session.outputSourceID))
 
             // First toggle: hide background
-            session.toggleBackgroundVisualVisibility()
+            _ = plane.execute(.toggleBackgroundVisual(workspaceID: session.outputSourceID))
             let firstSlides = session.areSlidesVisible
             let firstBg = session.isBackgroundVisualVisible
 
             // Second toggle: show background
-            session.toggleBackgroundVisualVisibility()
+            _ = plane.execute(.toggleBackgroundVisual(workspaceID: session.outputSourceID))
             let secondSlides = session.areSlidesVisible
             let secondBg = session.isBackgroundVisualVisible
 
@@ -209,14 +210,13 @@ final class LayerControlsTests: XCTestCase {
             FileManager.default.createFile(atPath: tempURL.path, contents: Data([0x00]), attributes: nil)
 
             session.setBackgroundVisual(tempURL)
-            session.isPresenting = true
-            session.areSlidesVisible = true
-            session.isBackgroundVisualVisible = true
+            session.applyOutputState(running: true, visible: true)
+            session.setFallbackBackgroundVisualVisible(true)
 
             // Load lyrics slide
             let lyricsLine = SlideLine(kind: .verse, languageTag: "Default", text: "Test")
             let lyricsSlide = Slide(index: 0, content: .lyrics([lyricsLine]))
-            session.slides = [lyricsSlide]
+            session.setSlides([lyricsSlide])
             session.currentSlideID = lyricsSlide.id
 
             // Background should be visible for lyrics
@@ -233,8 +233,7 @@ final class LayerControlsTests: XCTestCase {
     func testBackgroundHiddenForMediaSlides() async {
         let result = await MainActor.run { () -> (imageBlack: Bool, pdfBlack: Bool, videoBlack: Bool) in
             let session = PresentationSession()
-            session.isPresenting = true
-            session.areSlidesVisible = true
+            session.applyOutputState(running: true, visible: true)
 
             // Test image slide
             let imageURL = URL(fileURLWithPath: "/tmp/test.jpg")
@@ -270,14 +269,13 @@ final class LayerControlsTests: XCTestCase {
             FileManager.default.createFile(atPath: tempURL.path, contents: Data([0x00]), attributes: nil)
 
             session.setBackgroundVisual(tempURL)
-            session.isPresenting = true
-            session.areSlidesVisible = false  // Slides hidden
-            session.isBackgroundVisualVisible = true
+            session.applyOutputState(running: true, visible: false)  // Slides hidden
+            session.setFallbackBackgroundVisualVisible(true)
 
             // When slides are hidden, black background should NOT show
             let imageURL = URL(fileURLWithPath: "/tmp/test.jpg")
             let imageSlide = Slide(index: 0, content: .image(imageURL))
-            session.slides = [imageSlide]
+            session.setSlides([imageSlide])
             session.currentSlideID = imageSlide.id
 
             let isLyricsSlide = imageSlide.videoURL == nil && imageSlide.pdfURL == nil && imageSlide.imageURL == nil
@@ -306,8 +304,7 @@ final class LayerControlsTests: XCTestCase {
 
             session.setBackgroundVisual(visualURL)
             session.setBackgroundAudio(url: audioURL, autoplay: false)
-            session.isPresenting = true
-            session.areSlidesVisible = true
+            session.applyOutputState(running: true, visible: true)
 
             // Action: clear all (simulated - hide slides + clear backgrounds)
             session.hideSlides()
@@ -341,7 +338,7 @@ final class LayerControlsTests: XCTestCase {
             let line3 = SlideLine(kind: .verse, languageTag: "Default", text: "Slide 3")
             let slide3 = Slide(index: 2, content: .lyrics([line3]))
 
-            session.slides = [slide1, slide2, slide3]
+            session.setSlides([slide1, slide2, slide3])
             session.currentSlideID = slide1.id
 
             return (session.currentSlideID, slide1.id, slide2.id, slide3.id)
@@ -371,7 +368,7 @@ final class LayerControlsTests: XCTestCase {
             let line2 = SlideLine(kind: .verse, languageTag: "Default", text: "Slide 2")
             let slide2 = Slide(index: 1, content: .lyrics([line2]))
 
-            session.slides = [slide1, slide2]
+            session.setSlides([slide1, slide2])
             session.currentSlideID = slide1.id
 
             // Try to move before first slide
@@ -392,7 +389,7 @@ final class LayerControlsTests: XCTestCase {
             let line2 = SlideLine(kind: .verse, languageTag: "Default", text: "Slide 2")
             let slide2 = Slide(index: 1, content: .lyrics([line2]))
 
-            session.slides = [slide1, slide2]
+            session.setSlides([slide1, slide2])
             session.currentSlideID = slide2.id
 
             let beforeMove = session.currentSlideID
@@ -428,9 +425,8 @@ final class LayerControlsTests: XCTestCase {
 
             // Initial: both visible
             session.setBackgroundVisual(tempURL)
-            session.isPresenting = true
-            session.areSlidesVisible = true
-            session.isBackgroundVisualVisible = true
+            session.applyOutputState(running: true, visible: true)
+            session.setFallbackBackgroundVisualVisible(true)
 
             let step1 = (session.areSlidesVisible, session.isBackgroundVisualVisible)
 
@@ -439,11 +435,12 @@ final class LayerControlsTests: XCTestCase {
             let step2 = (session.areSlidesVisible, session.isBackgroundVisualVisible)
 
             // Step 3: Hide the background
-            session.toggleBackgroundVisualVisibility()
+            let plane = outputs.makeControlPlane()
+            _ = plane.execute(.toggleBackgroundVisual(workspaceID: session.outputSourceID))
             let step3 = (session.areSlidesVisible, session.isBackgroundVisualVisible)
 
             // Step 4: Show slides
-            session.showSlides()
+            _ = plane.execute(.show(workspaceID: session.outputSourceID))
             let step4 = (session.areSlidesVisible, session.isBackgroundVisualVisible)
 
             return (

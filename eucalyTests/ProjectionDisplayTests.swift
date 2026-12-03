@@ -274,8 +274,9 @@ final class ProjectionDisplayTests: XCTestCase {
             session.setSlides(slides)
             let background = URL(fileURLWithPath: "/tmp/eucaly-projection-display-test.jpg")
             session.setBackgroundVisual(background)
-            session.showSlides()
-            session.toggleBackgroundVisualVisibility()
+            let plane = session.outputCoordinator.makeControlPlane()
+            _ = plane.execute(.show(workspaceID: session.outputSourceID))
+            _ = plane.execute(.toggleBackgroundVisual(workspaceID: session.outputSourceID))
             XCTAssertFalse(session.isPresenting)
             XCTAssertFalse(manager.isLocked)
             XCTAssertNil(session.outputCoordinator.audienceIdentity.0)
@@ -292,8 +293,8 @@ final class ProjectionDisplayTests: XCTestCase {
         let manager = ProjectionDisplayManager(displays: { inventory.displays })
         XCTAssertTrue(manager.select(actual.target))
         let session = PresentationSession(projectionDisplays: manager)
-        defer { session.stopPresentation() }
-        session.showSlides()
+        defer { _ = session.outputCoordinator.makeControlPlane().execute(.stop(workspaceID: session.outputSourceID)) }
+        _ = session.outputCoordinator.presentLocal(session)
         XCTAssertTrue(session.isPresenting)
         XCTAssertEqual(session.activePresentationTarget, actual.target)
         inventory.displays = [monitor(actual.id, leftID)]
@@ -305,7 +306,7 @@ final class ProjectionDisplayTests: XCTestCase {
         inventory.displays = [actual]
         manager.refresh()
         XCTAssertFalse(session.isPresenting, "Reconnect needs an explicit show action.")
-        session.showSlides()
+        _ = session.outputCoordinator.presentLocal(session)
         XCTAssertTrue(session.isPresenting)
         XCTAssertNil(session.projectionDisplayIssue)
     }
@@ -317,8 +318,8 @@ final class ProjectionDisplayTests: XCTestCase {
         XCTAssertTrue(manager.select(actual.target))
         XCTAssertTrue(manager.rename(actual.target, to: "Main Projector"))
         let session = PresentationSession(projectionDisplays: manager)
-        defer { session.stopPresentation() }
-        session.showSlides()
+        defer { _ = session.outputCoordinator.makeControlPlane().execute(.stop(workspaceID: session.outputSourceID)) }
+        _ = session.outputCoordinator.presentLocal(session)
         XCTAssertTrue(session.isPresenting)
         inventory.displays[0].isMirrored = true
         manager.refresh()
@@ -369,15 +370,16 @@ final class ProjectionDisplayTests: XCTestCase {
         let monitors = try usableConnectedMonitors()
         let manager = ProjectionDisplayManager(displays: { monitors })
         let session = PresentationSession(projectionDisplays: manager)
-        defer { session.stopPresentation() }
+        let plane = session.outputCoordinator.makeControlPlane()
+        defer { _ = plane.execute(.stop(workspaceID: session.outputSourceID)) }
         for monitor in monitors {
             XCTAssertTrue(manager.select(monitor.target))
-            session.showSlides()
+            _ = session.outputCoordinator.presentLocal(session)
             let windowID = try XCTUnwrap(session.outputCoordinator.audienceIdentity.0)
             let window = try XCTUnwrap(NSApplication.shared.windows.first { $0.windowNumber == Int(windowID) })
             XCTAssertEqual(window.frame, monitor.frame)
             XCTAssertEqual(window.screen?.displayIdentity, monitor.identity)
-            session.stopPresentation()
+            _ = plane.execute(.stop(workspaceID: session.outputSourceID))
         }
     }
 
@@ -418,7 +420,7 @@ final class ProjectionDisplayTests: XCTestCase {
             XCTAssertFalse(window.isMainWindow)
             XCTAssertNil(outputs.ownership.source)
             session.setSlides(LyricsParser.parseDocument("Verse 1\nCurrent words\n\nVerse 2\nUpcoming words").slides)
-            session.showSlides()
+            _ = outputs.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
             try await Task.sleep(for: .milliseconds(150))
             assertFullFrame("Current and Next")
             session.hideSlides()
@@ -438,8 +440,8 @@ final class ProjectionDisplayTests: XCTestCase {
         let manager = ProjectionDisplayManager(displays: { [actual] })
         XCTAssertTrue(manager.select(actual.target))
         let session = PresentationSession(projectionDisplays: manager)
-        defer { session.stopPresentation() }
-        session.showSlides()
+        defer { _ = session.outputCoordinator.makeControlPlane().execute(.stop(workspaceID: session.outputSourceID)) }
+        _ = session.outputCoordinator.presentLocal(session)
         XCTAssertTrue(manager.isLocked)
         let windowID = try XCTUnwrap(session.outputCoordinator.audienceIdentity.0)
         let projection = try XCTUnwrap(NSApp.windows.first { $0.windowNumber == Int(windowID) } as? PresentationWindow)
@@ -567,9 +569,9 @@ final class ProjectionDisplayTests: XCTestCase {
         let driver = RecordingOutputDriver()
         let outputs = OutputCoordinator(profiles: OutputProfileStore(monitor: assigned.target), displays: manager, driverFactory: { driver })
         let session = PresentationSession(projectionDisplays: manager, outputCoordinator: outputs)
-        defer { session.stopPresentation() }
+        defer { _ = outputs.makeControlPlane().execute(.stop(workspaceID: session.outputSourceID)) }
         session.setSlides(LyricsParser.parseDocument("Verse\nKeep").slides)
-        session.showSlides()
+        _ = outputs.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         XCTAssertTrue(session.isPresenting)
         XCTAssertEqual(driver.closes, 0)
 
@@ -608,8 +610,8 @@ final class ProjectionDisplayTests: XCTestCase {
             let driver = RecordingOutputDriver()
             let outputs = OutputCoordinator(profiles: OutputProfileStore(monitor: assigned.target), displays: manager, driverFactory: { driver })
             let session = PresentationSession(projectionDisplays: manager, outputCoordinator: outputs)
-            defer { session.stopPresentation() }
-            session.showSlides()
+            defer { _ = outputs.makeControlPlane().execute(.stop(workspaceID: session.outputSourceID)) }
+            _ = outputs.presentLocal(session)
             XCTAssertTrue(session.isPresenting)
             inventory.displays = replacement
             manager.refresh()
@@ -625,8 +627,8 @@ final class ProjectionDisplayTests: XCTestCase {
         let driver = OutputWindowDestination()
         let outputs = OutputCoordinator(profiles: OutputProfileStore(monitor: actual.target), displays: manager, driverFactory: { driver })
         let session = PresentationSession(projectionDisplays: manager, outputCoordinator: outputs)
-        defer { session.stopPresentation() }
-        session.showSlides()
+        defer { _ = outputs.makeControlPlane().execute(.stop(workspaceID: session.outputSourceID)) }
+        _ = outputs.presentLocal(session)
         let windowID = try XCTUnwrap(driver.windowNumber)
         let window = try XCTUnwrap(NSApp.windows.first { $0.windowNumber == Int(windowID) })
         window.setFrame(window.frame.offsetBy(dx: 30, dy: 0), display: false)

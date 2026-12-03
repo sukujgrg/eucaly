@@ -26,7 +26,7 @@ final class WorkspaceControlPlaneTests: XCTestCase {
         let plane = f.outputs.makeControlPlane()
         let session = f.outputs.session(workspace: f.homeID)
         session.setSlides(LyricsParser.parseDocument("Verse\nDiscrete tally fixture").slides)
-        session.showSlides()
+        XCTAssertTrue(plane.execute(.show(workspaceID: f.homeID)).isExecuted)
 
         let initial = plane.snapshot()
         let encoded = try JSONEncoder().encode(initial)
@@ -381,7 +381,7 @@ final class WorkspaceControlPlaneTests: XCTestCase {
         let session = f.outputs.session(workspace: f.homeID)
         let slides = LyricsParser.parseDocument("One\n\nTwo\n\nThree\n\nFour").slides
         session.setSlides(slides)
-        session.showSlides()
+        XCTAssertTrue(plane.execute(.show(workspaceID: f.homeID)).isExecuted)
         await drainMainQueue()
 
         XCTAssertEqual(plane.preflight(.selectSlide(workspaceID: f.homeID, index: -1)), .invalidArgument("Slide index -1 is out of range 0..<4."))
@@ -555,7 +555,7 @@ final class WorkspaceControlPlaneTests: XCTestCase {
 
         // 8. Executing Load cancels pending slide navigation, bumps outputActionClock, updates live output, and clears Preview.
         session.setSlides(LyricsParser.parseDocument("One\n\nTwo\n\nThree").slides)
-        session.showSlides()
+        XCTAssertTrue(plane.execute(.show(workspaceID: f.homeID)).isExecuted)
         await drainMainQueue()
         session.moveSelection(1)
         let clockBefore = session.outputActionClock.current
@@ -694,7 +694,7 @@ final class WorkspaceControlPlaneTests: XCTestCase {
         XCTAssertEqual(session.backgroundAudioPlaybackState, .stopped)
 
         // clearAllLayers hides slides + clears backgrounds + clears audio
-        session.showSlides()
+        XCTAssertTrue(plane.execute(.show(workspaceID: f.homeID)).isExecuted)
         f.store.editDestinationProfile(f.houseID) { $0.background.bookmark = "visual-again" }
         XCTAssertTrue(plane.execute(.clearAllLayers(workspaceID: f.homeID)).isExecuted)
         XCTAssertFalse(session.areSlidesVisible)
@@ -815,6 +815,137 @@ final class WorkspaceControlPlaneTests: XCTestCase {
             updated?.workspaces.first(where: { $0.workspaceID == f.homeID })?.backgroundVisual,
             .init(hasAvailableVisual: true, isVisible: false)
         )
+    }
+
+    func testBackgroundVisualCommandsDoNotMutateVisibilityWhenNoNativeOutputIsAvailable() throws {
+        let f = try Fixture(); defer { f.tearDown() }
+        let plane = f.outputs.makeControlPlane()
+        _ = f.outputs.session(workspace: f.homeID)
+        f.store.editDestinationProfile(f.houseID) {
+            $0.background.bookmark = "visual-bookmark"
+            $0.background.visible = false
+        }
+        let originalMonitor = try XCTUnwrap(f.monitors.first)
+        f.monitors = []
+        f.displays.refresh()
+
+        let toggleResult = plane.execute(.toggleBackgroundVisual(workspaceID: f.homeID))
+        if case .rejected(.operationFailed) = toggleResult {
+            // Expected failure when no native monitor is available.
+        } else {
+            XCTFail("Expected .rejected(.operationFailed), got \(toggleResult)")
+        }
+        XCTAssertEqual(
+            f.outputs.profile(for: f.houseID)?.background.visible,
+            false,
+            "Failed toggleBackgroundVisual must not mutate profile.background.visible to true."
+        )
+        XCTAssertEqual(f.outputs.backgroundVisualVisibility(workspace: f.homeID), false)
+        XCTAssertEqual(f.outputs.programPhase(workspace: f.homeID), .stopped)
+        XCTAssertFalse(f.outputs.isOpen(f.houseID))
+
+        let setVisibleResult = plane.execute(.setBackgroundVisualVisible(workspaceID: f.homeID, visible: true))
+        if case .rejected(.operationFailed) = setVisibleResult {
+            // Expected failure when no native monitor is available.
+        } else {
+            XCTFail("Expected .rejected(.operationFailed), got \(setVisibleResult)")
+        }
+        XCTAssertEqual(
+            f.outputs.profile(for: f.houseID)?.background.visible,
+            false,
+            "Failed setBackgroundVisualVisible(true) must not mutate profile.background.visible to true."
+        )
+        XCTAssertEqual(f.outputs.backgroundVisualVisibility(workspace: f.homeID), false)
+        XCTAssertEqual(f.outputs.programPhase(workspace: f.homeID), .stopped)
+        XCTAssertFalse(f.outputs.isOpen(f.houseID))
+
+        // Reconnecting the monitor allows opening background output and setting visibility.
+        f.monitors = [originalMonitor]
+        f.displays.refresh()
+        XCTAssertTrue(plane.execute(.setBackgroundVisualVisible(workspaceID: f.homeID, visible: true)).isExecuted)
+        XCTAssertEqual(f.outputs.profile(for: f.houseID)?.background.visible, true)
+        XCTAssertTrue(f.outputs.isOpen(f.houseID))
+        XCTAssertEqual(f.outputs.programPhase(workspace: f.homeID), .backgroundOnly)
+    }
+
+    func testClearAllLayersReturnsFalseWhenBackgroundAudioClearFails() throws {
+        // 1. Background audio persistence fails even after appearance clear succeeds:
+        // OutputCoordinator.clearAllLayers must return false and controlPlane must reject.
+        let f = try Fixture(); defer { f.tearDown() }
+        let plane = f.outputs.makeControlPlane()
+        let session = f.outputs.session(workspace: f.homeID)
+        session.setSlides(LyricsParser.parseDocument("Verse\nAudio failure test").slides)
+        XCTAssertTrue(plane.execute(.show(workspaceID: f.homeID)).isExecuted)
+
+        let audioURL = FileManager.default.temporaryDirectory.appendingPathComponent("cp-clear-audio-fail-\(UUID()).mov")
+        FileManager.default.createFile(atPath: audioURL.path, contents: Data([0x00]))
+        defer { try? FileManager.default.removeItem(at: audioURL) }
+        XCTAssertTrue(session.setBackgroundAudio(url: audioURL, autoplay: false))
+
+        f.store.backgroundPreferences.prepare(document: f.store.document, access: .recoveryPreview)
+        XCTAssertFalse(
+            f.outputs.clearAllLayers(for: session),
+            "clearAllLayers must propagate false when clearBackgroundAudio fails."
+        )
+        XCTAssertEqual(session.backgroundAudioURL, audioURL)
+
+        let planeResult = plane.execute(.clearAllLayers(workspaceID: f.homeID))
+        if case .rejected(.operationFailed) = planeResult {
+            // Expected operationFailed when audio clearing fails after appearance clear succeeds.
+        } else {
+            XCTFail("Expected .rejected(.operationFailed), got \(planeResult)")
+        }
+
+        // 2. Full recovery mode rejects clearAllLayers at both coordinator and controlPlane levels.
+        let recoverySuite = "WorkspaceControlPlaneClearAllRecovery.\(UUID())"
+        let recoveryDefaults = try XCTUnwrap(UserDefaults(suiteName: recoverySuite))
+        defer { recoveryDefaults.removePersistentDomain(forName: recoverySuite) }
+        recoveryDefaults.set(Data("corrupted".utf8), forKey: OutputProfileStore.key)
+        let recoveryStore = OutputProfileStore(defaults: recoveryDefaults)
+        XCTAssertFalse(recoveryStore.isEditable)
+        let recoveryOutputs = OutputCoordinator(
+            profiles: recoveryStore,
+            displays: f.displays,
+            retainsPreparedSessions: true,
+            network: ControlPlaneNetworkStub(),
+            driverFactory: { FakeOutputDriver() }
+        )
+        defer { recoveryOutputs.stopAllOutputs(); recoveryStore.flush() }
+        let recoverySession = recoveryOutputs.session(workspace: OutputWorkspaceRecord.primaryID)
+        XCTAssertTrue(recoverySession.setBackgroundAudio(url: audioURL, autoplay: false))
+
+        XCTAssertFalse(recoveryOutputs.clearAllLayers(for: recoverySession))
+        XCTAssertEqual(recoverySession.backgroundAudioURL, audioURL)
+        XCTAssertEqual(
+            recoveryOutputs.makeControlPlane().execute(.clearAllLayers(workspaceID: OutputWorkspaceRecord.primaryID)),
+            .rejected(.recoveryModeActive)
+        )
+    }
+
+    func testMoveOutputHelperReportsFailureToRequesterWorkspace() throws {
+        let f = try Fixture(); defer { f.tearDown() }
+        let plane = f.outputs.makeControlPlane()
+        let home = f.outputs.session(workspace: f.homeID)
+        let peer = f.outputs.session(workspace: f.unopenedID)
+        home.setSlides(LyricsParser.parseDocument("Verse\nHome live").slides)
+        XCTAssertTrue(plane.execute(.show(workspaceID: f.homeID)).isExecuted)
+        peer.setSlides([Slide(index: 0, content: .capturedWindow(42), label: "Window")])
+
+        let failed = plane.moveOutput(f.ndiID, toWorkspaceID: f.unopenedID, reportingTo: f.homeID)
+        if case .rejected(.operationFailed(let message)) = failed {
+            XCTAssertTrue(message.contains("NDI"))
+        } else {
+            XCTFail("Expected .rejected(.operationFailed), got \(failed)")
+        }
+        XCTAssertEqual(f.outputs.destination(f.ndiID)?.workspaceID, f.homeID)
+        XCTAssertNotNil(f.outputs.outputIssue(workspace: f.homeID))
+        XCTAssertNil(f.outputs.outputIssue(workspace: f.unopenedID))
+
+        peer.setSlides(LyricsParser.parseDocument("Verse\nSupported lyrics").slides)
+        let moved = plane.moveOutput(f.ndiID, toWorkspaceID: f.unopenedID, reportingTo: f.homeID)
+        XCTAssertTrue(moved.isExecuted)
+        XCTAssertEqual(f.outputs.destination(f.ndiID)?.workspaceID, f.unopenedID)
+        XCTAssertNil(f.outputs.outputIssue(workspace: f.homeID))
     }
 
     private func drainMainQueue() async {

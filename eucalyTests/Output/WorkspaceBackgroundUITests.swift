@@ -143,7 +143,7 @@ final class WorkspaceBackgroundUITests: XCTestCase {
         defer { fixture.close() }
         fixture.home.setSlides(LyricsParser.parseDocument("Verse\nHome program").slides)
         fixture.peer.setSlides(LyricsParser.parseDocument("Verse\nPeer program").slides)
-        fixture.home.showSlides()
+        _ = fixture.outputs.makeControlPlane().execute(.show(workspaceID: fixture.home.outputSourceID))
         XCTAssertTrue(fixture.home.selectBackgroundAudio(fixture.audioURL))
         fixture.fillProfiles(to: 128)
         let countBefore = fixture.store.document.profiles.count

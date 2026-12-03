@@ -64,7 +64,7 @@ final class NetworkToolbarRoutingTests: XCTestCase {
         let move = try item("Move to Online", in: menu)
         XCTAssertTrue(move.toolTip?.contains("remains stopped") == true)
         XCTAssertNil(f.outputs.preparedSession(workspace: f.online))
-        f.a.setSlides(lyrics("House")); f.a.showSlides(); controls.render()
+        f.a.setSlides(lyrics("House")); _ = f.outputs.makeControlPlane().execute(.show(workspaceID: f.a.outputSourceID)); controls.render()
         XCTAssertTrue(controls.network.menu === menu, "Output status must not replace an unchanged routing menu")
         XCTAssertTrue(try item("Move to Online", in: controls.network.menu) === move)
         XCTAssertTrue(move.toolTip?.contains("live source") == true)
@@ -88,7 +88,7 @@ final class NetworkToolbarRoutingTests: XCTestCase {
 
     func testUnsupportedMoveReportsInVisibleWorkspaceAndPreservesLiveOwnershipUntilRetry() throws {
         let f = Fixture(); defer { f.outputs.stopAllOutputs() }
-        f.a.setSlides(lyrics("House live")); f.a.showSlides()
+        f.a.setSlides(lyrics("House live")); _ = f.outputs.makeControlPlane().execute(.show(workspaceID: f.a.outputSourceID))
         let online = f.outputs.session(workspace: f.online)
         online.setSlides([Slide(index: 0, content: .capturedWindow(42), label: "Picked Window")])
         let controls = OutputQuickControlsController(outputs: f.outputs, workspaceID: f.house, manageOutputs: {})
@@ -140,7 +140,7 @@ final class NetworkToolbarRoutingTests: XCTestCase {
         XCTAssertTrue(controls.network.accessibilityLabel?.hasPrefix("OMT workspace routing") == true)
         XCTAssertTrue(f.transport.starts.isEmpty)
         XCTAssertNil(f.outputs.preparedSession(workspace: f.online))
-        f.a.setSlides(lyrics("House live")); f.a.showSlides()
+        f.a.setSlides(lyrics("House live")); _ = f.outputs.makeControlPlane().execute(.show(workspaceID: f.a.outputSourceID))
         let online = f.outputs.session(workspace: f.online)
         online.setSlides(lyrics("Online live"))
         let source = try XCTUnwrap(f.outputs.destination(f.network)?.omt)

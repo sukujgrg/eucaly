@@ -23,7 +23,7 @@ final class ProgramAudioLoopTests: XCTestCase {
         session.setSlides([Slide(index: 0, content: .video(url), label: "Loop")])
         session.videoLoop = true
         session.videoPaused = true
-        session.showSlides()
+        _ = outputs.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         let runtime = try XCTUnwrap(outputs.media(for: destination.id))
         let player = try XCTUnwrap(runtime.program)
         let item = try XCTUnwrap(player.currentItem)

@@ -43,7 +43,7 @@ final class AppMenuTests: XCTestCase {
         let home = outputs.session(workspace: OutputWorkspaceRecord.primaryID)
         let audience = profiles.document.destinations[0].id
         home.setSlides(LyricsParser.parseDocument("Verse\nKeep Home live").slides)
-        home.showSlides()
+        _ = outputs.makeControlPlane().execute(.show(workspaceID: home.outputSourceID))
         outputs.workspaceWindowReady(home)
         try await Task.sleep(for: .milliseconds(50))
 
@@ -607,7 +607,7 @@ final class AppMenuTests: XCTestCase {
         bridge.editorPreviewSynced = { false }
         bridge.securityScopedAccess = { true }
         bridge.securityScopedRoot = { savedURL.deletingLastPathComponent() }
-        flow.previewSource = .files([savedURL])
+        flow.setPreviewSource(.files([savedURL]))
         flow.setPreviewSlides(LyricsParser.parseDocument("Verse 1\nSaved lyrics").slides)
 
         XCTAssertEqual(app.controlPlane.preflight(.loadPreviewToCurrent(workspaceID: homeID)), .editorPreviewOutOfSync)
@@ -623,7 +623,7 @@ final class AppMenuTests: XCTestCase {
 
         // 2. An open unsynced lyrics editor on savedURL must NOT block loading a non-matching PDF Preview.
         bridge.editorPreviewSynced = { false }
-        flow.previewSource = .files([otherPDFURL])
+        flow.setPreviewSource(.files([otherPDFURL]))
         flow.setPreviewPDFSource(PDFSlideSource(url: otherPDFURL, pageCount: 2))
         XCTAssertNil(app.controlPlane.preflight(.loadPreviewToCurrent(workspaceID: homeID)))
         XCTAssertTrue(app.controlPlane.execute(.loadPreviewToCurrent(workspaceID: homeID)).isExecuted)
@@ -634,7 +634,7 @@ final class AppMenuTests: XCTestCase {
         bridge.editorFileURL = { savedURL }
         bridge.editingLyrics = { true }
         bridge.editorPreviewSynced = { true }
-        flow.previewSource = .files([savedURL])
+        flow.setPreviewSource(.files([savedURL]))
         flow.setPreviewSlides(LyricsParser.parseDocument("Verse 2\nParked lyrics").slides)
 
         _ = try XCTUnwrap(app.workspaceWindows.open(peerID, from: homeID))
@@ -658,7 +658,7 @@ final class AppMenuTests: XCTestCase {
         bridge.editingLyrics = { true }
         bridge.editorPreviewSynced = { false }
         bridge.securityScopedAccess = { false }
-        flow.previewSource = .lyrics
+        flow.setPreviewSource(.lyrics)
         flow.setPreviewSlides(LyricsParser.parseDocument("Chorus\nUnsaved draft").slides)
 
         XCTAssertEqual(app.controlPlane.preflight(.loadPreviewToCurrent(workspaceID: homeID)), .editorPreviewOutOfSync)

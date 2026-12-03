@@ -8,7 +8,7 @@ final class OutputCharacterizationTests: XCTestCase {
         let session = hub.session, flow = hub.flow
         let current = LyricsParser.parseDocument("Verse\nCurrent").slides
         session.setSlides(current)
-        session.showSlides()
+        _ = hub.outputs.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         await settle()
         let revision = hub.outputs.revision, action = hub.outputs.actionClock.current
         flow.setPreviewSlides(LyricsParser.parseDocument("Verse\nPrivate draft").slides)
@@ -20,7 +20,7 @@ final class OutputCharacterizationTests: XCTestCase {
         await settle()
         XCTAssertEqual(hub.outputs.text.components.first?.text, "Passive refresh")
         XCTAssertEqual(hub.outputs.actionClock.current, action)
-        session.stopPresentation()
+        _ = hub.outputs.makeControlPlane().execute(.stop(workspaceID: session.outputSourceID))
     }
 
     func testSameSlideActivationIsExplicitAndClearRetainsPreview() async {
@@ -29,7 +29,7 @@ final class OutputCharacterizationTests: XCTestCase {
         let slides = LyricsParser.parseDocument("Verse\nOne").slides
         session.setSlides(slides)
         flow.setPreviewSlides(slides)
-        session.showSlides()
+        _ = hub.outputs.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         await settle()
         session.selectCurrentSlide(slides[0].id)
         await settle()
@@ -40,7 +40,7 @@ final class OutputCharacterizationTests: XCTestCase {
         await settle()
         XCTAssertTrue(session.isEmpty)
         XCTAssertEqual(flow.previewSlideCount, 1)
-        session.stopPresentation()
+        _ = hub.outputs.makeControlPlane().execute(.stop(workspaceID: session.outputSourceID))
     }
 
     private func settle() async { try? await Task.sleep(for: .milliseconds(25)) }

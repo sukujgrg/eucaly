@@ -397,7 +397,7 @@ final class OutputDefaultTests: XCTestCase {
         let outputs = OutputCoordinator(profiles: store, displays: displays, driverFactory: { FakeOutputDriver() })
         let session = PresentationSession(projectionDisplays: displays, outputCoordinator: outputs)
         session.setSlides(LyricsParser.parseDocument("Verse\nPraise the Lord").slides)
-        session.showSlides()
+        _ = outputs.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         let owner = outputs.ownership.source, current = session.currentSlideID
         var hosts: [NSWindow] = []
         defer { for window in hosts { window.close() }; outputs.stop() }
@@ -489,7 +489,7 @@ final class OutputDefaultTests: XCTestCase {
         XCTAssertEqual(lifecycleEvents, 0)
         XCTAssertEqual(outputs.revision, revision)
         XCTAssertFalse(outputs.isRunning); XCTAssertNil(outputs.ownership.source); XCTAssertTrue(drivers.isEmpty)
-        session.showSlides()
+        _ = outputs.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         XCTAssertEqual(drivers.count, 2)
         XCTAssertTrue(outputs.isOpen(store.document.destinations[0].id)); XCTAssertTrue(outputs.isOpen(second.id))
         let owner = outputs.ownership.source
@@ -503,7 +503,7 @@ final class OutputDefaultTests: XCTestCase {
         session.hideSlides()
         XCTAssertFalse(outputs.visible)
         XCTAssertTrue(outputs.isOpen(second.id)); XCTAssertTrue(outputs.isOpen(store.document.destinations[0].id))
-        session.showSlides(); XCTAssertTrue(outputs.visible)
+        _ = outputs.makeControlPlane().execute(.show(workspaceID: session.outputSourceID)); XCTAssertTrue(outputs.visible)
         outputs.stop(); XCTAssertFalse(outputs.isRunning)
     }
 
@@ -993,7 +993,7 @@ private final class QuickBackgroundRetirementFixture {
             styleMask: .titled, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         hub.load("Verse\nCurrent remains live while controls retire")
-        hub.session.showSlides()
+        _ = hub.outputs.makeControlPlane().execute(.show(workspaceID: hub.session.outputSourceID))
     }
 
     func host(_ controls: OutputQuickControlsController) {

@@ -10,7 +10,7 @@ final class WorkspaceOutputTests: XCTestCase {
         for technology in NetworkOutputTechnology.allCases {
             for hidden in [false, true] {
                 let f = Fixture(networkTechnology: technology); defer { f.outputs.stopAllOutputs() }
-                f.load(f.a, "Accepted"); f.a.showSlides()
+                f.load(f.a, "Accepted"); f.show(f.a)
                 if hidden { f.a.hideSlides() }
                 let saved = f.store.document
                 let visible = f.outputs.snapshot(for: f.house).visible
@@ -40,7 +40,7 @@ final class WorkspaceOutputTests: XCTestCase {
                 f.a.clearSlides()
                 XCTAssertNil(f.a.projectionDisplayIssue)
 
-                f.load(f.a, "Accepted again"); f.a.showSlides()
+                f.load(f.a, "Accepted again"); f.show(f.a)
                 f.load(f.a, String(repeating: "A", count: 32_769))
                 XCTAssertFalse(f.outputs.presentLocal(f.a, activation: .current))
                 XCTAssertTrue(f.a.projectionDisplayIssue?.contains("Live output retains") == true)
@@ -67,7 +67,7 @@ final class WorkspaceOutputTests: XCTestCase {
         for technology in NetworkOutputTechnology.allCases {
             let f = Fixture(networkTechnology: technology); defer { f.outputs.stopAllOutputs() }
             let slides = LyricsParser.parseDocument("Verse\nFirst\n\nChorus\nSecond").slides
-            f.a.setSlides(slides); f.a.showSlides(); f.a.hideSlides()
+            f.a.setSlides(slides); f.show(f.a); f.a.hideSlides()
             f.outputs.closeOutput(f.network)
             let second = try XCTUnwrap(slides.last)
             f.a.selectCurrentSlide(second.id)
@@ -83,7 +83,7 @@ final class WorkspaceOutputTests: XCTestCase {
     func testJoiningNetworkPublishesAcceptedEmptyOrUnsupportedCompanionPicture() throws {
         for technology in NetworkOutputTechnology.allCases {
             let f = Fixture(networkTechnology: technology); defer { f.outputs.stopAllOutputs() }
-            f.load(f.a, "Initial"); f.a.showSlides(); f.outputs.closeOutput(f.network)
+            f.load(f.a, "Initial"); f.show(f.a); f.outputs.closeOutput(f.network)
             f.a.setSlides([pickedWindow()])
             XCTAssertTrue(f.outputs.presentLocal(f.a, activation: .current))
             let accepted = f.outputs.snapshot(for: f.house)
@@ -109,7 +109,7 @@ final class WorkspaceOutputTests: XCTestCase {
         for technology in NetworkOutputTechnology.allCases {
             for disabled in [false, true] {
                 let f = Fixture(networkTechnology: technology); defer { f.outputs.stopAllOutputs() }
-                f.load(f.a, "Accepted native"); f.a.showSlides()
+                f.load(f.a, "Accepted native"); f.show(f.a)
                 f.outputs.closeOutput(f.network)
                 XCTAssertTrue(f.outputs.moveOutput(f.network, to: f.b))
                 if disabled { XCTAssertNil(f.store.setEnabled(false, for: f.network)) }
@@ -129,8 +129,8 @@ final class WorkspaceOutputTests: XCTestCase {
             for failed in [false, true] {
                 let f = Fixture(networkTechnology: technology); defer { f.outputs.stopAllOutputs() }
                 XCTAssertTrue(f.outputs.moveOutput(f.online, to: f.b))
-                f.load(f.a, "Accepted"); f.a.showSlides(); f.a.hideSlides()
-                f.load(f.b, "Independent"); f.b.showSlides()
+                f.load(f.a, "Accepted"); f.show(f.a); f.a.hideSlides()
+                f.load(f.b, "Independent"); f.show(f.b)
                 if failed { f.transport.fail(f.network) }
                 else { f.outputs.closeOutput(f.network) }
                 await settle()
@@ -158,7 +158,7 @@ final class WorkspaceOutputTests: XCTestCase {
     func testNetworkFirstStartAfterWholeWorkspaceStopsShowsItsCurrent() {
         for technology in NetworkOutputTechnology.allCases {
             let f = Fixture(networkTechnology: technology); defer { f.outputs.stopAllOutputs() }
-            f.load(f.a, "Previous"); f.a.showSlides(); f.a.hideSlides(); f.a.stopPresentation()
+            f.load(f.a, "Previous"); f.show(f.a); f.a.hideSlides(); f.stop(f.a)
             f.load(f.a, "New Current")
             f.outputs.startNetworkOutput(f.network)
             XCTAssertTrue(f.outputs.isOpen(f.network))
@@ -171,7 +171,7 @@ final class WorkspaceOutputTests: XCTestCase {
     func testMixedNativeNDIAndOMTFollowOnlyExplicitWorkspaceCurrentAndMoves() throws {
         let f = Fixture(networkTechnology: .omt); defer { f.outputs.stopAllOutputs() }
         XCTAssertTrue(f.outputs.moveOutput(f.online, to: f.a))
-        f.load(f.a, "House"); f.a.showSlides()
+        f.load(f.a, "House"); f.show(f.a)
         XCTAssertEqual(Set(f.transport.starts), [f.network, f.online])
         XCTAssertTrue(f.outputs.isOpen(f.house))
         let settings = try XCTUnwrap(f.outputs.destination(f.network)?.omt)
@@ -180,7 +180,7 @@ final class WorkspaceOutputTests: XCTestCase {
         f.load(f.b, "Online")
         f.outputs.program(f.b.outputSourceID).flow.setPreviewSlides(LyricsParser.parseDocument("Verse\nPrivate draft").slides)
         f.outputs.focusWorkspace(f.b)
-        f.b.showSlides()
+        f.show(f.b)
         XCTAssertEqual(f.outputs.snapshot(for: f.network).revision, accepted)
         XCTAssertEqual(f.outputs.snapshot(for: f.network).current.components.first?.text, "House")
         XCTAssertEqual(f.outputs.snapshot(for: f.online).current.components.first?.text, "House")
@@ -195,7 +195,7 @@ final class WorkspaceOutputTests: XCTestCase {
         f.b.hideSlides()
         XCTAssertFalse(f.outputs.snapshot(for: f.network).visible)
         XCTAssertTrue(f.outputs.snapshot(for: f.online).visible)
-        f.b.stopPresentation()
+        f.stop(f.b)
         XCTAssertFalse(f.outputs.isOpen(f.network))
         XCTAssertTrue(f.outputs.isOpen(f.online))
         XCTAssertTrue(f.outputs.isOpen(f.house))
@@ -204,7 +204,7 @@ final class WorkspaceOutputTests: XCTestCase {
 
     func testOMTCapturedWindowPreflightKeepsAcceptedContentAndOwner() async throws {
         let f = Fixture(networkTechnology: .omt); defer { f.outputs.stopAllOutputs() }
-        f.load(f.a, "Accepted lyrics"); f.a.showSlides()
+        f.load(f.a, "Accepted lyrics"); f.show(f.a)
         f.b.setSlides([pickedWindow()])
         let original = f.outputs.destination(f.network)
         let action = f.a.outputActionClock.current
@@ -228,8 +228,8 @@ final class WorkspaceOutputTests: XCTestCase {
     func testOMTFailureRequiresExplicitRetryAndPreservesNativeAndNDIPeers() async throws {
         let f = Fixture(networkTechnology: .omt); defer { f.outputs.stopAllOutputs() }
         XCTAssertTrue(f.outputs.moveOutput(f.online, to: f.b))
-        f.load(f.a, "First\n\nChorus\nSecond"); f.a.showSlides()
-        f.load(f.b, "Independent NDI"); f.b.showSlides()
+        f.load(f.a, "First\n\nChorus\nSecond"); f.show(f.a)
+        f.load(f.b, "Independent NDI"); f.show(f.b)
         f.transport.fail(f.network)
         await settle()
         let starts = f.transport.starts
@@ -294,7 +294,7 @@ final class WorkspaceOutputTests: XCTestCase {
         func image() -> Slide {
             Slide(index: 0, content: .image(url), label: "Image")
         }
-        f.a.setSlides([image()]); f.a.showSlides()
+        f.a.setSlides([image()]); f.show(f.a)
         let accepted = try XCTUnwrap(ProjectionImageContentIdentity(snapshot: f.outputs.snapshot(for: f.network)))
         XCTAssertEqual(accepted.workspaceID, f.a.outputSourceID)
         XCTAssertEqual(accepted.documentRevision, f.a.documentRevision)
@@ -303,7 +303,7 @@ final class WorkspaceOutputTests: XCTestCase {
                        "Appearance revisions cannot become image-load identities.")
 
         XCTAssertTrue(f.outputs.moveOutput(f.online, to: f.b))
-        f.b.setSlides([image()]); f.b.showSlides()
+        f.b.setSlides([image()]); f.show(f.b)
         let peer = try XCTUnwrap(ProjectionImageContentIdentity(snapshot: f.outputs.snapshot(for: f.online)))
         XCTAssertEqual(peer.documentRevision, accepted.documentRevision)
         XCTAssertNotEqual(peer, accepted, "Equal counters from different workspaces must stay isolated.")
@@ -314,7 +314,7 @@ final class WorkspaceOutputTests: XCTestCase {
         XCTAssertNotEqual(f.a.documentRevision, accepted.documentRevision)
         XCTAssertEqual(ProjectionImageContentIdentity(snapshot: f.outputs.snapshot(for: f.network)), accepted,
                        "Hidden accepted media must not adopt the private Current's revision.")
-        f.a.showSlides()
+        f.show(f.a)
         let reloaded = try XCTUnwrap(ProjectionImageContentIdentity(snapshot: f.outputs.snapshot(for: f.network)))
         XCTAssertNotEqual(reloaded, accepted)
         XCTAssertEqual(ProjectionImageContentIdentity(snapshot: f.outputs.snapshot(for: f.online)), peer)
@@ -340,13 +340,13 @@ final class WorkspaceOutputTests: XCTestCase {
         let session = outputs.session(workspace: OutputWorkspaceRecord.primaryID)
         session.setSlides([pickedWindow()])
         let request = manager.beginPickerRequest(workspaceID: otherID, replacementProblem: { "The pending selection was cancelled." })
-        session.showSlides()
+        _ = outputs.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         XCTAssertFalse(outputs.isRunning)
         XCTAssertTrue(session.projectionDisplayIssue?.contains("Finish or cancel") == true)
         XCTAssertNil(outputs.preparedSession(workspace: otherID))
 
         session.setSlides(LyricsParser.parseDocument("Verse\nLyrics remain available").slides)
-        session.showSlides()
+        _ = outputs.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         XCTAssertTrue(session.isPresenting, "An outstanding pick must not block unrelated native presentation.")
         session.setSlides([pickedWindow()])
         session.requestCurrentProjection()
@@ -374,7 +374,7 @@ final class WorkspaceOutputTests: XCTestCase {
         outputs.program(closedID).flow.setPreviewSlides([pickedWindow()])
         peer.setSlides([pickedWindow()])
         XCTAssertNil(outputs.windowCaptureReplacementProblem(), "Preview and stopped Current must not block the picker.")
-        home.setSlides([pickedWindow()]); home.showSlides(); home.hideSlides()
+        home.setSlides([pickedWindow()]); _ = outputs.makeControlPlane().execute(.show(workspaceID: home.outputSourceID)); home.hideSlides()
         home.setSlides(LyricsParser.parseDocument("Verse\nPrivate lyrics").slides)
         XCTAssertTrue(outputs.windowCaptureReplacementProblem()?.contains("Home") == true)
         manager.issues.send(.init(workspaceID: nil, windowID: 42, message: "The picked window closed."))
@@ -382,12 +382,12 @@ final class WorkspaceOutputTests: XCTestCase {
         XCTAssertEqual(peer.projectionDisplayIssue, "The picked window closed.")
         XCTAssertNil(outputs.preparedSession(workspace: closedID), "Preview-only and closed workspaces stay unprepared.")
         outputs.reportWindowCaptureIssue(nil, workspace: home.outputSourceID)
-        home.stopPresentation()
+        outputs.stop(workspace: home.outputSourceID)
         XCTAssertNil(outputs.windowCaptureReplacementProblem())
         manager.issues.send(.init(workspaceID: nil, windowID: 42, message: "A late capture error."))
         XCTAssertNil(home.projectionDisplayIssue, "An old accepted window must not receive late errors after Stop.")
         XCTAssertEqual(peer.projectionDisplayIssue, "A late capture error.")
-        peer.showSlides()
+        _ = outputs.makeControlPlane().execute(.show(workspaceID: peer.outputSourceID))
         let unrelatedIssue = peer.projectionDisplayIssue
         outputs.reportWindowCaptureIssue(nil, workspace: peerID)
         XCTAssertEqual(peer.projectionDisplayIssue, unrelatedIssue, "Capture completion cannot clear a presentation problem.")
@@ -398,13 +398,13 @@ final class WorkspaceOutputTests: XCTestCase {
 
     func testFocusPreviewAndUnassignedShowNeverTakeOutputs() async throws {
         let f = Fixture(); defer { f.outputs.stopAllOutputs() }
-        f.load(f.a, "House"); f.a.showSlides()
+        f.load(f.a, "House"); f.show(f.a)
         await settle()
         let accepted = f.outputs.snapshot(for: f.house).revision
         f.load(f.b, "Online")
         let preview = f.outputs.program(f.b.outputSourceID).flow
         preview.setPreviewSlides(LyricsParser.parseDocument("Verse\nDraft").slides)
-        f.outputs.focusWorkspace(f.b); f.b.showSlides()
+        f.outputs.focusWorkspace(f.b); f.show(f.b)
         await settle()
         XCTAssertFalse(f.b.isPresenting)
         XCTAssertEqual(f.outputs.snapshot(for: f.house).current.components.first?.text, "House")
@@ -420,7 +420,7 @@ final class WorkspaceOutputTests: XCTestCase {
         let f = Fixture(); defer { f.outputs.stopAllOutputs() }
         XCTAssertTrue(f.outputs.moveOutput(f.online, to: f.b))
         f.a.setSlides([video("a")]); f.b.setSlides([video("b")])
-        f.a.showSlides(); f.b.showSlides()
+        f.show(f.a); f.show(f.b)
         let a = try XCTUnwrap(f.outputs.media(for: f.house)?.program)
         let b = try XCTUnwrap(f.outputs.media(for: f.online)?.program)
         XCTAssertTrue(f.outputs.media(for: f.house) === f.outputs.media(for: f.network))
@@ -433,7 +433,7 @@ final class WorkspaceOutputTests: XCTestCase {
         XCTAssertTrue(a.isMuted); XCTAssertFalse(b.isMuted)
         f.outputs.closeOutput(f.house)
         XCTAssertTrue(a === f.outputs.media(for: f.network)?.program, "NDI keeps its workspace's shared player")
-        f.a.stopPresentation()
+        f.stop(f.a)
         XCTAssertTrue(f.b.isPresenting); XCTAssertTrue(f.outputs.isOpen(f.online))
         XCTAssertNil(f.outputs.media(for: f.network)?.program)
         XCTAssertTrue(b === f.outputs.media(for: f.online)?.program)
@@ -441,7 +441,7 @@ final class WorkspaceOutputTests: XCTestCase {
 
     func testOnlyExplicitMoveChangesOwnerAndDoesNotStartOrRenameSender() throws {
         let f = Fixture(); defer { f.outputs.stopAllOutputs() }
-        f.load(f.a, "House"); f.a.showSlides(); f.load(f.b, "Online")
+        f.load(f.a, "House"); f.show(f.a); f.load(f.b, "Online")
         let settings = try XCTUnwrap(f.outputs.destination(f.network)?.ndi)
         let starts = f.transport.starts
         f.outputs.focusWorkspace(f.b)
@@ -456,7 +456,7 @@ final class WorkspaceOutputTests: XCTestCase {
         XCTAssertFalse(f.outputs.snapshot(for: f.network).visible)
         XCTAssertTrue(f.outputs.snapshot(for: f.house).visible)
         XCTAssertEqual(f.outputs.destination(f.network)?.workspaceID, f.b.outputSourceID)
-        f.a.stopPresentation()
+        f.stop(f.a)
         XCTAssertTrue(f.outputs.isOpen(f.network)); XCTAssertTrue(f.b.isPresenting)
         f.outputs.stopAllOutputs()
         XCTAssertFalse(f.outputs.isRunning)
@@ -465,7 +465,7 @@ final class WorkspaceOutputTests: XCTestCase {
 
     func testTransferPreflightIsAtomicAndCancelsStaleNavigationOnlyOnSuccess() async throws {
         let f = Fixture(); defer { f.outputs.stopAllOutputs() }
-        f.load(f.a, "First\n\nChorus\nSecond"); f.a.showSlides()
+        f.load(f.a, "First\n\nChorus\nSecond"); f.show(f.a)
         f.b.setSlides([pickedWindow()])
         let original = f.outputs.destination(f.network)
         let order = f.a.outputActionClock.current
@@ -484,7 +484,7 @@ final class WorkspaceOutputTests: XCTestCase {
 
     func testClearCurrentAndTransferRetainIndependentBackgroundAndMusicRoute() throws {
         let f = Fixture(); defer { f.outputs.stopAllOutputs() }
-        f.load(f.a, "House"); f.a.showSlides(); f.load(f.b, "Online")
+        f.load(f.a, "House"); f.show(f.a); f.load(f.b, "Online")
         f.store.editDestinationProfile(f.network) { $0.background.bookmark = "independent visual"; $0.background.colour = .chromaGreen }
         f.store.edit { $0.backgroundAudioDestinationID = f.network }
         f.a.setBackgroundAudio(url: URL(fileURLWithPath: "/tmp/workspace-music.mov"), autoplay: true)
@@ -567,7 +567,7 @@ final class WorkspaceOutputTests: XCTestCase {
     func testFailureAndClosureDoNotCancelAnotherWorkspaceNavigation() async throws {
         let f = Fixture(); defer { f.outputs.stopAllOutputs() }
         XCTAssertTrue(f.outputs.moveOutput(f.online, to: f.b))
-        f.load(f.a, "House"); f.a.showSlides(); f.load(f.b, "One\n\nChorus\nTwo"); f.b.showSlides()
+        f.load(f.a, "House"); f.show(f.a); f.load(f.b, "One\n\nChorus\nTwo"); f.show(f.b)
         f.b.moveSelection(1); f.transport.fail(f.network)
         await settle()
         XCTAssertEqual(f.b.currentSlide?.lines.first?.text, "Two")
@@ -579,7 +579,7 @@ final class WorkspaceOutputTests: XCTestCase {
 
     func testCurrentActivationDoesNotReopenClosedOrFailedCompanions() async throws {
         let f = Fixture(); defer { f.outputs.stopAllOutputs() }
-        f.load(f.a, "One\n\nChorus\nTwo"); f.a.showSlides()
+        f.load(f.a, "One\n\nChorus\nTwo"); f.show(f.a)
         await settle()
         f.outputs.closeOutput(f.network)
         f.a.moveSelection(1)
@@ -587,7 +587,7 @@ final class WorkspaceOutputTests: XCTestCase {
         XCTAssertEqual(f.a.currentSlide?.lines.first?.text, "Two")
         XCTAssertFalse(f.outputs.isOpen(f.network))
         XCTAssertEqual(f.transport.starts.count, 1)
-        f.a.showSlides()
+        f.show(f.a)
         XCTAssertTrue(f.outputs.isOpen(f.network), "Explicit Show resumes saved outputs")
         f.transport.fail(f.network)
         await settle()
@@ -597,7 +597,7 @@ final class WorkspaceOutputTests: XCTestCase {
         XCTAssertEqual(f.transport.starts.count, 2)
         XCTAssertTrue(f.outputs.isOpen(f.house))
 
-        f.a.showSlides()
+        f.show(f.a)
         f.outputs.closeOutput(f.house)
         f.a.selectCurrentSlide(try XCTUnwrap(f.a.currentSlideID))
         await settle()
@@ -607,7 +607,7 @@ final class WorkspaceOutputTests: XCTestCase {
 
     func testRejectedWindowLoadCannotUseClosedNativeCompanionDuringDeferredRefresh() async throws {
         let f = Fixture(); defer { f.outputs.stopAllOutputs() }
-        f.load(f.a, "Accepted lyrics"); f.a.showSlides()
+        f.load(f.a, "Accepted lyrics"); f.show(f.a)
         await settle()
         f.outputs.closeOutput(f.house)
         let accepted = f.outputs.snapshot(for: f.network)
@@ -637,7 +637,7 @@ final class WorkspaceOutputTests: XCTestCase {
         XCTAssertNil(f.store.setEnabled(false, for: f.house))
         let slide = Slide(index: 0, content: .video(url), label: "Accepted video")
         f.a.videoPaused = true
-        f.a.setSlides([slide]); f.a.showSlides()
+        f.a.setSlides([slide]); f.show(f.a)
         let player = try XCTUnwrap(f.outputs.media(for: f.network)?.program)
         try await waitForPlayback { player.status == .readyToPlay && f.a.videoDuration > 2 }
         f.a.seekVideo(to: 1.5)
@@ -681,7 +681,7 @@ final class WorkspaceOutputTests: XCTestCase {
         XCTAssertFalse(f.outputs.snapshot(for: f.house).visible)
         XCTAssertNil(f.outputs.media(for: f.house)?.program)
         XCTAssertEqual(f.outputs.tabStatus(workspace: f.b.outputSourceID), "1 output · Standby")
-        f.b.showSlides()
+        f.show(f.b)
         XCTAssertTrue(f.b.isPresenting)
         XCTAssertNotNil(f.outputs.media(for: f.house)?.program)
     }
@@ -693,13 +693,15 @@ final class WorkspaceOutputTests: XCTestCase {
         let f = Fixture(keyWindow: { window })
         defer { f.outputs.stopAllOutputs(); window.close() }
         XCTAssertTrue(f.outputs.moveOutput(f.online, to: f.b))
-        f.load(f.a, "House"); f.a.showSlides()
-        f.load(f.b, "Online"); f.b.showSlides()
+        f.load(f.a, "House"); f.show(f.a)
+        f.load(f.b, "Online"); f.show(f.b)
         f.outputs.focusWorkspace(f.b)
         window.outputCoordinator = f.outputs; window.outputDestinationID = f.house
         XCTAssertTrue(f.outputs.commandSession === f.a)
         XCTAssertTrue(f.outputs.preferredLocalSession === f.b, "Settings retain the workspace editing context")
-        f.outputs.toggleSlides()
+        let commandWorkspace = try XCTUnwrap(f.outputs.commandWorkspaceID)
+        XCTAssertEqual(commandWorkspace, f.a.outputSourceID)
+        _ = f.plane.execute(.toggleSlides(workspaceID: commandWorkspace))
         XCTAssertFalse(f.a.areSlidesVisible)
         XCTAssertTrue(f.b.areSlidesVisible)
         f.outputs.stop()
@@ -724,21 +726,21 @@ final class WorkspaceOutputTests: XCTestCase {
         f.store.editDestinationProfile(f.online) { $0.background.bookmark = "other workspace visual" }
         XCTAssertNil(f.a.backgroundVisualURL, "Settings do not depend on a sidebar selection")
         XCTAssertTrue(f.a.hasAvailableBackgroundVisual)
-        f.outputs.program(f.a.outputSourceID).flow.toggleSlidesVisibility(in: f.a)
+        _ = f.plane.execute(.toggleSlides(workspaceID: f.a.outputSourceID))
         XCTAssertFalse(f.outputs.isRunning)
-        f.a.toggleBackgroundVisualVisibility()
+        _ = f.plane.execute(.toggleBackgroundVisual(workspaceID: f.a.outputSourceID))
         XCTAssertTrue(f.outputs.isOpen(f.house))
         XCTAssertFalse(f.a.isPresenting)
         XCTAssertFalse(f.outputs.isOpen(f.network), "Opening a native background does not start NDI")
         XCTAssertTrue(try XCTUnwrap(f.outputs.profile(for: f.house)).background.visible)
-        f.a.toggleBackgroundVisualVisibility()
+        _ = f.plane.execute(.toggleBackgroundVisual(workspaceID: f.a.outputSourceID))
         XCTAssertFalse(try XCTUnwrap(f.outputs.profile(for: f.house)).background.visible)
         XCTAssertTrue(try XCTUnwrap(f.outputs.profile(for: f.online)).background.visible)
         f.store.editDestinationProfile(f.house) { $0.background.visible = true }
-        f.a.toggleBackgroundVisualVisibility()
+        _ = f.plane.execute(.toggleBackgroundVisual(workspaceID: f.a.outputSourceID))
         XCTAssertFalse(try XCTUnwrap(f.outputs.profile(for: f.house)).background.visible,
                        "Toggle reads the current Settings state")
-        f.a.toggleBackgroundVisualVisibility()
+        _ = f.plane.execute(.toggleBackgroundVisual(workspaceID: f.a.outputSourceID))
         XCTAssertTrue(try XCTUnwrap(f.outputs.profile(for: f.house)).background.visible)
     }
 
@@ -749,8 +751,8 @@ final class WorkspaceOutputTests: XCTestCase {
         let f = Fixture(keyWindow: { window })
         defer { f.outputs.stopAllOutputs(); window.close() }
         XCTAssertTrue(f.outputs.moveOutput(f.online, to: f.b))
-        f.load(f.a, "House"); f.a.showSlides()
-        f.load(f.b, "Online"); f.b.showSlides()
+        f.load(f.a, "House"); f.show(f.a)
+        f.load(f.b, "Online"); f.show(f.b)
         let saved = f.store.document
         let starts = f.transport.starts
         window.outputCoordinator = f.outputs
@@ -760,7 +762,7 @@ final class WorkspaceOutputTests: XCTestCase {
 
         for (session, destination, other) in [(f.a, f.house, f.b), (f.b, f.online, f.a)] {
             for hidden in [false, true] {
-                f.load(session, "Current before clear"); session.showSlides()
+                f.load(session, "Current before clear"); f.show(session)
                 if hidden { session.hideSlides() }
                 session.clearSlides()
                 let snapshot = f.outputs.snapshot(for: destination)
@@ -769,12 +771,12 @@ final class WorkspaceOutputTests: XCTestCase {
                 let flow = f.outputs.program(session.outputSourceID).flow
                 flow.setPreviewSlides(LyricsParser.parseDocument("Verse\nPrivate Preview").slides)
                 flow.isCurrentCollapsed = true
-                flow.toggleSlidesVisibility(in: session)
+                _ = f.plane.execute(.toggleSlides(workspaceID: session.outputSourceID))
                 // Even with the other controls workspace focused, projection
                 // shortcuts resolve this destination's owner.
                 f.outputs.focusWorkspace(other)
                 window.outputDestinationID = destination
-                f.outputs.toggleSlides()
+                _ = f.plane.execute(.toggleSlides(workspaceID: try XCTUnwrap(f.outputs.commandWorkspaceID)))
                 XCTAssertTrue(window.performKeyEquivalent(with: commandReturn))
                 XCTAssertTrue(session.isEmpty)
                 XCTAssertTrue(flow.isCurrentCollapsed)
@@ -819,7 +821,7 @@ final class WorkspaceOutputTests: XCTestCase {
     func testTabStatusReportsClearedAcrossLiveHiddenHideAndReload() {
         let f = Fixture(); defer { f.outputs.stopAllOutputs() }
         f.load(f.a, "Live slide")
-        f.a.showSlides()
+        f.show(f.a)
         XCTAssertEqual(f.outputs.tabStatus(workspace: f.a.outputSourceID), "2 outputs · Live")
 
         // Clear while live reports "Cleared" while preserving snapshot.visible == true.
@@ -849,7 +851,7 @@ final class WorkspaceOutputTests: XCTestCase {
 
         // Clear while hidden reports "Cleared" and keeps snapshot.visible == false.
         f.load(f.a, "Hidden before clear")
-        f.a.showSlides()
+        f.show(f.a)
         f.a.hideSlides()
         XCTAssertEqual(f.outputs.tabStatus(workspace: f.a.outputSourceID), "2 outputs · Hidden")
         f.a.clearSlides()
@@ -869,6 +871,7 @@ final class WorkspaceOutputTests: XCTestCase {
         program.flow.setPreviewSlides(LyricsParser.parseDocument("Verse\nPreview only").slides)
         f.load(f.a, "Private current")
         await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        let bgSnapshotBefore = f.outputs.snapshot(for: f.house)
         let bgOrder = program.ownership.beginAction()
         _ = program.ownership.take(program.id, action: bgOrder)
         f.outputs.passiveLocal(f.a)
@@ -881,13 +884,17 @@ final class WorkspaceOutputTests: XCTestCase {
         XCTAssertFalse(f.outputs.isPresenting(workspace: f.a.outputSourceID))
         XCTAssertFalse(f.a.isPresenting)
         XCTAssertFalse(f.outputs.snapshot(for: f.house).visible)
+        XCTAssertEqual(f.outputs.snapshot(for: f.house).revision, bgSnapshotBefore.revision)
+        XCTAssertTrue(f.outputs.snapshot(for: f.house).current.isEmpty)
+        XCTAssertNil(f.outputs.snapshot(for: f.house).localMedia)
 
-        f.a.stopPresentation()
+        f.stop(f.a)
         f.store.selectProfile(OutputProfile.confidenceID, for: f.house)
         f.outputs.openNativeOutput(f.house)
         XCTAssertEqual(f.outputs.tabStatus(workspace: f.a.outputSourceID), "1 output · Standby")
         f.load(f.a, "Private while standby")
         await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        let standbySnapshotBefore = f.outputs.snapshot(for: f.house)
         let standbyOrder = program.ownership.beginAction()
         _ = program.ownership.take(program.id, action: standbyOrder)
         f.outputs.passiveLocal(f.a)
@@ -900,6 +907,73 @@ final class WorkspaceOutputTests: XCTestCase {
         XCTAssertFalse(f.outputs.isPresenting(workspace: f.a.outputSourceID))
         XCTAssertFalse(f.a.isPresenting)
         XCTAssertFalse(f.outputs.snapshot(for: f.house).visible)
+        XCTAssertEqual(f.outputs.snapshot(for: f.house).revision, standbySnapshotBefore.revision)
+        XCTAssertTrue(f.outputs.snapshot(for: f.house).current.isEmpty)
+        XCTAssertNil(f.outputs.snapshot(for: f.house).localMedia)
+    }
+
+    func testAcceptSnapshotNonActivatingPreservesPhaseAndSnapshotOutsidePresenting() {
+        let program = OutputWorkspaceProgram(id: OutputWorkspaceRecord.primaryID)
+        let slide = LyricsParser.parseDocument("Verse\nPassive refresh").slides[0]
+        let candidate = OutputContentSnapshot(
+            source: program.id,
+            current: OutputContentAdapter.text(for: slide),
+            visible: true,
+            revision: 99,
+            documentRevision: 7,
+            localMedia: slide
+        )
+
+        // 1. .stopped
+        XCTAssertEqual(program.phase, .stopped)
+        let stoppedRevision = program.snapshot.revision
+        program.acceptSnapshot(candidate, activate: false)
+        XCTAssertEqual(program.phase, .stopped)
+        XCTAssertEqual(program.snapshot.revision, stoppedRevision)
+        XCTAssertTrue(program.snapshot.current.isEmpty)
+        XCTAssertNil(program.snapshot.localMedia)
+        XCTAssertEqual(program.snapshot.kind, .empty)
+
+        // 2. .standby
+        program.reconcileRunning(true)
+        XCTAssertEqual(program.phase, .standby)
+        let standbyRevision = program.snapshot.revision
+        program.acceptSnapshot(candidate, activate: false)
+        XCTAssertEqual(program.phase, .standby)
+        XCTAssertEqual(program.snapshot.revision, standbyRevision)
+        XCTAssertTrue(program.snapshot.current.isEmpty)
+        XCTAssertNil(program.snapshot.localMedia)
+
+        // 3. .backgroundOnly
+        program.openBackground()
+        XCTAssertEqual(program.phase, .backgroundOnly)
+        let backgroundRevision = program.snapshot.revision
+        program.acceptSnapshot(candidate, activate: false)
+        XCTAssertEqual(program.phase, .backgroundOnly)
+        XCTAssertEqual(program.snapshot.revision, backgroundRevision)
+        XCTAssertTrue(program.snapshot.current.isEmpty)
+        XCTAssertNil(program.snapshot.localMedia)
+
+        // 4. Activating promotes to .presenting(.live) and writes the snapshot,
+        // and subsequent non-activating refreshes update while .presenting.
+        program.acceptSnapshot(candidate, activate: true)
+        XCTAssertEqual(program.phase, .presenting(.live))
+        XCTAssertEqual(program.snapshot.revision, 99)
+        XCTAssertEqual(program.snapshot.kind, .lyrics)
+
+        let updatedSlide = LyricsParser.parseDocument("Chorus\nUpdated while presenting").slides[0]
+        let updated = OutputContentSnapshot(
+            source: program.id,
+            current: OutputContentAdapter.text(for: updatedSlide),
+            visible: true,
+            revision: 100,
+            documentRevision: 8,
+            localMedia: updatedSlide
+        )
+        program.acceptSnapshot(updated, activate: false)
+        XCTAssertEqual(program.phase, .presenting(.live))
+        XCTAssertEqual(program.snapshot.revision, 100)
+        XCTAssertEqual(program.snapshot.current.components.first?.text, "Updated while presenting")
     }
 
     private func settle() async { try? await Task.sleep(for: .milliseconds(40)) }
@@ -941,6 +1015,9 @@ final class WorkspaceOutputTests: XCTestCase {
             a = PresentationSession(projectionDisplays: displays, outputCoordinator: outputs)
             b = PresentationSession(projectionDisplays: displays, outputCoordinator: outputs)
         }
+        lazy var plane: WorkspaceControlPlane = outputs.makeControlPlane()
         func load(_ session: PresentationSession, _ text: String) { session.setSlides(LyricsParser.parseDocument("Verse\n" + text).slides) }
+        func show(_ session: PresentationSession) { _ = plane.execute(.show(workspaceID: session.outputSourceID)) }
+        func stop(_ session: PresentationSession) { _ = plane.execute(.stop(workspaceID: session.outputSourceID)) }
     }
 }

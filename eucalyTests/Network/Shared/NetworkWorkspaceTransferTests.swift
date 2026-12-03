@@ -21,8 +21,8 @@ final class NetworkWorkspaceTransferTests: XCTestCase {
                                             retainsPreparedSessions: true, network: router)
             defer { outputs.stopAllOutputs() }
             let home = outputs.session(workspace: homeID), other = outputs.session(workspace: otherID)
-            home.setSlides(LyricsParser.parseDocument("Verse\nAccepted home").slides); home.showSlides()
-            other.setSlides(LyricsParser.parseDocument("Verse\nAccepted other").slides); other.showSlides()
+            home.setSlides(LyricsParser.parseDocument("Verse\nAccepted home").slides); _ = outputs.makeControlPlane().execute(.show(workspaceID: home.outputSourceID))
+            other.setSlides(LyricsParser.parseDocument("Verse\nAccepted other").slides); _ = outputs.makeControlPlane().execute(.show(workspaceID: other.outputSourceID))
             try await until { log.senders.count == 2 && log.senders.allSatisfy { !$0.submissions.isEmpty } }
             let sender = try XCTUnwrap(log.senders.first { $0.name == "Moving" })
             let independent = try XCTUnwrap(log.senders.first { $0.name == "Independent" })
@@ -104,7 +104,7 @@ final class NetworkWorkspaceTransferTests: XCTestCase {
         defer { outputs.stopAllOutputs() }
         home.setSlides(LyricsParser.parseDocument("Verse\nHome · தமிழ்").slides)
         online.setSlides(LyricsParser.parseDocument("Verse\nOnline · Ελληνικά").slides)
-        home.showSlides(); online.showSlides()
+        _ = outputs.makeControlPlane().execute(.show(workspaceID: home.outputSourceID)); _ = outputs.makeControlPlane().execute(.show(workspaceID: online.outputSourceID))
         try await until { log.senders.count == 2 && log.senders.allSatisfy { !$0.submissions.isEmpty } }
         let sender = try XCTUnwrap(log.senders.first { $0.name == "Moving" })
         let other = try XCTUnwrap(log.senders.first { $0.name == "Stationary" })
@@ -160,7 +160,7 @@ final class NetworkWorkspaceTransferTests: XCTestCase {
         let a = outputs.session(workspace: home), b = outputs.session(workspace: online)
         a.setSlides(LyricsParser.parseDocument("Verse\nHome · தமிழ்").slides)
         b.setSlides(LyricsParser.parseDocument("Verse\nOnline · Ελληνικά").slides)
-        a.showSlides(); b.showSlides()
+        _ = outputs.makeControlPlane().execute(.show(workspaceID: a.outputSourceID)); _ = outputs.makeControlPlane().execute(.show(workspaceID: b.outputSourceID))
         try await until { log.senders.count == 2 && log.senders.allSatisfy { !$0.submissions.isEmpty } }
         let first = try XCTUnwrap(log.senders.first { $0.name == "One" })
         let second = try XCTUnwrap(log.senders.first { $0.name == "Two" })
@@ -213,7 +213,7 @@ final class NetworkWorkspaceTransferTests: XCTestCase {
                                         driverFactory: { FakeOutputDriver() })
         defer { outputs.stopAllOutputs() }
         let a = outputs.session(workspace: house), b = outputs.session(workspace: online)
-        a.setSlides(LyricsParser.parseDocument("Verse\nHouse lyrics").slides); a.showSlides()
+        a.setSlides(LyricsParser.parseDocument("Verse\nHouse lyrics").slides); _ = outputs.makeControlPlane().execute(.show(workspaceID: a.outputSourceID))
         b.setSlides(LyricsParser.parseDocument("Verse\nOnline lyrics").slides)
         outputs.program(online).flow.setPreviewSlides(LyricsParser.parseDocument("Verse\nPrivate draft").slides)
         let controls = OutputQuickControlsController(outputs: outputs, workspaceID: house, manageOutputs: {})
@@ -234,7 +234,7 @@ final class NetworkWorkspaceTransferTests: XCTestCase {
         XCTAssertEqual(outputs.destination(native.id), native)
         XCTAssertEqual(outputs.focusedWorkspaceID, house)
         XCTAssertEqual(outputs.program(online).flow.previewSlides.first?.lines.first?.text, "Private draft")
-        a.setSlides(LyricsParser.parseDocument("Verse\nLater house lyrics").slides); a.showSlides()
+        a.setSlides(LyricsParser.parseDocument("Verse\nLater house lyrics").slides); _ = outputs.makeControlPlane().execute(.show(workspaceID: a.outputSourceID))
         try move(to: "House")
         try await until { sender.submissions.last?.request.text?.text.components.first?.text == "Later house lyrics" }
         XCTAssertEqual(controls.network.title, "NDI: House")
@@ -264,7 +264,7 @@ final class NetworkWorkspaceTransferTests: XCTestCase {
         let outputs = OutputCoordinator(profiles: store, displays: ProjectionDisplayManager(displays: { [] }), network: router)
         let session = PresentationSession(projectionDisplays: outputs.displays, outputCoordinator: outputs)
         defer { outputs.stopAllOutputs() }
-        session.setSlides(LyricsParser.parseDocument("Verse\nLive lyrics").slides); session.showSlides()
+        session.setSlides(LyricsParser.parseDocument("Verse\nLive lyrics").slides); _ = outputs.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         try await until { log.senders.first?.submissions.last?.request.text != nil }
         let sender = try XCTUnwrap(log.senders.first), generation = sender.generation
         let snapshot = outputs.snapshot(for: row.id).current
@@ -298,7 +298,7 @@ final class NetworkWorkspaceTransferTests: XCTestCase {
         let outputs = OutputCoordinator(profiles: store, displays: ProjectionDisplayManager(displays: { [] }), network: router)
         let a = PresentationSession(projectionDisplays: outputs.displays, outputCoordinator: outputs)
         let b = PresentationSession(projectionDisplays: outputs.displays, outputCoordinator: outputs)
-        a.setSlides(LyricsParser.parseDocument("Verse\nHouse lyrics").slides); a.showSlides()
+        a.setSlides(LyricsParser.parseDocument("Verse\nHouse lyrics").slides); _ = outputs.makeControlPlane().execute(.show(workspaceID: a.outputSourceID))
         try await until { log.senders.first?.submissions.last?.request.text?.text.components.first?.text == "House lyrics" }
         let sender = try XCTUnwrap(log.senders.first)
         let initialGeneration = sender.generation
@@ -315,13 +315,13 @@ final class NetworkWorkspaceTransferTests: XCTestCase {
         let videoURL = try await Task.detached { try await NetworkRegressionTests.makePortraitVideoFixture() }.value
         defer { try? FileManager.default.removeItem(at: videoURL) }
         b.setSlides([.init(index: 0, content: .video(videoURL), label: "Video")])
-        b.videoLoop = true; b.showSlides()
+        b.videoLoop = true; _ = outputs.makeControlPlane().execute(.show(workspaceID: b.outputSourceID))
         try await until { sender.submissions.last?.foreground?.pixelBuffer != nil }
         XCTAssertNotNil(outputs.media(for: row.id)?.program)
         XCTAssertEqual(log.senders.count, 1); XCTAssertEqual(sender.starts, 1); XCTAssertEqual(sender.stops, 0)
         b.clearSlides()
         try await until { sender.submissions.last.map { $0.request.text == nil && !$0.request.foreground && $0.request.colour.alpha == 0 } == true }
-        b.setSlides(LyricsParser.parseDocument("Verse\nAgain").slides); b.showSlides()
+        b.setSlides(LyricsParser.parseDocument("Verse\nAgain").slides); _ = outputs.makeControlPlane().execute(.show(workspaceID: b.outputSourceID))
         try await until { sender.submissions.last?.request.text?.text.components.first?.text == "Again" }
         XCTAssertTrue(outputs.moveOutput(row.id, to: a))
         try await until { sender.submissions.last?.request.text?.text.components.first?.text == "House lyrics" }
@@ -364,7 +364,7 @@ final class NetworkWorkspaceTransferTests: XCTestCase {
         store.edit { $0.destinations = [one, two] }
         let outputs = OutputCoordinator(profiles: store, displays: ProjectionDisplayManager(displays: { [] }), network: router)
         let session = PresentationSession(projectionDisplays: outputs.displays, outputCoordinator: outputs)
-        session.setSlides(LyricsParser.parseDocument("Verse\nSame program").slides); session.showSlides()
+        session.setSlides(LyricsParser.parseDocument("Verse\nSame program").slides); _ = outputs.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         try await until { log.senders.count == 2 && log.senders.allSatisfy { !$0.submissions.isEmpty } }
         let failed = log.senders[0], survivor = log.senders[1]
         failed.fail()

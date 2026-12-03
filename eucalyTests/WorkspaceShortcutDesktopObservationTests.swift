@@ -111,8 +111,8 @@ private final class DesktopShortcutFixture: NSObject {
         home = outputs.session(workspace: OutputWorkspaceRecord.primaryID)
         peer = outputs.session(workspace: peerID)
         current = LyricsParser.parseDocument("Verse\nDisposable House Current").slides
-        home.setSlides(current); home.showSlides()
-        peer.setSlides(LyricsParser.parseDocument("Verse\nDisposable Peer Current").slides); peer.showSlides()
+        home.setSlides(current); _ = outputs.makeControlPlane().execute(.show(workspaceID: home.outputSourceID))
+        peer.setSlides(LyricsParser.parseDocument("Verse\nDisposable Peer Current").slides); _ = outputs.makeControlPlane().execute(.show(workspaceID: peer.outputSourceID))
         saved = profiles.document
         app = AppDelegate(settingsDefaults: defaults)
         app.outputProfiles = profiles; app.outputs = outputs
@@ -230,7 +230,7 @@ private final class DesktopShortcutFixture: NSObject {
             try XCTUnwrap(editor).setMarkedText("കൃപ", selectedRange: .init(location: 1, length: 0), replacementRange: .init(location: 8, length: 5))
         case "Clear Current": home.clearSlides(); try focusHome()
         case "Restore Current": home.setSlides(current); try focusHome()
-        case "Show Home": home.showSlides(); try focusHome()
+        case "Show Home": _ = outputs.makeControlPlane().execute(.show(workspaceID: home.outputSourceID)); try focusHome()
         case "Peer Focus Then Projection":
             outputs.focusWorkspace(peer)
             projection.makeKeyAndOrderFront(nil)

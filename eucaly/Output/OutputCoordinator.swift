@@ -795,9 +795,6 @@ final class OutputCoordinator: ObservableObject {
         changed()
         return destination(id)?.workspaceID == session.outputSourceID
     }
-    func toggleSlides() {
-        commandSession?.toggleSlidesVisibility()
-    }
     func startNetworkOutput(_ id: UUID) {
         guard let row = destination(id), row.enabled, row.isNetworkDestination, let owner = row.workspaceID,
               network.state(id).canStart || network.state(id).active else { return }
@@ -864,23 +861,12 @@ final class OutputCoordinator: ObservableObject {
     private func accept(_ session: PresentationSession, into state: OutputWorkspaceProgram, visible: Bool, activate: Bool = true) {
         if activate { let order = state.ownership.beginAction(); _ = state.ownership.take(state.id, action: order) }
         let slide = session.currentSlide
-        let kind: OutputContentSnapshot.Kind
-        let acceptedPDF: AcceptedPDFSource?
-        switch slide?.content {
-        case .video:
-            kind = .video; acceptedPDF = nil
-        case .pdf(let url, _):
-            kind = .pdf; acceptedPDF = session.pdfDocumentCache.acceptedSource(for: url)
-        case .image:
-            kind = .image; acceptedPDF = nil
-        case .capturedWindow:
-            kind = .capturedWindow; acceptedPDF = nil
-        case .lyrics:
-            kind = .lyrics; acceptedPDF = nil
-        case nil:
-            kind = .empty; acceptedPDF = nil
+        let acceptedPDF: AcceptedPDFSource? = if case .pdf(let url, _) = slide?.content {
+            session.pdfDocumentCache.acceptedSource(for: url)
+        } else {
+            nil
         }
-        let next = OutputContentSnapshot(source: state.id, kind: kind, current: OutputContentAdapter.text(for: slide),
+        let next = OutputContentSnapshot(source: state.id, current: OutputContentAdapter.text(for: slide),
             next: session.currentSlideID.flatMap { session.slideIndex(for: $0) }.flatMap { session.slide(at: $0 + 1) }.map { OutputContentAdapter.text(for: $0) },
             visible: visible, revision: state.snapshot.revision &+ 1, documentRevision: session.documentRevision,
             localMedia: slide, acceptedPDF: acceptedPDF)
@@ -1176,14 +1162,13 @@ final class OutputCoordinator: ObservableObject {
         if audioSession === session { audioWeak = nil; retainedAudio = nil }
         refreshMedia()
     }
-    func clearAudio() { commandSession?.clearBackgroundAudio() }
     @discardableResult
     func clearAllLayers(for session: PresentationSession? = nil) -> Bool {
         guard let session = session ?? commandSession,
               clearBackgrounds(for: session) else { return false }
         hide(for: session)
-        session.clearBackgroundAudio()
-        return true
+        let clearedAudio = session.clearBackgroundAudio()
+        return clearedAudio
     }
     @discardableResult
     func clearBackgrounds(for session: PresentationSession? = nil) -> Bool {
@@ -1297,6 +1282,10 @@ final class OutputCoordinator: ObservableObject {
     /// Settings can inspect the saved owner's issue without changing controls
     /// focus or preparing a closed workspace's presentation session.
     func outputIssue(workspace: UUID) -> String? { workspaceIssue(workspace) }
+    func hasAppearanceEditIssue(workspace: UUID) -> Bool {
+        if case .appearanceEdit? = workspaceIssues[workspace]?.reason { return true }
+        return false
+    }
     private func workspaceIssue(_ id: UUID) -> String? {
         let rows = destinations(workspace: id).filter(\.enabled)
         let failures = rows.compactMap { row -> String? in

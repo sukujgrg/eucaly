@@ -360,7 +360,7 @@ final class LibrarySearchPaletteTests: XCTestCase {
             window.orderBack(nil)
             window.makeFirstResponder(originalLyrics)
             XCTAssertTrue(store.load(fromRoot: directory))
-            hub.load("Verse\nCurrent stays live"); hub.session.showSlides()
+            hub.load("Verse\nCurrent stays live"); _ = hub.outputs.makeControlPlane().execute(.show(workspaceID: hub.session.outputSourceID))
         }
         func prepareResults() async throws {
             model.setScopeFiles([url])

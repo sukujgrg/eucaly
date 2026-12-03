@@ -15,7 +15,7 @@ final class AcceptedPDFOutputTests: XCTestCase {
                     let fixture = try NativePDFOutputFixture(profileID: profileID)
                     defer { fixture.close() }
                     fixture.session.setPDFSlideSource(.init(url: url, pageCount: 2))
-                    fixture.session.showSlides()
+                    _ = fixture.outputs.makeControlPlane().execute(.show(workspaceID: fixture.session.outputSourceID))
                     let accepted = try XCTUnwrap(fixture.outputs.snapshot(for: fixture.destination).acceptedPDF)
                     let host = fixture.host()
                     try await settle(host)
@@ -58,7 +58,7 @@ final class AcceptedPDFOutputTests: XCTestCase {
                 let fixture = try NativePDFOutputFixture(profileID: profileID)
                 defer { fixture.close() }
                 fixture.session.setPDFSlideSource(.init(url: url, pageCount: 2))
-                fixture.session.showSlides()
+                _ = fixture.outputs.makeControlPlane().execute(.show(workspaceID: fixture.session.outputSourceID))
                 let accepted = try XCTUnwrap(fixture.outputs.snapshot(for: fixture.destination).acceptedPDF)
                 let host = fixture.host()
                 try await settle(host)
@@ -101,7 +101,7 @@ final class AcceptedPDFOutputTests: XCTestCase {
             let fixture = try NativePDFOutputFixture()
             defer { fixture.close() }
             fixture.session.setPDFSlideSource(.init(url: url, pageCount: 2))
-            fixture.session.showSlides()
+            _ = fixture.outputs.makeControlPlane().execute(.show(workspaceID: fixture.session.outputSourceID))
             let sourceA = try XCTUnwrap(fixture.outputs.snapshot(for: fixture.destination).acceptedPDF)
             let host = fixture.host()
             try await settle(host)
@@ -143,7 +143,7 @@ final class AcceptedPDFOutputTests: XCTestCase {
             defer { fixture.close() }
             fixture.session.setPDFSlideSource(.init(url: url, pageCount: 2))
             fixture.session.pdfDocumentCache.clear()
-            fixture.session.showSlides()
+            _ = fixture.outputs.makeControlPlane().execute(.show(workspaceID: fixture.session.outputSourceID))
             XCTAssertNotNil(fixture.outputs.snapshot(for: fixture.destination).localMedia?.pdfURL)
             XCTAssertNil(fixture.outputs.snapshot(for: fixture.destination).acceptedPDF)
             let host = fixture.host()

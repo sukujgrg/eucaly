@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import CoreGraphics
 import XCTest
@@ -107,7 +108,7 @@ final class PresentationSelectionSchedulingTests: XCTestCase {
             workspaceID: OutputWorkspaceRecord.primaryID
         )
         session.setSlides(makeSlides())
-        session.showSlides()
+        _ = outputs.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         await drainMainQueue()
 
         let revisionBefore = outputs.revision
@@ -170,27 +171,28 @@ final class PresentationSelectionSchedulingTests: XCTestCase {
         session.setSlides(makeSlides())
         await drainMainQueue()
 
+        let plane = outputs.makeControlPlane()
         var changeCount = 0
         let observation = session.objectWillChange.sink { changeCount += 1 }
 
-        // showSlides() applies output state synchronously; it must not enqueue a deferred passiveLocal bump.
-        session.showSlides()
+        // show applies output state synchronously; it must not enqueue a deferred passiveLocal bump.
+        XCTAssertTrue(plane.execute(.show(workspaceID: session.outputSourceID)).isExecuted)
         XCTAssertTrue(session.isPresenting)
         XCTAssertTrue(session.areSlidesVisible)
-        XCTAssertEqual(changeCount, 1, "showSlides() must publish objectWillChange once via applyOutputState, not twice.")
+        XCTAssertEqual(changeCount, 1, "show must publish objectWillChange once via applyOutputState, not twice.")
         let revisionAfterShow = outputs.revision
         let snapshotRevisionAfterShow = outputs.snapshot(for: output.id).revision
         let publishedAfterShow = transport.snapshots.count
         await drainMainQueue()
-        XCTAssertEqual(outputs.revision, revisionAfterShow, "showSlides() must not enqueue a redundant passiveLocal revision bump.")
+        XCTAssertEqual(outputs.revision, revisionAfterShow, "show must not enqueue a redundant passiveLocal revision bump.")
         XCTAssertEqual(outputs.snapshot(for: output.id).revision, snapshotRevisionAfterShow)
         XCTAssertEqual(transport.snapshots.count, publishedAfterShow)
 
-        // Recovering from hidden via showSlides() must also avoid a redundant passiveLocal bump.
-        session.hideSlides()
+        // Recovering from hidden via show must also avoid a redundant passiveLocal bump.
+        XCTAssertTrue(plane.execute(.hide(workspaceID: session.outputSourceID)).isExecuted)
         await drainMainQueue()
         changeCount = 0
-        session.showSlides()
+        XCTAssertTrue(plane.execute(.show(workspaceID: session.outputSourceID)).isExecuted)
         XCTAssertEqual(changeCount, 1)
         let revisionAfterUnhide = outputs.revision
         let snapshotRevisionAfterUnhide = outputs.snapshot(for: output.id).revision
@@ -200,23 +202,23 @@ final class PresentationSelectionSchedulingTests: XCTestCase {
         XCTAssertEqual(outputs.snapshot(for: output.id).revision, snapshotRevisionAfterUnhide)
         XCTAssertEqual(transport.snapshots.count, publishedAfterUnhide)
 
-        // stopPresentation() must not enqueue a deferred passiveLocal or double-publish objectWillChange,
-        // even if showSlides() immediately re-establishes ownership in the same main turn.
+        // stop must not enqueue a deferred passiveLocal or double-publish objectWillChange,
+        // even if show immediately re-establishes ownership in the same main turn.
         changeCount = 0
-        session.stopPresentation()
+        XCTAssertTrue(plane.execute(.stop(workspaceID: session.outputSourceID)).isExecuted)
         XCTAssertFalse(session.isPresenting)
-        XCTAssertEqual(changeCount, 1, "stopPresentation() must publish objectWillChange once via applyOutputState, not twice.")
-        session.showSlides()
+        XCTAssertEqual(changeCount, 1, "stop must publish objectWillChange once via applyOutputState, not twice.")
+        XCTAssertTrue(plane.execute(.show(workspaceID: session.outputSourceID)).isExecuted)
         let revisionAfterRestart = outputs.revision
         let snapshotRevisionAfterRestart = outputs.snapshot(for: output.id).revision
         let publishedAfterRestart = transport.snapshots.count
         await drainMainQueue()
-        XCTAssertEqual(outputs.revision, revisionAfterRestart, "stopPresentation() must not leave a queued passiveLocal behind.")
+        XCTAssertEqual(outputs.revision, revisionAfterRestart, "stop must not leave a queued passiveLocal behind.")
         XCTAssertEqual(outputs.snapshot(for: output.id).revision, snapshotRevisionAfterRestart)
         XCTAssertEqual(transport.snapshots.count, publishedAfterRestart)
 
         changeCount = 0
-        session.stopPresentation()
+        XCTAssertTrue(plane.execute(.stop(workspaceID: session.outputSourceID)).isExecuted)
         XCTAssertEqual(changeCount, 1)
         let revisionAfterFinalStop = outputs.revision
         let snapshotRevisionAfterFinalStop = outputs.snapshot(for: output.id).revision
@@ -257,27 +259,99 @@ final class PresentationSelectionSchedulingTests: XCTestCase {
         XCTAssertFalse(session.selectCurrentSlide(at: slides.count))
     }
 
-    func testOutputPresentationStateIgnoresVisibilityWritesWhileStopped() {
+    func testOutputPresentationStateIgnoresVisibilityWhileStopped() {
         let session = PresentationSession()
         XCTAssertEqual(session.outputPresentationState, .stopped)
         XCTAssertFalse(session.isPresenting)
         XCTAssertFalse(session.areSlidesVisible)
 
-        session.areSlidesVisible = true
+        session.applyOutputState(running: false, visible: true)
         XCTAssertEqual(session.outputPresentationState, .stopped)
         XCTAssertFalse(session.areSlidesVisible)
 
-        session.isPresenting = true
+        session.applyOutputState(running: true, visible: true)
         XCTAssertEqual(session.outputPresentationState, .presenting(slidesVisible: true))
         XCTAssertTrue(session.areSlidesVisible)
 
-        session.areSlidesVisible = false
+        session.applyOutputState(running: true, visible: false)
         XCTAssertEqual(session.outputPresentationState, .presenting(slidesVisible: false))
         XCTAssertFalse(session.areSlidesVisible)
 
-        session.isPresenting = false
+        session.applyOutputState(running: false, visible: false)
         XCTAssertEqual(session.outputPresentationState, .stopped)
         XCTAssertFalse(session.areSlidesVisible)
+    }
+
+    func testPresentationWindowCancelOperationRoutesThroughControlPlaneWithoutSpuriousPassiveLocal() async {
+        let monitor = ProjectionMonitor(
+            id: 1,
+            identity: UUID().uuidString,
+            name: "House",
+            frame: CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        )
+        let displays = ProjectionDisplayManager(displays: { [monitor] })
+        let store = OutputProfileStore(monitor: monitor.target)
+        let houseID = store.document.destinations[0].id
+        var ndi = OutputDestinationConfiguration(
+            name: "Escape Guard NDI",
+            profileID: OutputProfile.audienceID,
+            monitor: nil
+        )
+        ndi.ndi = .init(sourceName: "Escape Guard")
+        store.edit { $0.destinations.append(ndi) }
+        let transport = RecordingNetworkOutput()
+        let outputs = OutputCoordinator(
+            profiles: store,
+            displays: displays,
+            network: transport,
+            driverFactory: { FakeOutputDriver() }
+        )
+        defer { outputs.stopAllOutputs() }
+        let session = PresentationSession(
+            projectionDisplays: displays,
+            outputCoordinator: outputs,
+            workspaceID: OutputWorkspaceRecord.primaryID
+        )
+        session.setSlides(makeSlides())
+        let plane = outputs.makeControlPlane()
+        XCTAssertTrue(plane.execute(.show(workspaceID: session.outputSourceID)).isExecuted)
+        await drainMainQueue()
+
+        let window = PresentationWindow(
+            contentRect: NSRect(x: -10000, y: -10000, width: 100, height: 100),
+            styleMask: .borderless,
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.outputCoordinator = outputs
+        window.outputDestinationID = houseID
+        defer { window.close() }
+
+        var changeCount = 0
+        let observation = session.objectWillChange.sink { changeCount += 1 }
+
+        window.cancelOperation(nil)
+
+        XCTAssertTrue(session.isPresenting)
+        XCTAssertFalse(session.areSlidesVisible)
+        XCTAssertEqual(outputs.programPhase(workspace: session.outputSourceID), .presenting(.hidden))
+        XCTAssertNil(outputs.program(session.outputSourceID).ownership.source)
+        XCTAssertEqual(changeCount, 1, "Escape hide must publish objectWillChange once via applyOutputState.")
+
+        let revisionAfterHide = outputs.revision
+        let snapshotRevisionAfterHide = outputs.snapshot(for: ndi.id).revision
+        let publishedAfterHide = transport.snapshots.count
+        await drainMainQueue()
+
+        XCTAssertEqual(
+            outputs.revision,
+            revisionAfterHide,
+            "Escape hide must not enqueue a spurious deferred passiveLocal revision bump."
+        )
+        XCTAssertEqual(outputs.snapshot(for: ndi.id).revision, snapshotRevisionAfterHide)
+        XCTAssertEqual(transport.snapshots.count, publishedAfterHide)
+        withExtendedLifetime(observation) {}
     }
 
     private func drainMainQueue() async {

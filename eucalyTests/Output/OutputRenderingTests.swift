@@ -52,7 +52,7 @@ final class OutputRenderingTests: XCTestCase {
                 var profile = try XCTUnwrap(outputs.profile(for: destinationID))
                 profile.background.colour = colour; profile.background.bookmark = "selected visual"
                 store.update(profile)
-                session.showSlides()
+                _ = outputs.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
                 XCTAssertTrue(outputs.isOpen(destinationID))
                 session.setBackgroundAudio(url: URL(fileURLWithPath: "/tmp/lower-third-audio-test.wav"), autoplay: true)
                 if clearAll { outputs.clearAllLayers() } else { outputs.clearBackgrounds() }
@@ -199,7 +199,7 @@ final class OutputRenderingTests: XCTestCase {
         let resolver = TestBackgroundResolver()
         let (outputs, session, destination) = backgroundSetup(resolver)
         defer { outputs.stop() }
-        session.showSlides()
+        _ = outputs.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         let (window, view) = hostBackground(outputs, destination: destination)
         defer { window.close() }
         try await settleUntil { await resolver.pendingCount("visual") == 1 }
@@ -223,7 +223,7 @@ final class OutputRenderingTests: XCTestCase {
         let resolver = TestBackgroundResolver()
         let (outputs, session, destination) = backgroundSetup(resolver)
         defer { outputs.stop() }
-        session.showSlides()
+        _ = outputs.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         try await settleUntil { await resolver.pendingCount("visual") == 1 }
         await resolver.finish("visual", url: url)
         try await settleUntil { outputs.media.backgroundURL(for: outputs.profiles.audience) == url }
@@ -313,7 +313,7 @@ final class OutputRenderingTests: XCTestCase {
         let b = PresentationSession(projectionDisplays: displays, outputCoordinator: outputs)
         let url = URL(fileURLWithPath: "/tmp/eucaly-media-runtime-test.mov")
         a.setSlides([Slide(index: 1, content: .video(url), label: "Video")])
-        a.showSlides()
+        _ = outputs.makeControlPlane().execute(.show(workspaceID: a.outputSourceID))
         let player = try XCTUnwrap(outputs.media.program)
         outputs.refreshMedia(); XCTAssertTrue(outputs.media.program === player)
         a.setBackgroundAudio(url: url, autoplay: true)
@@ -324,7 +324,7 @@ final class OutputRenderingTests: XCTestCase {
         XCTAssertNil(outputs.media.program)
         XCTAssertEqual(b.backgroundAudioPlaybackState, .playing, "Stop output retains independent audio")
         outputs.focusWorkspace(b)
-        outputs.clearAudio()
+        _ = outputs.makeControlPlane().execute(.clearBackgroundAudio(workspaceID: b.outputSourceID))
         XCTAssertNil(b.backgroundAudioURL)
     }
 }
