@@ -708,6 +708,23 @@ final class WorkspaceWindowLifecycleTests: XCTestCase {
         standalone.cancelOperation(nil)
         XCTAssertTrue(hub.session.isPresenting)
         XCTAssertFalse(hub.session.areSlidesVisible)
+
+        // PresentationWindow Escape hides visible slides and is a no-op once hidden.
+        XCTAssertTrue(windows.controlPlane.execute(.show(workspaceID: homeID)).isExecuted)
+        XCTAssertTrue(hub.session.areSlidesVisible)
+        let presentationWindow = PresentationWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
+        presentationWindow.isReleasedWhenClosed = false
+        defer { presentationWindow.close() }
+        presentationWindow.outputCoordinator = hub.outputs
+        presentationWindow.outputDestinationID = hub.nativeRow
+        presentationWindow.cancelOperation(nil)
+        XCTAssertTrue(hub.session.isPresenting)
+        XCTAssertFalse(hub.session.areSlidesVisible)
+        let presentationHiddenClock = hub.session.outputActionClock.current
+        presentationWindow.cancelOperation(nil)
+        XCTAssertEqual(hub.session.outputActionClock.current, presentationHiddenClock,
+                       "Repeated Escape on PresentationWindow while already hidden must be a no-op")
+        XCTAssertFalse(hub.session.areSlidesVisible)
     }
 
     private func setFittingFrame(_ window: NSWindow, contentSize: NSSize, topLeftOffset: NSPoint) throws {

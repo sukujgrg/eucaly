@@ -1102,7 +1102,9 @@ final class PresentationWindow: NSWindow {
 
     private func requestHideSlides() {
         guard let outputCoordinator,
-              let workspaceID = outputCoordinator.commandWorkspaceID(for: self) else { return }
+              let workspaceID = outputCoordinator.commandWorkspaceID(for: self),
+              let session = outputCoordinator.preparedSession(workspace: workspaceID),
+              session.isPresenting, session.areSlidesVisible else { return }
         let plane: WorkspaceControlPlane = if let app = NSApp?.delegate as? AppDelegate, app.outputs === outputCoordinator {
             app.controlPlane
         } else {
