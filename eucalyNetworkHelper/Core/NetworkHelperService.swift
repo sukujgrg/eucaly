@@ -50,18 +50,38 @@ final class NetworkHelperService: @unchecked Sendable {
     }
 
     func start(parentPort: mach_port_t) throws {
-        lifecycle = .awaitingAccepted
-        control = try NetworkMachMailbox(label: "com.suku.eucaly.network.helper-inbox", queue: queue) { [weak self] message in
+        guard parentPort != MACH_PORT_NULL else { throw NetworkHelperWire.Failure.unavailable }
+        let openedControl = try NetworkMachMailbox(label: "com.suku.eucaly.network.helper-inbox", queue: queue) { [weak self] message in
             self?.receive(message)
         }
-        audio = try NetworkMachMailbox(label: "com.suku.eucaly.network.helper-audio-inbox") { [weak self] message in
-            guard let self else { return }
-            audioInput.receive(message, generation: generation, parentPID: parentPID) { [weak self] reason in
-                self?.queue.async { [weak self] in self?.fail(reason) }
+        let openedAudio: NetworkMachMailbox
+        do {
+            openedAudio = try NetworkMachMailbox(label: "com.suku.eucaly.network.helper-audio-inbox") { [weak self] message in
+                guard let self else { return }
+                audioInput.receive(message, generation: generation, parentPID: parentPID) { [weak self] reason in
+                    self?.queue.async { [weak self] in self?.fail(reason) }
+                }
             }
+        } catch {
+            openedControl.close()
+            throw error
         }
-        guard NetworkMachMailbox.send(.init(kind: .hello, generation: generation), to: parentPort,
-                                  first: control!.port, second: audio!.port) else { throw NetworkHelperWire.Failure.unavailable }
+        let started = queue.sync { () -> Bool in
+            guard case .unstarted = lifecycle else { return false }
+            guard NetworkMachMailbox.send(.init(kind: .hello, generation: generation), to: parentPort,
+                                          first: openedControl.port, second: openedAudio.port) else {
+                return false
+            }
+            control = openedControl
+            audio = openedAudio
+            lifecycle = .awaitingAccepted
+            return true
+        }
+        guard started else {
+            openedControl.close()
+            openedAudio.close()
+            throw NetworkHelperWire.Failure.unavailable
+        }
     }
 
     private func receive(_ message: NetworkMachMessage) {
