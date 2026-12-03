@@ -92,8 +92,11 @@ nonisolated private final class PlayerAssetAudioDecoder: @unchecked Sendable {
         } else {
             mixer.setBackground(background, id: id)
             clients[key] = Client(mixer, background: background)
-            if case .failed(let reason) = status { mixer.sourceFailed(id, reason: reason) }
-            flush()
+            if case .failed(let reason) = status {
+                mixer.sourceFailed(id, reason: reason)
+            } else if status.isOperational {
+                flush()
+            }
         }
     }
     func remove(_ mixer: ProgramAudioBus) {
@@ -115,7 +118,7 @@ nonisolated private final class PlayerAssetAudioDecoder: @unchecked Sendable {
         let gain = current ? (programGain?.value ?? (player.isMuted ? 0 : player.volume)) : 0
         let paused = player.rate == 0
         lock.lock()
-        guard status != .stopped else { lock.unlock(); return }
+        guard status.isOperational else { lock.unlock(); return }
         timebase = base
         for client in clients.values { client.mixer?.setPlaybackClock(base, gain: gain, id: id, paused: paused) }
         flush(); lock.unlock()
@@ -362,6 +365,7 @@ nonisolated private final class PlayerAssetAudioDecoder: @unchecked Sendable {
         lock.lock()
         guard status.isOperational else { lock.unlock(); return }
         status = .failed(reason)
+        cache.removeAll()
         for client in clients.values { client.mixer?.sourceFailed(id, reason: reason) }
         lock.unlock()
         queue.async { [self] in

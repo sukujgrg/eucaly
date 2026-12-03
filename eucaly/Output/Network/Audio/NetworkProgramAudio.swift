@@ -32,17 +32,29 @@ nonisolated final class NetworkAudioDistribution: @unchecked Sendable {
     private let lock = NSLock()
     private var targets: [Target] = []
     private var music: UUID?
+    private var stopped = false
     private let sharedMusicRoute: NetworkMusicRoute?
     init(musicRoute: NetworkMusicRoute? = nil) { sharedMusicRoute = musicRoute }
     func configure(_ targets: [Target], music: UUID?) {
-        lock.lock(); self.targets = Array(targets.prefix(16)); self.music = music; lock.unlock()
+        lock.lock()
+        guard !stopped else { lock.unlock(); return }
+        self.targets = Array(targets.prefix(16)); self.music = music
+        lock.unlock()
+    }
+    func stop() {
+        lock.lock()
+        stopped = true
+        targets.removeAll()
+        music = nil
+        lock.unlock()
     }
     func remove(_ id: UUID) { lock.lock(); targets.removeAll { $0.id == id }; lock.unlock() }
     func deliver(program: AVAudioPCMBuffer, background: AVAudioPCMBuffer, time: AVAudioTime) {
         guard program.frameLength == 960, background.frameLength == 960,
               program.format.channelCount == 2, background.format.channelCount == 2,
               let video = program.floatChannelData, let song = background.floatChannelData else { return }
-        lock.lock(); let outputs = targets, localSelection = music; lock.unlock()
+        lock.lock(); let outputs = stopped ? [] : targets, localSelection = music; lock.unlock()
+        guard !outputs.isEmpty else { return }
         let selected: UUID?
         if let sharedMusicRoute { selected = sharedMusicRoute.destination(at: time.sampleTime) }
         else { selected = localSelection }
@@ -64,6 +76,7 @@ nonisolated final class NetworkAudioDistribution: @unchecked Sendable {
 final class NetworkProgramAudio {
     private nonisolated final class RunningSession {
         let bus: ProgramAudioBus
+        let distribution: NetworkAudioDistribution
         var videoSource: PlayerProgramAudioSource?
         var musicSource: PlayerProgramAudioSource?
         weak var runtime: OutputMediaRuntime?
@@ -73,8 +86,9 @@ final class NetworkProgramAudio {
         var receivesMusic = false
         var reportedFailures: Set<UUID> = []
 
-        init(bus: ProgramAudioBus, timingActivity: NSObjectProtocol?) {
+        init(bus: ProgramAudioBus, distribution: NetworkAudioDistribution, timingActivity: NSObjectProtocol?) {
             self.bus = bus
+            self.distribution = distribution
             self.timingActivity = timingActivity
         }
     }
@@ -85,12 +99,12 @@ final class NetworkProgramAudio {
     }
 
     var sourceFailed: ((String) -> Void)?
-    private let distribution: NetworkAudioDistribution
+    private let musicRoute: NetworkMusicRoute?
     private let makeBus: (@escaping ProgramAudioBus.StemDelivery) -> ProgramAudioBus
     private var state: State = .stopped
     init(musicRoute: NetworkMusicRoute? = nil,
          makeBus: @escaping (@escaping ProgramAudioBus.StemDelivery) -> ProgramAudioBus = { ProgramAudioBus(deliverStems: $0) }) {
-        distribution = NetworkAudioDistribution(musicRoute: musicRoute); self.makeBus = makeBus
+        self.musicRoute = musicRoute; self.makeBus = makeBus
     }
     #if DEBUG
     var isVideoSourcePreparedForTests: Bool {
@@ -112,7 +126,7 @@ final class NetworkProgramAudio {
             let timingActivity = ProcessInfo.processInfo.beginActivity(
                 options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
                 reason: "Producing live network output audio")
-            let distribution = distribution
+            let distribution = NetworkAudioDistribution(musicRoute: musicRoute)
             let bus = makeBus { distribution.deliver(program: $0, background: $1, time: $2) }
             bus.setSourceFailureHandler { [weak self] id, reason in
                 Task { @MainActor [weak self] in
@@ -120,7 +134,7 @@ final class NetworkProgramAudio {
                 }
             }
             bus.start(at: CMClockGetTime(CMClockGetHostTimeClock()))
-            let created = RunningSession(bus: bus, timingActivity: timingActivity)
+            let created = RunningSession(bus: bus, distribution: distribution, timingActivity: timingActivity)
             created.timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated { self?.refresh() }
             }
@@ -131,7 +145,8 @@ final class NetworkProgramAudio {
         running.session = music != nil ? session : nil
         running.receivesMusic = music.map { selected in targets.contains { $0.id == selected } } ?? false
         refresh(running)
-        let distribution = distribution
+        guard case .running(let active) = state, active === running else { return }
+        let distribution = running.distribution
         running.bus.updateDelivery { distribution.configure(targets, music: music) }
     }
     private func refresh() {
@@ -179,9 +194,9 @@ final class NetworkProgramAudio {
         sourceFailed?(reason)
     }
     func stop() {
-        distribution.configure([], music: nil)
         guard case .running(let running) = state else { return }
         state = .stopped
+        running.distribution.stop()
         running.timer?.invalidate(); running.timer = nil
         running.videoSource?.stop(); running.musicSource?.stop()
         running.videoSource = nil; running.musicSource = nil
@@ -194,10 +209,10 @@ final class NetworkProgramAudio {
     }
     deinit {
         guard case .running(let running) = state else { return }
-        running.timer?.invalidate()
+        running.distribution.stop()
         running.bus.stop()
         if let timingActivity = running.timingActivity { ProcessInfo.processInfo.endActivity(timingActivity) }
-        let video = running.videoSource, music = running.musicSource
-        DispatchQueue.main.async { video?.stop(); music?.stop() }
+        let timer = running.timer, video = running.videoSource, music = running.musicSource
+        DispatchQueue.main.async { timer?.invalidate(); video?.stop(); music?.stop() }
     }
 }
