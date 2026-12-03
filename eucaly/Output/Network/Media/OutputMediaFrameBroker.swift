@@ -47,20 +47,43 @@ final class OutputMediaFrameBroker {
         let slide = snapshot.visible && supported ? snapshot.localMedia : nil
         // Workspace snapshots must carry their explicit load's accepted bytes.
         // URL-only requests are retained for standalone preparation/probe callers.
-        if snapshot.source != nil, slide?.pdfURL != nil, snapshot.acceptedPDF == nil {
+        if snapshot.source != nil, let slide, case .pdf = slide.content, snapshot.acceptedPDF == nil {
             failure("Network output could not prepare the accepted PDF. Load the PDF to Current again."); return
         }
         let media = slide.map { OutputContentClassifier.mode(for: $0) == .media } ?? false
         let background = profile.background
         let showBackground = supported && background.visible && (!snapshot.visible ? background.whenHidden : media ? background.whenMediaShown : background.whenTextShown)
         let backgroundURL = showBackground ? runtime.backgroundURL(for: profile) : nil
-        let foregroundKey: OutputPreparedMedia.Key? = slide.flatMap {
-            if let url = $0.imageURL {
-                return .init(url: url, page: nil, identity: "\(snapshot.source?.uuidString ?? ""):\($0.id):\(snapshot.revision)",
-                             loadIdentity: "\(snapshot.source?.uuidString ?? ""):\(snapshot.documentRevision)")
+        let foregroundKey: OutputPreparedMedia.Key?
+        let isVideoSlide: Bool
+        if let slide {
+            switch slide.content {
+            case .image(let url):
+                foregroundKey = .init(
+                    url: url,
+                    page: nil,
+                    identity: "\(snapshot.source?.uuidString ?? ""):\(slide.id):\(snapshot.revision)",
+                    loadIdentity: "\(snapshot.source?.uuidString ?? ""):\(snapshot.documentRevision)"
+                )
+                isVideoSlide = false
+            case .pdf(let url, let pageIndex):
+                foregroundKey = .init(
+                    url: url,
+                    page: pageIndex,
+                    identity: "\(snapshot.source?.uuidString ?? ""):\(slide.id):\(snapshot.revision)",
+                    acceptedPDF: snapshot.acceptedPDF
+                )
+                isVideoSlide = false
+            case .video:
+                foregroundKey = nil
+                isVideoSlide = true
+            case .lyrics, .capturedWindow:
+                foregroundKey = nil
+                isVideoSlide = false
             }
-            if let url = $0.pdfURL { return .init(url: url, page: $0.pdfPageIndex ?? 0, identity: "\(snapshot.source?.uuidString ?? ""):\($0.id):\(snapshot.revision)", acceptedPDF: snapshot.acceptedPDF) }
-            return nil
+        } else {
+            foregroundKey = nil
+            isVideoSlide = false
         }
         let backgroundKey = backgroundURL.flatMap { OutputMediaRuntime.isVideo($0) ? nil : OutputPreparedMedia.Key(url: $0, page: nil, identity: "\(snapshot.source?.uuidString ?? ""):\(profile.id):\(snapshot.revision)") }
         var required: Set<ObjectIdentifier> = []
@@ -71,14 +94,14 @@ final class OutputMediaFrameBroker {
             active.players[key]?.release()
             let value = runtime.networkVideoFrames.acquire(player); active.players[key] = value; return value
         }
-        let foregroundVideo = source(slide?.videoURL != nil ? runtime.program : nil)
+        let foregroundVideo = source(isVideoSlide ? runtime.program : nil)
         let backgroundVideo = source(backgroundURL.map(OutputMediaRuntime.isVideo) == true ? runtime.backgroundPlayer(for: profile) : nil)
         for key in Array(active.players.keys) where !required.contains(key) { active.players.removeValue(forKey: key)?.release() }
         request(foregroundKey, slot: .foreground, active: active)
         request(backgroundKey, slot: .background, active: active)
         let request = NetworkRenderAdmission.request(generation: generation, content: snapshot.current,
             profile: profile, visible: snapshot.visible && supported,
-            foregroundFill: slide?.videoURL != nil && runtime.programFill, keyMode: keyMode, keyColour: keyColour)
+            foregroundFill: isVideoSlide && runtime.programFill, keyMode: keyMode, keyColour: keyColour)
         guard request.isValid else { failure("Network output render state exceeds the supported limits."); return }
         active.plan = .init(request: request, foregroundVideo: foregroundVideo, backgroundVideo: backgroundVideo)
         refreshPlan(active)

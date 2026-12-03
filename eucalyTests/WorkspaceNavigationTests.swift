@@ -20,8 +20,7 @@ final class WorkspaceNavigationTests: XCTestCase {
         let previewURL = URL(fileURLWithPath: "/tmp/navigation-preview-\(UUID()).png")
         let flow = f.outputs.program(f.a).flow
         flow.setCurrentSlides(current, in: a.session, lyricsSourceURL: currentURL)
-        flow.setPreviewSlides([.init(index: 0, lines: [], label: "Private Preview", videoURL: nil,
-                                    pdfURL: nil, pdfPageIndex: nil, imageURL: previewURL)])
+        flow.setPreviewSlides([Slide(index: 0, content: .image(previewURL), label: "Private Preview")])
         flow.previewSource = .file(previewURL)
         XCTAssertTrue(window.makeFirstResponder(aEditor.field))
         let originalEditor = try XCTUnwrap(aEditor.field.currentEditor())
@@ -147,8 +146,7 @@ final class WorkspaceNavigationTests: XCTestCase {
             for session in [a, b] {
                 session.videoPaused = true
                 session.videoLoop = true
-                session.setSlides([.init(index: 0, lines: [], label: "Real video", videoURL: video,
-                    pdfURL: nil, pdfPageIndex: nil, imageURL: nil)])
+                session.setSlides([Slide(index: 0, content: .video(video), label: "Real video")])
                 session.showSlides()
             }
             let aPlayer = try XCTUnwrap(f.outputs.preparedMedia(workspace: f.a)?.program)

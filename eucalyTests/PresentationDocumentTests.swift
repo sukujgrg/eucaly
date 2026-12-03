@@ -4,14 +4,14 @@ import XCTest
 final class PresentationDocumentTests: XCTestCase {
     func testConcatenatesMaterializedSlidesAcrossSegments() {
         let image = Slide(
-            index: 1, lines: [], label: "a.png",
-            videoURL: nil, pdfURL: nil, pdfPageIndex: nil,
-            imageURL: URL(fileURLWithPath: "/tmp/a.png"), captureWindowID: nil
+            index: 1,
+            content: .image(URL(fileURLWithPath: "/tmp/a.png")),
+            label: "a.png"
         )
         let video = Slide(
-            index: 2, lines: [], label: "b.mp4",
-            videoURL: URL(fileURLWithPath: "/tmp/b.mp4"), pdfURL: nil, pdfPageIndex: nil,
-            imageURL: nil, captureWindowID: nil
+            index: 2,
+            content: .video(URL(fileURLWithPath: "/tmp/b.mp4")),
+            label: "b.mp4"
         )
         let document = PresentationDocument(segments: [.slides([image]), .slides([video])])
         XCTAssertEqual(document.slideCount, 2)
@@ -25,9 +25,9 @@ final class PresentationDocumentTests: XCTestCase {
         let imageURL = URL(fileURLWithPath: "/tmp/cover.png")
         let pdfURL = URL(fileURLWithPath: "/tmp/large.pdf")
         let image = Slide(
-            index: 1, lines: [], label: "cover.png",
-            videoURL: nil, pdfURL: nil, pdfPageIndex: nil,
-            imageURL: imageURL, captureWindowID: nil
+            index: 1,
+            content: .image(imageURL),
+            label: "cover.png"
         )
         let document = PresentationDocument(segments: [
             .slides([image]),
@@ -78,9 +78,9 @@ final class PresentationDocumentTests: XCTestCase {
         let imageURL = URL(fileURLWithPath: "/tmp/keep.png")
         let pdfURL = URL(fileURLWithPath: "/tmp/drop.pdf")
         let image = Slide(
-            index: 1, lines: [], label: "keep.png",
-            videoURL: nil, pdfURL: nil, pdfPageIndex: nil,
-            imageURL: imageURL, captureWindowID: nil
+            index: 1,
+            content: .image(imageURL),
+            label: "keep.png"
         )
         let document = PresentationDocument(segments: [
             .slides([image]),

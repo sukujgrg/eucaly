@@ -170,7 +170,7 @@ final class NetworkMediaTests: XCTestCase {
         let outputs = OutputCoordinator(profiles: OutputProfileStore(), displays: ProjectionDisplayManager(displays: { [] }), network: RecordingNetworkOutput())
         let session = PresentationSession(projectionDisplays: outputs.displays, outputCoordinator: outputs)
         session.videoFill = true
-        let slide = Slide(index: 0, lines: [], label: "PDF", videoURL: nil, pdfURL: url, pdfPageIndex: 1, imageURL: nil)
+        let slide = Slide(index: 0, content: .pdf(url: url, pageIndex: 1), label: "PDF")
         outputs.media.updateProgram(slide: slide, session: session, running: true, visible: true)
         let broker = OutputMediaFrameBroker(generation: generation, deliver: helper.renderMedia) { state.record(.failed(generation, $0)) }
         defer { broker.stop(); helper.stop(); outputs.stop() }

@@ -303,8 +303,29 @@ final class PresentationSession: NSObject, ObservableObject {
     @Published private(set) var videoSeekRevision = 0
     private(set) var videoSeekTarget: Double = 0
     let playbackProgress = PlaybackProgressStore()
-    @Published private(set) var backgroundVisualURL: URL? = nil
-    @Published var isBackgroundVisualVisible = true
+    private enum BackgroundVisualSlot {
+        case empty
+        case selected(url: URL, access: SecurityScopedAccess, visible: Bool)
+    }
+    private var backgroundVisual: BackgroundVisualSlot = .empty
+    var backgroundVisualURL: URL? {
+        if case .selected(let url, _, _) = backgroundVisual { return url }
+        return nil
+    }
+    var isBackgroundVisualVisible: Bool {
+        get { outputCoordinator.backgroundVisualState(workspace: outputSourceID).isVisible }
+        set { setFallbackBackgroundVisualVisible(newValue) }
+    }
+    var fallbackBackgroundVisual: (url: URL, visible: Bool)? {
+        guard case .selected(let url, _, let visible) = backgroundVisual else { return nil }
+        return (url, visible)
+    }
+    func setFallbackBackgroundVisualVisible(_ visible: Bool) {
+        guard case .selected(let url, let access, let current) = backgroundVisual,
+              current != visible else { return }
+        objectWillChange.send()
+        backgroundVisual = .selected(url: url, access: access, visible: visible)
+    }
     private let backgroundAudio = BackgroundAudioSlot()
     var backgroundAudioURL: URL? { backgroundAudio.url }
     var backgroundAudioPlaybackState: BackgroundAudioPlaybackState { backgroundAudio.playbackState }
@@ -323,15 +344,14 @@ final class PresentationSession: NSObject, ObservableObject {
         }
     }
 
-    private var currentResourceScope: URL?
-    private var backgroundVisualResourceScope: URL?
+    private var currentResourceScope: SecurityScopedAccess?
     var backgroundSettings: WorkspaceBackgroundSettings {
         outputCoordinator.profiles.backgroundPreferences.settings(for: outputSourceID)
     }
     var referencedFileURLs: Set<URL> {
         var urls = Set((presentationDocument?.sourceURLs ?? []).map(\.standardizedFileURL))
         if let currentLyricsSourceURL { urls.insert(currentLyricsSourceURL.standardizedFileURL) }
-        for url in [backgroundVisualURL, currentResourceScope].compactMap({ $0 }) {
+        for url in [backgroundVisualURL, currentResourceScope?.url].compactMap({ $0 }) {
             urls.insert(url.standardizedFileURL)
         }
         urls.formUnion(backgroundAudio.referencedFileURLs)
@@ -350,9 +370,13 @@ final class PresentationSession: NSObject, ObservableObject {
 
     func setCurrentResourceScope(_ url: URL?) {
         guard canAcquireFile(url) else { return }
-        guard currentResourceScope != url else { return }
-        currentResourceScope?.stopAccessingSecurityScopedResource(); currentResourceScope = nil
-        if let url, url.startAccessingSecurityScopedResource() { currentResourceScope = url }
+        guard currentResourceScope?.url != url else { return }
+        currentResourceScope?.release()
+        currentResourceScope = nil
+        if let url {
+            let access = SecurityScopedAccess(url: url)
+            if access.didStartAccess { currentResourceScope = access }
+        }
     }
     var backgroundAudioGain: ProgramAudioGain { backgroundAudio.gain }
     var backgroundAudioHasStandaloneLocalRoute: Bool { backgroundAudio.hasStandaloneLocalRoute }
@@ -470,11 +494,6 @@ final class PresentationSession: NSObject, ObservableObject {
         restoreBackgroundPreferences()
     }
 
-    deinit {
-        currentResourceScope?.stopAccessingSecurityScopedResource()
-        backgroundVisualResourceScope?.stopAccessingSecurityScopedResource()
-    }
-
     var currentSlide: Slide? {
         guard let currentSlideID, let presentationDocument else { return nil }
         guard presentationDocument.containsSlide(id: currentSlideID) else { return nil }
@@ -508,9 +527,7 @@ final class PresentationSession: NSObject, ObservableObject {
     }
 
     var hasAvailableBackgroundVisual: Bool {
-        if outputCoordinator.backgroundVisualVisibility(workspace: outputSourceID) != nil { return true }
-        guard let url = backgroundVisualURL else { return false }
-        return FileManager.default.fileExists(atPath: url.path)
+        outputCoordinator.backgroundVisualState(workspace: outputSourceID).hasAvailableVisual
     }
 
     @discardableResult
@@ -628,14 +645,14 @@ final class PresentationSession: NSObject, ObservableObject {
     }
 
     func toggleBackgroundVisualVisibility() {
-        guard hasAvailableBackgroundVisual else { return }
+        let state = outputCoordinator.backgroundVisualState(workspace: outputSourceID)
+        guard state.hasAvailableVisual else { return }
         if !isPresenting && !outputCoordinator.hasOpenAudienceOutput(workspace: outputSourceID) {
             guard outputCoordinator.setAudienceBackgroundVisibility(true, for: self) else { return }
             guard outputCoordinator.openBackgroundOutputs(for: self) else { return }
             return
         }
-        let visible = outputCoordinator.backgroundVisualVisibility(workspace: outputSourceID) ?? isBackgroundVisualVisible
-        outputCoordinator.setAudienceBackgroundVisibility(!visible, for: self)
+        outputCoordinator.setAudienceBackgroundVisibility(!state.isVisible, for: self)
     }
 
     func moveSelection(_ delta: Int) {
@@ -764,14 +781,30 @@ final class PresentationSession: NSObject, ObservableObject {
     func setBackgroundVisual(_ url: URL?) -> Bool {
         guard outputCoordinator.profiles.document.workspaces.contains(where: { $0.id == outputSourceID }),
               canAcquireFile(url) else { return false }
-        if backgroundVisualURL != url {
-            backgroundVisualResourceScope?.stopAccessingSecurityScopedResource()
-            backgroundVisualResourceScope = nil
-            if let url, url.startAccessingSecurityScopedResource() { backgroundVisualResourceScope = url }
+        switch (backgroundVisual, url) {
+        case (.empty, nil):
+            return true
+        case (.selected(let currentURL, let access, let visible), .some(let nextURL)) where currentURL == nextURL:
+            if !visible {
+                objectWillChange.send()
+                backgroundVisual = .selected(url: currentURL, access: access, visible: true)
+            }
+            return true
+        case (.selected(_, let oldAccess, _), nil):
+            objectWillChange.send()
+            oldAccess.release()
+            backgroundVisual = .empty
+            return true
+        case (.selected(_, let oldAccess, _), .some(let nextURL)):
+            objectWillChange.send()
+            oldAccess.release()
+            backgroundVisual = .selected(url: nextURL, access: SecurityScopedAccess(url: nextURL), visible: true)
+            return true
+        case (.empty, .some(let nextURL)):
+            objectWillChange.send()
+            backgroundVisual = .selected(url: nextURL, access: SecurityScopedAccess(url: nextURL), visible: true)
+            return true
         }
-        backgroundVisualURL = url
-        isBackgroundVisualVisible = (url != nil)
-        return true
     }
 
     /// Restoration prepares the app-retained runtime once. Reopening controls

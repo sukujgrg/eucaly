@@ -9,13 +9,8 @@ final class NewLyricsActionTests: XCTestCase {
             let flow = PresentationFlowController()
             let slide = Slide(
                 index: 1,
-                lines: [SlideLine(kind: .verse, languageTag: "", text: "Old lyrics")],
-                label: nil,
-                videoURL: nil,
-                pdfURL: nil,
-                pdfPageIndex: nil,
-                imageURL: nil,
-                captureWindowID: nil
+                content: .lyrics([SlideLine(kind: .verse, languageTag: "", text: "Old lyrics")]),
+                label: nil
             )
             flow.setPreviewSlides([slide])
 

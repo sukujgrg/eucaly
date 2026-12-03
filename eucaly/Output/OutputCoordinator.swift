@@ -19,6 +19,34 @@ nonisolated enum OutputReadiness: String, Codable, Sendable {
     }
 }
 
+nonisolated enum WorkspaceBackgroundVisualState: Equatable, Sendable {
+    case none
+    case profileOwned(visible: Bool)
+    case sessionFallback(url: URL, visible: Bool)
+
+    var hasAvailableVisual: Bool {
+        switch self {
+        case .none:
+            return false
+        case .profileOwned:
+            return true
+        case .sessionFallback(let url, _):
+            return FileManager.default.fileExists(atPath: url.path)
+        }
+    }
+
+    var isVisible: Bool {
+        switch self {
+        case .none:
+            return false
+        case .profileOwned(let visible):
+            return visible
+        case .sessionFallback(let url, let visible):
+            return visible && FileManager.default.fileExists(atPath: url.path)
+        }
+    }
+}
+
 /// Destinations and their native/helper lifetimes belong to the app. Accepted
 /// program state, action ordering and playback belong to a durable workspace.
 @MainActor
@@ -515,12 +543,10 @@ final class OutputCoordinator: ObservableObject {
         Set([session.backgroundVisualURL, session.backgroundAudioURL].compactMap { $0 })
     }
     private func acceptedFileURLs(in state: OutputWorkspaceProgram) -> Set<URL> {
-        var urls = Set(Self.fileURLs(in: state.snapshot.localMedia))
+        var urls: Set<URL> = []
+        if let url = state.snapshot.localMedia?.fileURL { urls.insert(url) }
         if let url = state.snapshot.acceptedPDF?.url { urls.insert(url) }
         return urls
-    }
-    private static func fileURLs(in slide: Slide?) -> [URL] {
-        [slide?.videoURL, slide?.pdfURL, slide?.imageURL].compactMap { $0 }
     }
     private func fileAdmissionProblem(in session: PresentationSession) -> String? {
         currentFileURLs(in: session).compactMap { fileAdmissionProblem(for: $0) }.first
@@ -671,6 +697,18 @@ final class OutputCoordinator: ObservableObject {
         let backgrounds = destinations(workspace: workspace).filter(\.enabled).compactMap { profiles.profile($0.profileID)?.background }
             .filter { $0.bookmark.map { !$0.isEmpty } == true }
         return backgrounds.isEmpty ? nil : backgrounds.contains(where: \.visible)
+    }
+    /// Passive resolution of the single authoritative visual background owner
+    /// (profile-owned bookmark first, then prepared session fallback, else `.none`).
+    /// Never instantiates `PresentationSession` for unopened workspaces.
+    func backgroundVisualState(workspace: UUID) -> WorkspaceBackgroundVisualState {
+        if let visible = backgroundVisualVisibility(workspace: workspace) {
+            return .profileOwned(visible: visible)
+        }
+        if let fallback = programs[workspace]?.session?.fallbackBackgroundVisual {
+            return .sessionFallback(url: fallback.url, visible: fallback.visible)
+        }
+        return .none
     }
     private func audienceDestination(workspace: UUID) -> OutputDestinationConfiguration? {
         destinations(workspace: workspace).first { $0.enabled && $0.isMonitorDestination && profiles.profile($0.profileID)?.kind == .audience && openNativeOutputs[$0.id] != nil }
@@ -826,19 +864,26 @@ final class OutputCoordinator: ObservableObject {
     private func accept(_ session: PresentationSession, into state: OutputWorkspaceProgram, visible: Bool, activate: Bool = true) {
         if activate { let order = state.ownership.beginAction(); _ = state.ownership.take(state.id, action: order) }
         let slide = session.currentSlide
-        let kind: OutputContentSnapshot.Kind = slide.map {
-            switch $0.mediaKind {
-            case .video: .video
-            case .pdf: .pdf
-            case .image: .image
-            case .capturedWindow: .capturedWindow
-            case .lyrics: .lyrics
-            }
-        } ?? .empty
+        let kind: OutputContentSnapshot.Kind
+        let acceptedPDF: AcceptedPDFSource?
+        switch slide?.content {
+        case .video:
+            kind = .video; acceptedPDF = nil
+        case .pdf(let url, _):
+            kind = .pdf; acceptedPDF = session.pdfDocumentCache.acceptedSource(for: url)
+        case .image:
+            kind = .image; acceptedPDF = nil
+        case .capturedWindow:
+            kind = .capturedWindow; acceptedPDF = nil
+        case .lyrics:
+            kind = .lyrics; acceptedPDF = nil
+        case nil:
+            kind = .empty; acceptedPDF = nil
+        }
         let next = OutputContentSnapshot(source: state.id, kind: kind, current: OutputContentAdapter.text(for: slide),
             next: session.currentSlideID.flatMap { session.slideIndex(for: $0) }.flatMap { session.slide(at: $0 + 1) }.map { OutputContentAdapter.text(for: $0) },
             visible: visible, revision: state.snapshot.revision &+ 1, documentRevision: session.documentRevision,
-            localMedia: slide, acceptedPDF: slide?.pdfURL.flatMap { session.pdfDocumentCache.acceptedSource(for: $0) })
+            localMedia: slide, acceptedPDF: acceptedPDF)
         state.acceptSnapshot(next, activate: activate)
     }
     private func presentationProblem(for slide: Slide?, rows: [OutputDestinationConfiguration]) -> String? {
@@ -873,7 +918,7 @@ final class OutputCoordinator: ObservableObject {
         guard let state = programs[workspace], state.isStarted, isRunning(workspace: workspace),
               hasAcceptedForeground(workspace: workspace) else { return message }
         let slide = state.snapshot.localMedia
-        let name = (slide?.videoURL ?? slide?.pdfURL ?? slide?.imageURL)?.lastPathComponent
+        let name = slide?.fileURL?.lastPathComponent
             ?? state.snapshot.current.label ?? slide?.title ?? "the accepted program"
         return message + " Live output retains “" + name + "”."
     }
@@ -1160,7 +1205,7 @@ final class OutputCoordinator: ObservableObject {
         }
         reportAppearanceEditIssue(problem, workspace: id)
         guard problem == nil else { return false }
-        programs[id]?.session?.isBackgroundVisualVisible = visible
+        programs[id]?.session?.setFallbackBackgroundVisualVisible(visible)
         return true
     }
     private func backgroundWorkspace(for session: PresentationSession?) -> UUID? {

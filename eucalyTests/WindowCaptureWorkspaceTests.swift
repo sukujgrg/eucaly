@@ -359,8 +359,7 @@ final class WindowCaptureWorkspaceTests: XCTestCase {
     }
 
     private func windowSlide() -> Slide {
-        Slide(index: 0, lines: [], label: "Picked Window", videoURL: nil, pdfURL: nil,
-              pdfPageIndex: nil, imageURL: nil, captureWindowID: windowID)
+        Slide(index: 0, content: .capturedWindow(windowID), label: "Picked Window")
     }
 
     private func selectedWindowManager(captureConsumerCount: (@MainActor (CGWindowID) -> Int)? = nil,

@@ -57,8 +57,7 @@ final class NDISustainedStressTests: XCTestCase {
         let outputs = OutputCoordinator(profiles: store, displays: ProjectionDisplayManager(displays: { [] }),
             retainsPreparedSessions: true, network: router)
         let home = outputs.session(workspace: OutputWorkspaceRecord.primaryID)
-        home.setSlides([.init(index: 0, lines: [], label: externalMedia?.lastPathComponent ?? "Continuous stereo tone and video", videoURL: fixture,
-            pdfURL: nil, pdfPageIndex: nil, imageURL: nil)])
+        home.setSlides([.init(index: 0, content: .video(fixture), label: externalMedia?.lastPathComponent ?? "Continuous stereo tone and video")])
         home.showSlides()
         defer { outputs.stopAllOutputs() }
         let player = try XCTUnwrap(outputs.media.program)
@@ -193,7 +192,7 @@ final class NDISustainedStressTests: XCTestCase {
             retainsPreparedSessions: true, network: router)
         let home = outputs.session(workspace: OutputWorkspaceRecord.primaryID), online = outputs.session(workspace: onlineID)
         home.videoLoop = true
-        home.setSlides([Slide(index: 0, lines: [], label: "Stress video", videoURL: url, pdfURL: nil, pdfPageIndex: nil, imageURL: nil)])
+        home.setSlides([Slide(index: 0, content: .video(url), label: "Stress video")])
         online.setSlides(LyricsParser.parseDocument("Verse\nStress Online · தமிழ் · Ελληνικά").slides)
         home.showSlides()
         var probes: [NDIStressProbe] = []

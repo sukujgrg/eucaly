@@ -10,8 +10,8 @@ nonisolated enum OutputContentAdapter {
         }
     }
     static func text(for slide: Slide?) -> OutputTextContent {
-        guard let slide, OutputContentClassifier.mode(for: slide) == .lyrics else { return .empty }
-        return .init(kind: .lyrics, components: slide.lines.map {
+        guard let slide, case .lyrics(let lines) = slide.content else { return .empty }
+        return .init(kind: .lyrics, components: lines.map {
             .init(id: $0.id, role: role(for: $0), text: $0.text)
         }, label: slide.label)
     }

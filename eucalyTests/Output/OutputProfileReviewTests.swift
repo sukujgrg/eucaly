@@ -135,7 +135,7 @@ final class OutputProfileReviewTests: XCTestCase {
         context.beginPDFPage(nil); context.setFillColor(pageColour); context.fill(page); context.endPDFPage(); context.closePDF()
         for kind in OutputProfile.Kind.allCases {
             let (outputs, session, destination) = setup(kind); defer { outputs.stop() }
-            session.setSlides([.init(index: 1, lines: [], label: "Image", videoURL: nil, pdfURL: nil, pdfPageIndex: nil, imageURL: imageURL)])
+            session.setSlides([Slide(index: 1, content: .image(imageURL), label: "Image")])
             session.showSlides()
             let (window, view) = host(outputs, destination: destination); defer { window.close() }
             var rendered = false
@@ -149,7 +149,7 @@ final class OutputProfileReviewTests: XCTestCase {
             XCTAssertTrue(rendered, "\(kind) must display image pixels rather than a filename")
             session.hideSlides(); await settle()
             XCTAssertEqual(try redSamples(view), 0, "Hidden media must disappear from \(kind)")
-            session.setSlides([.init(index: 1, lines: [], label: "PDF", videoURL: nil, pdfURL: pdfURL, pdfPageIndex: 0, imageURL: nil)])
+            session.setSlides([Slide(index: 1, content: .pdf(url: pdfURL, pageIndex: 0), label: "PDF")])
             session.showSlides(); await settle()
             let pdf = try XCTUnwrap(descendants(view).compactMap { $0 as? PDFView }.first, "\(kind) needs a native PDF renderer")
             let accepted = try XCTUnwrap(outputs.snapshot(for: destination).acceptedPDF)
@@ -181,7 +181,7 @@ final class OutputProfileReviewTests: XCTestCase {
         }
         defer { outputs.stop() }
         session.videoPaused = true
-        session.setSlides([.init(index: 1, lines: [], label: "Video", videoURL: url, pdfURL: nil, pdfPageIndex: nil, imageURL: nil)])
+        session.setSlides([Slide(index: 1, content: .video(url), label: "Video")])
         session.showSlides()
         let program = try XCTUnwrap(outputs.media.program)
         var hosts: [(NSWindow, NSHostingView<OutputCompositionView>)] = []
@@ -467,7 +467,7 @@ final class OutputProfileReviewTests: XCTestCase {
         let (window, view) = host(outputs, destination: destination); defer { window.close() }
         var first: Data?
         for url in urls {
-            session.setSlides([.init(index: 1, lines: [], label: nil, videoURL: nil, pdfURL: nil, pdfPageIndex: nil, imageURL: url)])
+            session.setSlides([Slide(index: 1, content: .image(url), label: nil)])
             session.showSlides()
             let deadline = ContinuousClock.now.advanced(by: .seconds(2))
             while try redSamples(view) == 0, ContinuousClock.now < deadline {

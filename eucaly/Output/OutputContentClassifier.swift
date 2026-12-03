@@ -4,10 +4,19 @@ import Foundation
 nonisolated enum OutputContentClassifier {
     enum Mode { case lyrics, media }
     static func mode(for slide: Slide) -> Mode {
-        slide.videoURL != nil || slide.pdfURL != nil || slide.imageURL != nil
-            || slide.captureWindowID != nil ? .media : .lyrics
+        switch slide.content {
+        case .lyrics:
+            return .lyrics
+        case .video, .pdf, .image, .capturedWindow:
+            return .media
+        }
     }
     static func supportsNetworkOutput(_ slide: Slide) -> Bool {
-        slide.captureWindowID == nil
+        switch slide.content {
+        case .lyrics, .video, .pdf, .image:
+            return true
+        case .capturedWindow:
+            return false
+        }
     }
 }

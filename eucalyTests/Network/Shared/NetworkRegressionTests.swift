@@ -15,7 +15,7 @@ final class NetworkRegressionTests: XCTestCase {
         let store = OutputProfileStore()
         let outputs = OutputCoordinator(profiles: store, displays: ProjectionDisplayManager(displays: { [] }), network: RecordingNetworkOutput())
         let session = PresentationSession(projectionDisplays: outputs.displays, outputCoordinator: outputs)
-        let slide = Slide(index: 0, lines: [], label: "Portrait", videoURL: url, pdfURL: nil, pdfPageIndex: nil, imageURL: nil)
+        let slide = Slide(index: 0, content: .video(url), label: "Portrait")
         session.videoLoop = true
         outputs.media.updateProgram(slide: slide, session: session, running: true, visible: true)
         let events = NetworkRegressionEvents(), generation = UUID(), helper = NetworkHelperSupervisor(event: events.record)

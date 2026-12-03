@@ -104,13 +104,8 @@ nonisolated enum PresentationDocumentComposer {
                     return Slide(
                         id: slide.id,
                         index: nextIndex + offset,
-                        lines: slide.lines,
-                        label: label,
-                        videoURL: slide.videoURL,
-                        pdfURL: slide.pdfURL,
-                        pdfPageIndex: slide.pdfPageIndex,
-                        imageURL: slide.imageURL,
-                        captureWindowID: slide.captureWindowID
+                        content: slide.content,
+                        label: label
                     )
                 }
                 pendingSlides.append(contentsOf: renumbered)
@@ -139,13 +134,8 @@ nonisolated enum PresentationDocumentComposer {
         let displayTitle = trimmedTitle.isEmpty ? window.appName : trimmedTitle
         let slide = Slide(
             index: 1,
-            lines: [],
-            label: "Window: \(displayTitle)",
-            videoURL: nil,
-            pdfURL: nil,
-            pdfPageIndex: nil,
-            imageURL: nil,
-            captureWindowID: window.windowID
+            content: .capturedWindow(window.windowID),
+            label: "Window: \(displayTitle)"
         )
         return .slides([slide])
     }
@@ -165,26 +155,16 @@ nonisolated enum PresentationDocumentComposer {
     private static func imageSlide(url: URL, index: Int) -> Slide {
         Slide(
             index: index,
-            lines: [],
-            label: url.lastPathComponent,
-            videoURL: nil,
-            pdfURL: nil,
-            pdfPageIndex: nil,
-            imageURL: url,
-            captureWindowID: nil
+            content: .image(url),
+            label: url.lastPathComponent
         )
     }
 
     private static func videoSlide(url: URL, index: Int) -> Slide {
         Slide(
             index: index,
-            lines: [],
-            label: url.lastPathComponent,
-            videoURL: url,
-            pdfURL: nil,
-            pdfPageIndex: nil,
-            imageURL: nil,
-            captureWindowID: nil
+            content: .video(url),
+            label: url.lastPathComponent
         )
     }
 }

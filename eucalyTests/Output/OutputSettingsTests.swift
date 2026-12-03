@@ -48,7 +48,7 @@ final class OutputSettingsTests: XCTestCase {
             row.destination = technology == .ndi ? .ndi(settings) : .omt(settings)
             fixture.store.edit { $0.destinations.append(row) }
             fixture.outputs.startNetworkOutput(row.id)
-            target.setSlides([Slide(index: 0, lines: [], label: "Picked Window", videoURL: nil, pdfURL: nil, pdfPageIndex: nil, imageURL: nil, captureWindowID: 42)])
+            target.setSlides([Slide(index: 0, content: .capturedWindow(42), label: "Picked Window")])
             fixture.outputs.focusWorkspace(target)
             fixture.controller.selectDestination(row.id)
             let editor = try XCTUnwrap(fixture.controller.destinationEditor)

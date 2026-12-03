@@ -203,7 +203,7 @@ final class WorkspaceManagementTests: XCTestCase {
         let session = f.outputs.session(workspace: id)
         let media = try XCTUnwrap(f.outputs.preparedMedia(workspace: id))
         let audio = try silentAudio(); defer { try? FileManager.default.removeItem(at: audio) }
-        let slide = Slide(index: 0, lines: [], label: "Playing", videoURL: audio, pdfURL: nil, pdfPageIndex: nil, imageURL: nil)
+        let slide = Slide(index: 0, content: .video(audio), label: "Playing")
         media.updateProgram(slide: slide, session: session, running: true, visible: true)
         media.program?.play()
         XCTAssertTrue(f.outputs.isPlaybackRunning(workspace: id))

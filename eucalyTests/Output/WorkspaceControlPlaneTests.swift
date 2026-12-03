@@ -7,16 +7,12 @@ import XCTest
 @MainActor
 final class WorkspaceControlPlaneTests: XCTestCase {
     func testSlideMediaKindClassifiesAllFiveMediaKinds() {
-        let lyrics = Slide(index: 0, lines: [SlideLine(kind: .verse, languageTag: "", text: "Grace")],
-                           label: "Verse", videoURL: nil, pdfURL: nil, pdfPageIndex: nil, imageURL: nil)
-        let video = Slide(index: 1, lines: [], label: "Video",
-                          videoURL: URL(fileURLWithPath: "/tmp/video.mov"), pdfURL: nil, pdfPageIndex: nil, imageURL: nil)
-        let pdf = Slide(index: 2, lines: [], label: "PDF",
-                        videoURL: nil, pdfURL: URL(fileURLWithPath: "/tmp/doc.pdf"), pdfPageIndex: 0, imageURL: nil)
-        let image = Slide(index: 3, lines: [], label: "Image",
-                          videoURL: nil, pdfURL: nil, pdfPageIndex: nil, imageURL: URL(fileURLWithPath: "/tmp/img.png"))
-        let window = Slide(index: 4, lines: [], label: "Window",
-                           videoURL: nil, pdfURL: nil, pdfPageIndex: nil, imageURL: nil, captureWindowID: 99)
+        let lyrics = Slide(index: 0, content: .lyrics([SlideLine(kind: .verse, languageTag: "", text: "Grace")]),
+                           label: "Verse")
+        let video = Slide(index: 1, content: .video(URL(fileURLWithPath: "/tmp/video.mov")), label: "Video")
+        let pdf = Slide(index: 2, content: .pdf(url: URL(fileURLWithPath: "/tmp/doc.pdf"), pageIndex: 0), label: "PDF")
+        let image = Slide(index: 3, content: .image(URL(fileURLWithPath: "/tmp/img.png")), label: "Image")
+        let window = Slide(index: 4, content: .capturedWindow(99), label: "Window")
 
         XCTAssertEqual(lyrics.mediaKind, .lyrics)
         XCTAssertEqual(video.mediaKind, .video)
@@ -640,8 +636,7 @@ final class WorkspaceControlPlaneTests: XCTestCase {
 
         // Load video slide -> video commands work & invalid seek rejected.
         session.setSlides([
-            Slide(index: 0, lines: [], label: "Clip",
-                  videoURL: URL(fileURLWithPath: "/tmp/cp-clip.mov"), pdfURL: nil, pdfPageIndex: nil, imageURL: nil)
+            Slide(index: 0, content: .video(URL(fileURLWithPath: "/tmp/cp-clip.mov")), label: "Clip")
         ])
         XCTAssertEqual(
             plane.preflight(.seekVideo(workspaceID: f.homeID, seconds: -1)),
@@ -705,6 +700,121 @@ final class WorkspaceControlPlaneTests: XCTestCase {
         XCTAssertFalse(session.areSlidesVisible)
         XCTAssertNil(session.backgroundAudioURL)
         XCTAssertNil(f.outputs.profile(for: f.houseID)?.background.bookmark)
+    }
+
+    func testUnifiedBackgroundVisualOwnershipSyncsProfileFallbackRecoveryAndPassiveState() throws {
+        let f = try Fixture(); defer { f.tearDown() }
+        let plane = f.outputs.makeControlPlane()
+
+        // 1. Passive query on never-opened workspace never instantiates PresentationSession.
+        XCTAssertEqual(f.outputs.backgroundVisualState(workspace: f.unopenedID), .none)
+        XCTAssertNil(f.outputs.preparedSession(workspace: f.unopenedID))
+        XCTAssertEqual(
+            plane.workspaceSnapshot(workspace: f.unopenedID)?.backgroundVisual,
+            .init(hasAvailableVisual: false, isVisible: false)
+        )
+        XCTAssertNil(f.outputs.preparedSession(workspace: f.unopenedID))
+
+        // 2. Fresh open workspace with no visual reports hasAvailableVisual == false AND isVisible == false.
+        let session = f.outputs.session(workspace: f.homeID)
+        XCTAssertEqual(f.outputs.backgroundVisualState(workspace: f.homeID), .none)
+        XCTAssertFalse(session.hasAvailableBackgroundVisual)
+        XCTAssertFalse(session.isBackgroundVisualVisible)
+        XCTAssertEqual(
+            plane.workspaceSnapshot(workspace: f.homeID)?.backgroundVisual,
+            .init(hasAvailableVisual: false, isVisible: false)
+        )
+
+        // 3. Direct profile visibility edit syncs immediately into session and control-plane snapshot with zero drift.
+        f.store.editDestinationProfile(f.houseID) {
+            $0.background.bookmark = "profile-visual-bookmark"
+            $0.background.visible = false
+        }
+        XCTAssertEqual(f.outputs.backgroundVisualState(workspace: f.homeID), .profileOwned(visible: false))
+        XCTAssertTrue(session.hasAvailableBackgroundVisual)
+        XCTAssertFalse(session.isBackgroundVisualVisible)
+        XCTAssertEqual(
+            plane.workspaceSnapshot(workspace: f.homeID)?.backgroundVisual,
+            .init(hasAvailableVisual: true, isVisible: false)
+        )
+
+        f.store.editDestinationProfile(f.houseID) { $0.background.visible = true }
+        XCTAssertEqual(f.outputs.backgroundVisualState(workspace: f.homeID), .profileOwned(visible: true))
+        XCTAssertTrue(session.isBackgroundVisualVisible)
+        XCTAssertEqual(
+            plane.workspaceSnapshot(workspace: f.homeID)?.backgroundVisual,
+            .init(hasAvailableVisual: true, isVisible: true)
+        )
+
+        // 4. Recovery mode rejection in setAudienceBackgroundVisibility leaves fallback visibility intact.
+        let recoverySuite = "WorkspaceControlPlaneBackgroundRecovery.\(UUID())"
+        let recoveryDefaults = try XCTUnwrap(UserDefaults(suiteName: recoverySuite))
+        defer { recoveryDefaults.removePersistentDomain(forName: recoverySuite) }
+        recoveryDefaults.set(Data("corrupted".utf8), forKey: OutputProfileStore.key)
+        let recoveryStore = OutputProfileStore(defaults: recoveryDefaults)
+        XCTAssertFalse(recoveryStore.isEditable)
+        let recoveryOutputs = OutputCoordinator(
+            profiles: recoveryStore,
+            displays: f.displays,
+            retainsPreparedSessions: true,
+            network: ControlPlaneNetworkStub(),
+            driverFactory: { FakeOutputDriver() }
+        )
+        defer { recoveryOutputs.stopAllOutputs(); recoveryStore.flush() }
+
+        let fallbackURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cp-recovery-fallback-\(UUID().uuidString).jpg")
+        try Data([0xFF]).write(to: fallbackURL)
+        defer { try? FileManager.default.removeItem(at: fallbackURL) }
+
+        let recoverySession = recoveryOutputs.session(workspace: OutputWorkspaceRecord.primaryID)
+        XCTAssertTrue(recoverySession.setBackgroundVisual(fallbackURL))
+        XCTAssertEqual(
+            recoveryOutputs.backgroundVisualState(workspace: OutputWorkspaceRecord.primaryID),
+            .sessionFallback(url: fallbackURL, visible: true)
+        )
+        XCTAssertFalse(recoveryOutputs.setAudienceBackgroundVisibility(false, for: recoverySession))
+        XCTAssertEqual(recoverySession.fallbackBackgroundVisual?.visible, true)
+        XCTAssertTrue(recoverySession.isBackgroundVisualVisible)
+
+        // 5. Missing-on-disk session fallback visual reports both hasAvailableVisual == false and isVisible == false.
+        let recoveryPlane = recoveryOutputs.makeControlPlane()
+        try FileManager.default.removeItem(at: fallbackURL)
+        let missingState = recoveryOutputs.backgroundVisualState(workspace: OutputWorkspaceRecord.primaryID)
+        XCTAssertEqual(missingState, .sessionFallback(url: fallbackURL, visible: true))
+        XCTAssertFalse(missingState.hasAvailableVisual)
+        XCTAssertFalse(missingState.isVisible)
+        XCTAssertFalse(recoverySession.hasAvailableBackgroundVisual)
+        XCTAssertFalse(recoverySession.isBackgroundVisualVisible)
+        XCTAssertEqual(
+            recoveryPlane.workspaceSnapshot(workspace: OutputWorkspaceRecord.primaryID)?.backgroundVisual,
+            .init(hasAvailableVisual: false, isVisible: false)
+        )
+    }
+
+    func testSnapshotStreamEmitsOnDirectProfileBackgroundVisibilityEdit() async throws {
+        let f = try Fixture(); defer { f.tearDown() }
+        let plane = f.outputs.makeControlPlane()
+        _ = f.outputs.session(workspace: f.homeID)
+        f.store.editDestinationProfile(f.houseID) {
+            $0.background.bookmark = "stream-profile-visual"
+            $0.background.visible = true
+        }
+
+        let stream = plane.snapshotStream()
+        var iterator = stream.makeAsyncIterator()
+        let initial = await iterator.next()
+        XCTAssertEqual(
+            initial?.workspaces.first(where: { $0.workspaceID == f.homeID })?.backgroundVisual,
+            .init(hasAvailableVisual: true, isVisible: true)
+        )
+
+        f.store.editDestinationProfile(f.houseID) { $0.background.visible = false }
+        let updated = await iterator.next()
+        XCTAssertEqual(
+            updated?.workspaces.first(where: { $0.workspaceID == f.homeID })?.backgroundVisual,
+            .init(hasAvailableVisual: true, isVisible: false)
+        )
     }
 
     private func drainMainQueue() async {

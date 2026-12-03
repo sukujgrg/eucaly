@@ -45,8 +45,8 @@ struct SlideGridCellView: View {
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityValue(readability.message)
         .background {
-            if !slide.lines.isEmpty {
-                LyricsReadabilityCheck(lines: slide.lines)
+            if case .lyrics(let lines) = slide.content, !lines.isEmpty {
+                LyricsReadabilityCheck(lines: lines)
             }
         }
         .onPreferenceChange(LyricsReadabilityPreferenceKey.self) { report in
@@ -62,9 +62,7 @@ struct SlideGridCellView: View {
         // Multi-source decks already bake the filename into PDF/lyrics labels;
         // keep a fallback for media slides whose title is only the filename.
         guard accessibilityTitleIncludesSource else { return slide.title }
-        if let name = slide.pdfURL?.lastPathComponent
-            ?? slide.imageURL?.lastPathComponent
-            ?? slide.videoURL?.lastPathComponent {
+        if let name = slide.fileURL?.lastPathComponent {
             if slide.title.contains(name) { return slide.title }
             return "\(name), \(slide.title)"
         }
@@ -82,27 +80,29 @@ struct SlideGridCellView: View {
         let lyricsSize = CGSize(width: lyricsWidth, height: max(90, lyricsHeight))
         let pdfHeight = max(90, itemHeight - 24)
         let pdfSize = CGSize(width: thumbWidth, height: pdfHeight)
-        let contentSize: CGSize = {
-            if slide.captureWindowID != nil { return imageSize }
-            if slide.pdfURL != nil { return pdfSize }
-            if slide.imageURL != nil { return imageSize }
-            if slide.videoURL != nil { return imageSize }
-            return lyricsSize
-        }()
+        let contentSize: CGSize = switch slide.content {
+        case .pdf:
+            pdfSize
+        case .image, .video, .capturedWindow:
+            imageSize
+        case .lyrics:
+            lyricsSize
+        }
         Group {
-            if let windowID = slide.captureWindowID {
+            switch slide.content {
+            case .capturedWindow(let windowID):
                 WindowCaptureThumbnailView(windowID: windowID, title: slide.label)
-            } else if let pdfURL = slide.pdfURL, let pageIndex = slide.pdfPageIndex {
+            case .pdf(let pdfURL, let pageIndex):
                 if allowsPDFThumbnailRendering {
                     PDFThumbnailView(url: pdfURL, pageIndex: pageIndex, size: pdfSize)
                 } else {
                     PDFPagePlaceholderView(pageIndex: pageIndex, size: pdfSize)
                 }
-            } else if let imageURL = slide.imageURL {
+            case .image(let imageURL):
                 ImageThumbnailView(url: imageURL, size: imageSize)
-            } else if let videoURL = slide.videoURL {
+            case .video(let videoURL):
                 VideoThumbnailView(url: videoURL, size: imageSize)
-            } else {
+            case .lyrics:
                 LyricsThumbnailView(slide: slide, size: lyricsSize)
             }
         }

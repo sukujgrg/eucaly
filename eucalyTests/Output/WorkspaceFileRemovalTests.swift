@@ -458,8 +458,12 @@ final class WorkspaceFileRemovalTests: XCTestCase {
     }
 
     private func slide(video: URL? = nil, image: URL? = nil, window: CGWindowID? = nil) -> Slide {
-        .init(index: 0, lines: [], label: "Fixture", videoURL: video, pdfURL: nil,
-              pdfPageIndex: nil, imageURL: image, captureWindowID: window)
+        let content: SlideContent
+        if let video { content = .video(video) }
+        else if let image { content = .image(image) }
+        else if let window { content = .capturedWindow(window) }
+        else { content = .lyrics([]) }
+        return Slide(index: 0, content: content, label: "Fixture")
     }
 
     @MainActor private final class Fixture {

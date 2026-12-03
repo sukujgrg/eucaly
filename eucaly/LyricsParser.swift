@@ -209,16 +209,7 @@ nonisolated enum LyricsParser {
         guard !slideLines.isEmpty else { return nil }
         slideLines = normalizeLineOrdering(slideLines)
 
-        return Slide(
-            index: index,
-            lines: slideLines,
-            label: slideLabel,
-            videoURL: nil,
-            pdfURL: nil,
-            pdfPageIndex: nil,
-            imageURL: nil,
-            captureWindowID: nil
-        )
+        return Slide(index: index, content: .lyrics(slideLines), label: slideLabel)
     }
 
     private struct InlineSectionMarker {

@@ -59,8 +59,8 @@ nonisolated enum PresentationSegment: Equatable, Sendable {
             var seen = Set<URL>()
             var ordered: [URL] = []
             for slide in slides {
-                let candidates = [slide.videoURL, slide.pdfURL, slide.imageURL].compactMap { $0?.standardizedFileURL }
-                for url in candidates where seen.insert(url).inserted {
+                guard let url = slide.fileURL?.standardizedFileURL else { continue }
+                if seen.insert(url).inserted {
                     ordered.append(url)
                 }
             }
@@ -169,9 +169,7 @@ nonisolated struct PresentationDocument: Equatable, Sendable {
         }
         for segment in segments {
             guard case .slides(let slides) = segment else { return nil }
-            if slides.contains(where: {
-                $0.imageURL != nil || $0.videoURL != nil || $0.pdfURL != nil || $0.captureWindowID != nil
-            }) {
+            if slides.contains(where: { $0.mediaKind != .lyrics }) {
                 return nil
             }
         }
@@ -253,8 +251,8 @@ nonisolated struct PresentationDocument: Equatable, Sendable {
                 if !matches(source.url) { next.append(segment) }
             case .slides(let slides):
                 let kept = slides.filter { slide in
-                    let urls = [slide.videoURL, slide.pdfURL, slide.imageURL].compactMap { $0 }
-                    return urls.isEmpty || !urls.contains(where: matches)
+                    guard let url = slide.fileURL else { return true }
+                    return !matches(url)
                 }
                 if !kept.isEmpty { next.append(.slides(kept)) }
             }

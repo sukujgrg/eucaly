@@ -249,9 +249,9 @@ final class MediaFileRemovalSafetyTests: XCTestCase {
         let reservation = try reserve(target, outputs: outputs, requester: session.outputSourceID)
         defer { outputs.finishFileRemoval(reservation, removed: false) }
         let replacements = [
-            Slide(index: 0, lines: [], label: "Image", videoURL: nil, pdfURL: nil, pdfPageIndex: nil, imageURL: target),
-            Slide(index: 0, lines: [], label: "Video", videoURL: target, pdfURL: nil, pdfPageIndex: nil, imageURL: nil),
-            Slide(index: 0, lines: [], label: "PDF", videoURL: nil, pdfURL: target, pdfPageIndex: 0, imageURL: nil)
+            Slide(index: 0, content: .image(target), label: "Image"),
+            Slide(index: 0, content: .video(target), label: "Video"),
+            Slide(index: 0, content: .pdf(url: target, pageIndex: 0), label: "PDF")
         ]
         for replacement in replacements {
             XCTAssertFalse(session.setSlides([replacement]))
@@ -312,7 +312,7 @@ final class MediaFileRemovalSafetyTests: XCTestCase {
         FileManager.default.temporaryDirectory.appendingPathComponent("eucaly-media-removal-\(UUID())").appendingPathComponent(name)
     }
     private func video(_ url: URL) -> Slide {
-        .init(index: 0, lines: [], label: "Video", videoURL: url, pdfURL: nil, pdfPageIndex: nil, imageURL: nil)
+        Slide(index: 0, content: .video(url), label: "Video")
     }
 }
 
