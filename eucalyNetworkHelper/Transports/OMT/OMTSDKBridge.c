@@ -52,6 +52,7 @@ eucaly_omt *eucaly_omt_open(const char *path, const char *codec_path, char *erro
         if (error && error_size > 0) {
             snprintf(error, error_size, "The bundled OMT runtime could not load: %s", detail ? detail : "missing dependency");
         }
+        if (omt->codec_library) dlclose(omt->codec_library);
         free(omt); return NULL;
     }
 #define LOAD(field, name) do { \
@@ -86,7 +87,7 @@ eucaly_omt *eucaly_omt_open(const char *path, const char *codec_path, char *erro
 }
 
 bool eucaly_omt_create_sender(eucaly_omt *omt, const char *name) {
-    if (!omt || !name || !omt->send_create || !omt->send_information || !omt->send_address || omt->sender) return false;
+    if (!omt || !name || !omt->send_create || !omt->send_information || !omt->send_destroy || !omt->send_address || omt->sender) return false;
 #if DEBUG
     if (omt->receiver) return false;
 #endif
@@ -98,7 +99,13 @@ bool eucaly_omt_create_sender(eucaly_omt *omt, const char *name) {
     snprintf(information.Version, sizeof(information.Version), "%s", "OMT 1.0.0.19");
     omt->send_information(omt->sender, &information);
     int size = omt->send_address(omt->sender, omt->source, (int)sizeof(omt->source));
-    return size > 1 && size <= (int)sizeof(omt->source) && memchr(omt->source, 0, sizeof(omt->source));
+    if (!(size > 1 && size <= (int)sizeof(omt->source) && memchr(omt->source, 0, sizeof(omt->source)))) {
+        omt->send_destroy(omt->sender);
+        omt->sender = NULL;
+        omt->source[0] = '\0';
+        return false;
+    }
+    return true;
 }
 const char *eucaly_omt_source_name(eucaly_omt *omt) {
     if (!omt || !omt->sender || !omt->source[0]) return NULL;

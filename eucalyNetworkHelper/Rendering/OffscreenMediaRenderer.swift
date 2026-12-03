@@ -162,26 +162,35 @@ final class OffscreenMediaRenderer: @unchecked Sendable {
         guard request.isValid else { throw NetworkHelperWire.Failure.unavailable }
         let format: NetworkVideoPixelFormat = request.hasOpaqueCanvas(foreground: foreground, background: background) ? .uyvy : .uyva
         let frame = try acquireOutputFrame(format: format)
-        guard let command = queue.makeCommandBuffer(),
-              let encoder = command.makeComputeCommandEncoder() else { throw NetworkHelperWire.Failure.unavailable }
-        let fg = try texture(foreground, input: request.foregroundInput), bg = try texture(background, input: request.backgroundInput)
+        let fg = try texture(foreground, input: request.foregroundInput)
+        let bg = try texture(background, input: request.backgroundInput)
+        let fgPlane1 = try texture(foreground, input: request.foregroundInput, plane: 1)
+        let bgPlane1 = try texture(background, input: request.backgroundInput, plane: 1)
+        let outputSurfaceTexture: MTLTexture?
+        if case .surface(let surface) = frame.storage {
+            outputSurfaceTexture = try texture(surface, usage: .shaderWrite)
+        } else {
+            outputSurfaceTexture = nil
+        }
         let uniforms: [Float] = [Float(request.colour.red), Float(request.colour.green), Float(request.colour.blue), Float(request.colour.alpha),
             request.foregroundFill ? 1 : 0, request.backgroundFill ? 1 : 0, Float(request.dimming), request.foreground ? 1 : 0,
             request.background ? 1 : 0, request.text != nil ? 1 : 0, 0, 0]
             + (request.foregroundGeometry ?? NetworkMediaGeometry(width: Double(fg.width), height: Double(fg.height))).uniforms
             + (request.backgroundGeometry ?? NetworkMediaGeometry(width: Double(bg.width), height: Double(bg.height))).uniforms
             + request.foregroundInput.uniforms + request.backgroundInput.uniforms
+        guard let command = queue.makeCommandBuffer(),
+              let encoder = command.makeComputeCommandEncoder() else { throw NetworkHelperWire.Failure.unavailable }
         encoder.setComputePipelineState(pipeline)
         encoder.setTexture(fg, index: 0); encoder.setTexture(bg, index: 1)
-        encoder.setTexture(try texture(foreground, input: request.foregroundInput, plane: 1), index: 3)
-        encoder.setTexture(try texture(background, input: request.backgroundInput, plane: 1), index: 4)
+        encoder.setTexture(fgPlane1, index: 3)
+        encoder.setTexture(bgPlane1, index: 4)
         switch frame.storage {
         case .packedBuffer(let buffer, let packedFormat):
             encoder.setBuffer(buffer, offset: 0, index: 1)
             var alpha: UInt32 = packedFormat == .uyva ? 1 : 0
             encoder.setBytes(&alpha, length: MemoryLayout<UInt32>.size, index: 2)
-        case .surface(let surface):
-            encoder.setTexture(try texture(surface, usage: .shaderWrite), index: 2)
+        case .surface:
+            encoder.setTexture(outputSurfaceTexture, index: 2)
         }
         uniforms.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 0) }
         encoder.dispatchThreads(.init(width: outputMode.isPacked ? 960 : 1920, height: 1080, depth: 1), threadsPerThreadgroup: .init(width: 16, height: 16, depth: 1))

@@ -392,6 +392,49 @@ final class NetworkHelperTests: XCTestCase {
         }
     }
 
+    func testHelperExitsCleanlyWithFailureWhenInitialHelloCannotBeSent() async throws {
+        let generation = UUID()
+        let fullParentPort = eucaly_mach_port_create()
+        XCTAssertNotEqual(fullParentPort, mach_port_t(MACH_PORT_NULL))
+        defer { eucaly_mach_receive_destroy(fullParentPort) }
+
+        // Fill the 4-message kernel bound with no reader so the helper's
+        // inherited send right is valid (passing bootstrap), while .hello times out.
+        for _ in 0..<4 {
+            XCTAssertTrue(NetworkMachMailbox.send(.init(kind: .ping, generation: generation), to: fullParentPort))
+        }
+
+        let exited = expectation(description: "helper exits after failed .hello send")
+        let process = Process(), input = Pipe()
+        process.executableURL = NetworkHelperSupervisor.bundledExecutable
+        process.standardInput = input
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        process.terminationHandler = { _ in exited.fulfill() }
+        defer {
+            if process.isRunning {
+                _ = Darwin.kill(process.processIdentifier, SIGKILL)
+                process.waitUntilExit()
+            }
+        }
+
+        let bootstrapData = try withInheritedMachPort(fullParentPort) { slot in
+            let encoded = try NetworkHelperWire.encode(NetworkHelperBootstrap(
+                portIndex: slot, generation: generation,
+                version: NetworkHelperWire.version, build: NetworkHelperWire.build,
+                parentPID: getpid(), configuration: .init(purpose: .renderOnly)))
+            try process.run()
+            return encoded
+        }
+        try input.fileHandleForWriting.write(contentsOf: bootstrapData)
+        try input.fileHandleForWriting.close()
+
+        await fulfillment(of: [exited], timeout: 5)
+        XCTAssertEqual(process.terminationReason, .exit)
+        XCTAssertEqual(process.terminationStatus, 70,
+            "Failed .hello send in NetworkHelperService.start must unwind cleanly and exit with status 70")
+    }
+
     func testHelperRejectsRenderArrivingDuringAsyncPreparation() async throws {
         let generation = UUID()
         let raw = try launchRawHelper(
