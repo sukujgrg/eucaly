@@ -96,6 +96,42 @@ final class NetworkMediaClockTests: XCTestCase {
         XCTAssertEqual(log.lastPicture?.request.colour.green, 1)
     }
 
+    func testDeliverCallbackReenteringUpdateAndStopSynchronouslyDoesNotDeadlock() async throws {
+        let holder = ReentrantClockHolder()
+        let generation = UUID()
+        let finished = expectation(description: "Reentrant deliver callbacks completed without deadlocking")
+        let clock = NetworkMediaFrameClock(
+            read: { _ in (nil, nil) },
+            deliver: { submission in
+                if submission.request.colour.red == 1 {
+                    holder.record("red")
+                    _ = holder.clock?.acceptsFailure(version: 1)
+                    holder.clock?.update(.init(request: .init(generation: generation, revision: 2, colour: .init(blue: 1))))
+                } else if submission.request.colour.blue == 1 {
+                    holder.record("blue")
+                    holder.clock?.stop()
+                    finished.fulfill()
+                } else {
+                    holder.record("unexpected")
+                }
+            },
+            failure: { _, _, reason in
+                XCTFail("Unexpected failure: \(reason)")
+            }
+        )
+        holder.clock = clock
+        defer { clock.stop() }
+
+        clock.update(.init(request: .init(generation: generation, revision: 1, colour: .init(red: 1))))
+        await fulfillment(of: [finished], timeout: 2)
+        XCTAssertEqual(holder.delivered, ["red", "blue"])
+
+        clock.update(.init(request: .init(generation: generation, revision: 3, colour: .init(green: 1))))
+        clock.forceNextFrame()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(holder.delivered, ["red", "blue"])
+    }
+
     private func until(_ check: () -> Bool) async throws {
         let deadline = ProcessInfo.processInfo.systemUptime + 2
         while !check(), ProcessInfo.processInfo.systemUptime < deadline { try await Task.sleep(for: .milliseconds(10)) }
@@ -115,4 +151,16 @@ nonisolated private final class MediaClockLog: @unchecked Sendable {
     func failed(_ clock: NetworkMediaFrameClock, _ version: UInt64, _ reason: String) {
         lock.withLock { self.version = version; failures += 1 }
     }
+}
+
+nonisolated private final class ReentrantClockHolder: @unchecked Sendable {
+    private let lock = NSLock()
+    private weak var storedClock: NetworkMediaFrameClock?
+    private var events: [String] = []
+    var clock: NetworkMediaFrameClock? {
+        get { lock.withLock { storedClock } }
+        set { lock.withLock { storedClock = newValue } }
+    }
+    var delivered: [String] { lock.withLock { events } }
+    func record(_ event: String) { lock.withLock { events.append(event) } }
 }
