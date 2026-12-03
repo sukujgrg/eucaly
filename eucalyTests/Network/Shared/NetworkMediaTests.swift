@@ -180,7 +180,7 @@ final class NetworkMediaTests: XCTestCase {
         var profile = outputs.profiles.audience
         profile.background.colour = .chromaGreen
         profile.background.visible = false
-        broker.update(.init(source: nil, kind: .pdf, current: .empty, next: nil, visible: true, revision: 1, localMedia: slide), profile: profile, runtime: outputs.media)
+        broker.update(.init(source: nil, current: .empty, next: nil, visible: true, revision: 1, localMedia: slide), profile: profile, runtime: outputs.media)
         try await until { state.surface.map { self.pixel($0, 960, 540)[2] == 255 } == true || state.failure != nil }
         XCTAssertNil(state.failure)
         XCTAssertEqual(pixel(try XCTUnwrap(state.surface), 960, 10), [0, 0, 0, 0], "PDF fit must ignore video crop and hide the configured green background")
