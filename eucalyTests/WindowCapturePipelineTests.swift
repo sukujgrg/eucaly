@@ -342,6 +342,161 @@ final class WindowCapturePipelineTests: XCTestCase {
     }
 
     @MainActor
+    func testStartCaptureFailureWithPendingUnusedSelectionReleaseDrainsWindowsAndDeactivatesPicker() async throws {
+        let picker = PipelineTestPickerDriver()
+        let startEntered = expectation(description: "startCapture entered stream startup")
+        let fakeStream = FakeWindowCaptureStream(suspendStart: true, onStartEntered: { startEntered.fulfill() })
+        let windowID: CGWindowID = 965
+        let sampleWindow = ScreenCaptureManager.CapturedWindow(
+            id: windowID,
+            windowID: windowID,
+            title: "Pending Release Failing Window",
+            appName: "TestApp",
+            appBundleIdentifier: nil,
+            frame: CGRect(x: 0, y: 0, width: 640, height: 360)
+        )
+        let manager = ScreenCaptureManager(
+            pickerDriver: picker,
+            resolvePickedWindows: { _ in [sampleWindow] },
+            streamFactory: { _, _, _ in fakeStream }
+        )
+        let picked = expectation(description: "Window picked")
+        picker.didRemove = { picked.fulfill() }
+        XCTAssertTrue(manager.presentWindowPicker(workspaceID: UUID()))
+        try XCTUnwrap(picker.observer).contentSharingPicker(.shared, didUpdateWith: SCContentFilter(), for: nil)
+        await fulfillment(of: [picked], timeout: 2)
+        XCTAssertTrue(manager.hasPickedWindow(windowID))
+        XCTAssertTrue(manager.hasAvailabilityMonitorForTests)
+
+        let ownerTask = Task {
+            try await manager.startCapture(windowID: windowID, ownerID: UUID(), outputHandler: RateAwareCaptureOutput())
+        }
+        await fulfillment(of: [startEntered], timeout: 2)
+
+        // Queue a pending unused-window release while the consumer is still attached to the starting stream.
+        manager.releaseUnusedWindowSelection(isRetained: { _ in false })
+        XCTAssertTrue(manager.hasPickedWindow(windowID), "Pending release must wait while the starting stream holds a consumer.")
+
+        let deactivationsBefore = picker.deactivations
+        fakeStream.resumeStart(error: NSError(domain: "WindowCapturePipelineTests", code: 15))
+
+        do {
+            _ = try await ownerTask.value
+            XCTFail("Expected startCapture to propagate stream startup failure.")
+        } catch {
+            // Expected failure
+        }
+
+        XCTAssertFalse(manager.hasPickedWindow(windowID), "Failed startCapture must drain pending unused-window release.")
+        XCTAssertTrue(manager.windows.isEmpty)
+        XCTAssertEqual(manager.activeConsumerCountForTests(windowID: windowID), 0)
+        XCTAssertFalse(manager.hasAvailabilityMonitorForTests, "Draining pending release on failed start must stop availability monitor.")
+        XCTAssertGreaterThanOrEqual(
+            picker.deactivations,
+            deactivationsBefore + 1,
+            "Draining pending release on failed start must deactivate the idle picker."
+        )
+    }
+
+    @MainActor
+    func testStopAllCapturesWithPendingUnusedSelectionReleaseDrainsWindowsAndDeactivatesPicker() async throws {
+        let picker = PipelineTestPickerDriver()
+        let fakeStream = FakeWindowCaptureStream()
+        let windowID: CGWindowID = 966
+        let sampleWindow = ScreenCaptureManager.CapturedWindow(
+            id: windowID,
+            windowID: windowID,
+            title: "StopAll Pending Release Window",
+            appName: "TestApp",
+            appBundleIdentifier: nil,
+            frame: CGRect(x: 0, y: 0, width: 640, height: 360)
+        )
+        let manager = ScreenCaptureManager(
+            pickerDriver: picker,
+            resolvePickedWindows: { _ in [sampleWindow] },
+            streamFactory: { _, _, _ in fakeStream }
+        )
+        let picked = expectation(description: "Window picked")
+        picker.didRemove = { picked.fulfill() }
+        XCTAssertTrue(manager.presentWindowPicker(workspaceID: UUID()))
+        try XCTUnwrap(picker.observer).contentSharingPicker(.shared, didUpdateWith: SCContentFilter(), for: nil)
+        await fulfillment(of: [picked], timeout: 2)
+
+        _ = try await manager.startCapture(windowID: windowID, ownerID: UUID(), outputHandler: RateAwareCaptureOutput())
+        manager.releaseUnusedWindowSelection(isRetained: { _ in false })
+        XCTAssertTrue(manager.hasPickedWindow(windowID), "Pending release must wait while an active stream consumer exists.")
+
+        let deactivationsBefore = picker.deactivations
+        await manager.stopAllCaptures()
+
+        XCTAssertFalse(manager.hasPickedWindow(windowID), "stopAllCaptures must drain pending unused-window releases.")
+        XCTAssertTrue(manager.windows.isEmpty)
+        XCTAssertFalse(manager.hasAvailabilityMonitorForTests)
+        XCTAssertGreaterThanOrEqual(picker.deactivations, deactivationsBefore + 1)
+    }
+
+    @MainActor
+    func testCaptureSlideControllerSupersededFailureDoesNotClearNewerActiveCaptureFrame() async throws {
+        let firstStartEntered = expectation(description: "First capture start entered")
+        let secondStartEntered = expectation(description: "Replacement capture start entered")
+        var firstContinuation: CheckedContinuation<Void, Error>?
+        var clearCount = 0
+
+        let backend = WindowCaptureSlideBackend(
+            startCapture: { windowID, _, _ in
+                if windowID == 711 {
+                    try await withCheckedThrowingContinuation { continuation in
+                        firstContinuation = continuation
+                        firstStartEntered.fulfill()
+                    }
+                } else {
+                    secondStartEntered.fulfill()
+                }
+            },
+            stopCapture: { _, _ in }
+        )
+        let controller = WindowCaptureSlideController(
+            outputHandler: RateAwareCaptureOutput(),
+            backend: backend,
+            onClearFrame: { clearCount += 1 }
+        )
+
+        let firstTask = Task {
+            await controller.runCaptureTask(for: 711)
+        }
+        await fulfillment(of: [firstStartEntered], timeout: 2)
+
+        let secondTask = Task {
+            await controller.runCaptureTask(for: 712)
+        }
+        await fulfillment(of: [secondStartEntered], timeout: 2)
+        while case .starting = controller.captureState {
+            await Task.yield()
+        }
+        guard case .active(windowID: 712, let activeOwnerID) = controller.captureState else {
+            secondTask.cancel()
+            firstContinuation?.resume(throwing: CancellationError())
+            await firstTask.value
+            await secondTask.value
+            return XCTFail("Expected replacement capture to be active.")
+        }
+
+        let clearsBeforeSupersededFailure = clearCount
+        firstContinuation?.resume(throwing: ScreenCaptureError.windowNotFound)
+        await firstTask.value
+
+        XCTAssertEqual(
+            clearCount,
+            clearsBeforeSupersededFailure,
+            "A superseded failed startCapture must not invoke onClearFrame() for the newer active capture."
+        )
+        XCTAssertEqual(controller.captureState, .active(windowID: 712, ownerID: activeOwnerID))
+
+        secondTask.cancel()
+        await secondTask.value
+    }
+
+    @MainActor
     func testStopCaptureRunsIdleTeardownIncludingPickerDeactivation() async throws {
         let picker = PipelineTestPickerDriver()
         let fakeStream = FakeWindowCaptureStream()
