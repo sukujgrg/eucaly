@@ -113,14 +113,14 @@ final class NetworkOutputRouter: ObservableObject, NetworkOutputDriving {
          senderFactory: @escaping @MainActor (@escaping @Sendable (NetworkHelperSupervisor.Event) -> Void) -> any NetworkSenderDriving = { NetworkHelperSupervisor(event: $0) }) {
         self.sleep = sleep; self.senderFactory = senderFactory
     }
-    var activeIDs: Set<UUID> { Set(entries.keys.filter { states[$0]?.active == true && entries[$0]?.phase.isRetiring == false }) }
+    var activeIDs: Set<UUID> { Set(entries.compactMap { $0.value.phase.isRetiring ? nil : $0.key }) }
     func state(_ id: UUID) -> NetworkOutputState { states[id] ?? .stopped }
     func performanceNotice(_ id: UUID) -> String? { state(id).active ? statistics[id]?.performanceNotice : nil }
     func start(_ destination: OutputDestinationConfiguration) -> Bool {
         guard !shuttingDown, destination.enabled, let settings = destination.networkSettings,
               let technology = destination.networkTechnology, settings.isValid else { return false }
         if let entry = entries[destination.id] {
-            return !entry.phase.isRetiring && state(destination.id).active && entry.technology == technology
+            return !entry.phase.isRetiring && entry.technology == technology
                 && !settings.requiresRestart(comparedTo: entry.settings)
         }
         let id = destination.id
@@ -238,6 +238,7 @@ final class NetworkOutputRouter: ObservableObject, NetworkOutputDriving {
         entry.media?.stop(); entry.media = nil
         entry.supervisor.stop()
         entry.audio.stop()
+        statistics[id] = nil
         transition(entry, for: id, to: .retiring(failureReason: failureReason))
     }
     private func transition(_ entry: Entry, for id: UUID, to phase: EntryPhase) {
@@ -252,7 +253,15 @@ final class NetworkOutputRouter: ObservableObject, NetworkOutputDriving {
     }
     deinit {
         let entries = entries
-        for entry in entries.values { entry.supervisor.stop() }
-        DispatchQueue.main.async { for entry in entries.values { entry.media?.stop() } }
+        for entry in entries.values {
+            entry.route.invalidate()
+            entry.supervisor.stop()
+        }
+        DispatchQueue.main.async {
+            for entry in entries.values {
+                entry.media?.stop()
+                entry.audio.stop()
+            }
+        }
     }
 }
