@@ -141,7 +141,7 @@ final class WorkspaceAudioMonitoringTests: XCTestCase {
         f.home.setBackgroundAudio(url: musicURL(), autoplay: true)
         let music = try XCTUnwrap(f.home.programBackgroundAudioPlayer)
         XCTAssertEqual(music.volume, 0, "A configured native output is not an audible destination until it opens")
-        f.home.showSlides()
+        _ = f.outputs.makeControlPlane().execute(.show(workspaceID: f.home.outputSourceID))
         XCTAssertTrue(f.outputs.isOpen(native))
         XCTAssertEqual(music.volume, 0.2)
         f.outputs.closeOutput(native)
@@ -299,7 +299,7 @@ final class WorkspaceAudioMonitoringTests: XCTestCase {
         func showVideos() {
             for (name, session) in [("home", home), ("online", peer)] {
                 session.setSlides([Slide(index: 0, content: .video(URL(fileURLWithPath: "/tmp/workspace-audio-monitoring-\(name).mov")), label: name)])
-                session.showSlides()
+                _ = session.outputCoordinator.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
             }
         }
     }

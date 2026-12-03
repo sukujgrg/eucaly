@@ -31,7 +31,7 @@ final class NDILocalAudioMonitoringTests: XCTestCase {
         home.setBackgroundAudio(url: tone, autoplay: true)
         let music = try XCTUnwrap(home.programBackgroundAudioPlayer)
         XCTAssertEqual(music.volume, 0, "The sender must be locally silent before starting NDI")
-        home.showSlides()
+        _ = outputs.makeControlPlane().execute(.show(workspaceID: home.outputSourceID))
         var probe: MonitoringAudioProbe?
         func cleanup() async {
             await probe?.stop()

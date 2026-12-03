@@ -21,7 +21,7 @@ final class WorkspaceNavigationTests: XCTestCase {
         let flow = f.outputs.program(f.a).flow
         flow.setCurrentSlides(current, in: a.session, lyricsSourceURL: currentURL)
         flow.setPreviewSlides([Slide(index: 0, content: .image(previewURL), label: "Private Preview")])
-        flow.previewSource = .file(previewURL)
+        flow.setPreviewSource(.file(previewURL))
         XCTAssertTrue(window.makeFirstResponder(aEditor.field))
         let originalEditor = try XCTUnwrap(aEditor.field.currentEditor())
         originalEditor.string = "Unsaved draft for the first workspace"
@@ -147,7 +147,7 @@ final class WorkspaceNavigationTests: XCTestCase {
                 session.videoPaused = true
                 session.videoLoop = true
                 session.setSlides([Slide(index: 0, content: .video(video), label: "Real video")])
-                session.showSlides()
+                _ = f.outputs.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
             }
             let aPlayer = try XCTUnwrap(f.outputs.preparedMedia(workspace: f.a)?.program)
             let bPlayer = try XCTUnwrap(f.outputs.preparedMedia(workspace: f.b)?.program)

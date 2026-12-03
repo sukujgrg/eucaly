@@ -79,7 +79,7 @@ final class OutputLifecycleTests: XCTestCase {
         profiles.selectProfile(OutputProfile.confidenceID, for: id)
         await drainMainQueue()
         let session = PresentationSession(projectionDisplays: displays, outputCoordinator: coordinator)
-        session.setSlides(LyricsParser.parseDocument("Verse\nLive program").slides); session.showSlides()
+        session.setSlides(LyricsParser.parseDocument("Verse\nLive program").slides); _ = coordinator.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         profiles.selectProfile(OutputProfile.audienceID, for: id)
         XCTAssertTrue(coordinator.isOpen(id), "A live program is independent of automatic standby.")
         XCTAssertTrue(session.isPresenting)
@@ -150,7 +150,7 @@ final class OutputLifecycleTests: XCTestCase {
         })
         let session = PresentationSession(projectionDisplays: displays, outputCoordinator: coordinator)
         let slides = LyricsParser.parseDocument("Verse\nCurrent retained").slides
-        session.setSlides(slides); session.showSlides()
+        session.setSlides(slides); _ = coordinator.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         XCTAssertEqual(coordinator.readiness.values.filter { $0 == .ready }.count, 2)
         XCTAssertEqual(begins, 1)
         let secondaryID = profiles.document.destinations[1].id
@@ -158,7 +158,7 @@ final class OutputLifecycleTests: XCTestCase {
         XCTAssertTrue(coordinator.isRunning); XCTAssertEqual(ends, 0)
         XCTAssertEqual(session.currentSlideID, slides[0].id)
         session.hideSlides(); XCTAssertEqual(ends, 0)
-        session.showSlides(); XCTAssertEqual(drivers.count, 3)
+        _ = coordinator.makeControlPlane().execute(.show(workspaceID: session.outputSourceID)); XCTAssertEqual(drivers.count, 3)
         // A late close cannot close the new generation.
         coordinator.destinationClosed(secondaryID, generation: drivers[1].generation)
         XCTAssertEqual(coordinator.readiness[secondaryID], .ready)
@@ -184,7 +184,7 @@ final class OutputLifecycleTests: XCTestCase {
         monitors.removeFirst(); displays.refresh()
         XCTAssertNil(displays.target); XCTAssertNil(profiles.document.destinations[0].monitor)
         let session = PresentationSession(projectionDisplays: displays, outputCoordinator: outputs)
-        session.setSlides(LyricsParser.parseDocument("Verse\nNo monitor").slides); session.showSlides()
+        session.setSlides(LyricsParser.parseDocument("Verse\nNo monitor").slides); _ = outputs.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         XCTAssertNotNil(session.projectionDisplayIssue); XCTAssertNil(outputs.ownership.source)
         XCTAssertFalse(outputs.isRunning)
     }
@@ -227,7 +227,7 @@ final class OutputLifecycleTests: XCTestCase {
     }
     func testDestinationCloseCancelsQueuedNavigationWithoutReopeningTheWindow() async throws {
         let hub = LocalOutputHarness(); defer { hub.stop() }
-        hub.load("Verse\nFirst\n\nChorus\nSecond"); hub.session.showSlides()
+        hub.load("Verse\nFirst\n\nChorus\nSecond"); _ = hub.outputs.makeControlPlane().execute(.show(workspaceID: hub.session.outputSourceID))
         let current = hub.session.currentSlideID
         hub.session.moveSelection(1)
         hub.outputs.destinationClosed(hub.nativeRow, generation: hub.driver.generation)

@@ -38,17 +38,18 @@ final class ProjectionSleepPreventionTests: XCTestCase {
         session.setBackgroundVisual(URL(fileURLWithPath: "/tmp/eucaly-test-background.png"))
         displays.identify(fake.target)
         XCTAssertTrue(recorder.begun.isEmpty)
-        session.showSlides() // No selected monitor.
-        session.toggleBackgroundVisualVisibility()
+        let plane = session.outputCoordinator.makeControlPlane()
+        _ = plane.execute(.show(workspaceID: session.outputSourceID)) // No selected monitor.
+        _ = plane.execute(.toggleBackgroundVisual(workspaceID: session.outputSourceID))
         XCTAssertFalse(session.isPresenting)
         XCTAssertTrue(displays.select(fake.target))
-        session.showSlides() // Synthetic identity has no matching NSScreen.
+        _ = plane.execute(.show(workspaceID: session.outputSourceID)) // Synthetic identity has no matching NSScreen.
         XCTAssertFalse(session.isPresenting)
         let owner = UUID()
         displays.lock(fake.target, owner: owner)
-        session.showSlides() // Another session owns the output.
+        _ = plane.execute(.show(workspaceID: session.outputSourceID)) // Another session owns the output.
         displays.unlock(owner: owner)
-        session.stopPresentation()
+        _ = plane.execute(.stop(workspaceID: session.outputSourceID))
         XCTAssertTrue(recorder.begun.isEmpty)
         XCTAssertTrue(recorder.ended.isEmpty)
     }
@@ -56,22 +57,23 @@ final class ProjectionSleepPreventionTests: XCTestCase {
     func testHiddenSlidesClearAndLayerChangesRetainActivityUntilStop() throws {
         let recorder = ActivityRecorder()
         let (session, _, _) = try makeLiveSession(recorder.makeProtection())
-        defer { session.stopPresentation() }
+        let plane = session.outputCoordinator.makeControlPlane()
+        defer { _ = plane.execute(.stop(workspaceID: session.outputSourceID)) }
         session.setSlides(LyricsParser.parseDocument("Verse\nKeep presenting").slides)
-        session.showSlides()
+        _ = plane.execute(.show(workspaceID: session.outputSourceID))
         XCTAssertTrue(session.isPresenting)
         XCTAssertEqual(recorder.begun.count, 1)
         session.hideSlides()
         session.clearSlides()
         session.setBackgroundVisual(nil)
         session.clearBackgroundAudio()
-        session.showSlides()
+        _ = session.outputCoordinator.presentLocal(session)
         XCTAssertEqual(recorder.begun.count, 1)
         XCTAssertTrue(recorder.ended.isEmpty, "An open output must remain awake even when blank.")
-        session.stopPresentation()
-        session.stopPresentation()
+        _ = plane.execute(.stop(workspaceID: session.outputSourceID))
+        _ = plane.execute(.stop(workspaceID: session.outputSourceID))
         XCTAssertEqual(recorder.ended.count, 1)
-        session.showSlides()
+        _ = session.outputCoordinator.presentLocal(session)
         XCTAssertEqual(recorder.begun.count, 2)
         let windowID = try XCTUnwrap(session.outputCoordinator.audienceIdentity.0)
         let projection = try XCTUnwrap(NSApp.windows.first { $0.windowNumber == Int(windowID) } as? PresentationWindow)
@@ -86,17 +88,18 @@ final class ProjectionSleepPreventionTests: XCTestCase {
     func testBackgroundOnlyOutputRetainsActivityWhenHiddenAndReleasesOnNativeClose() throws {
         let recorder = ActivityRecorder()
         let (session, _, _) = try makeLiveSession(recorder.makeProtection())
-        defer { session.stopPresentation() }
+        let plane = session.outputCoordinator.makeControlPlane()
+        defer { _ = plane.execute(.stop(workspaceID: session.outputSourceID)) }
         let image = try temporaryBackgroundImage()
         defer { try? FileManager.default.removeItem(at: image) }
         session.setBackgroundVisual(image)
-        session.toggleBackgroundVisualVisibility()
+        _ = plane.execute(.toggleBackgroundVisual(workspaceID: session.outputSourceID))
         XCTAssertTrue(session.outputCoordinator.isRunning)
         XCTAssertFalse(session.isPresenting)
         XCTAssertFalse(session.outputCoordinator.snapshot.visible)
         XCTAssertNil(session.outputCoordinator.ownership.source)
         XCTAssertEqual(recorder.begun.count, 1)
-        session.toggleBackgroundVisualVisibility()
+        _ = plane.execute(.toggleBackgroundVisual(workspaceID: session.outputSourceID))
         XCTAssertFalse(session.isBackgroundVisualVisible)
         XCTAssertTrue(recorder.ended.isEmpty)
         let windowID = try XCTUnwrap(session.outputCoordinator.audienceIdentity.0)
@@ -110,13 +113,14 @@ final class ProjectionSleepPreventionTests: XCTestCase {
     func testDisconnectMirroringAndAmbiguousIdentityReleaseActivityWithoutAutomaticRestart() throws {
         let recorder = ActivityRecorder()
         let (session, inventory, actual) = try makeLiveSession(recorder.makeProtection())
-        defer { session.stopPresentation() }
+        let plane = session.outputCoordinator.makeControlPlane()
+        defer { _ = plane.execute(.stop(workspaceID: session.outputSourceID)) }
         var mirrored = actual
         mirrored.isMirrored = true
         let duplicate = ProjectionMonitor(id: actual.id &+ 100, identity: actual.identity,
                                           name: actual.name, frame: actual.frame)
         for unavailable in [[], [mirrored], [actual, duplicate]] {
-            session.showSlides()
+            _ = session.outputCoordinator.presentLocal(session)
             XCTAssertTrue(session.isPresenting)
             inventory.displays = unavailable
             session.projectionDisplays.refresh()
@@ -137,17 +141,18 @@ final class ProjectionSleepPreventionTests: XCTestCase {
 
     func testNativeSystemAndDisplaySleepAssertionsFollowTheProjectionWindow() throws {
         let (session, _, _) = try makeLiveSession(ProjectionSleepPrevention())
-        defer { session.stopPresentation() }
+        let plane = session.outputCoordinator.makeControlPlane()
+        defer { _ = plane.execute(.stop(workspaceID: session.outputSourceID)) }
         let assertionsBefore = try currentPowerAssertions()
         XCTAssertFalse(assertionsBefore.contains { $0.contains("Presenting eucaly output") })
-        session.showSlides()
+        _ = session.outputCoordinator.presentLocal(session)
         session.hideSlides()
         let assertionsWhileHidden = try currentPowerAssertions()
         for kind in ["PreventUserIdleSystemSleep", "PreventUserIdleDisplaySleep"] {
             XCTAssertTrue(assertionsWhileHidden.contains { $0.contains(kind) && $0.contains("Presenting eucaly output") },
                           "An open projection must hold the native \(kind) assertion.")
         }
-        session.stopPresentation()
+        _ = plane.execute(.stop(workspaceID: session.outputSourceID))
         XCTAssertFalse(try currentPowerAssertions().contains { $0.contains("Presenting eucaly output") })
     }
 

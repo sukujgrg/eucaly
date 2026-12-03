@@ -74,18 +74,14 @@ final class OutputWorkspaceProgram {
     init(id: UUID, media: OutputMediaRuntime? = nil) { self.id = id; self.media = media ?? OutputMediaRuntime() }
 
     func acceptSnapshot(_ next: OutputContentSnapshot, activate: Bool) {
+        if !activate {
+            guard case .presenting = phase else { return }
+        }
         snapshot = next
         let hasForeground = next.localMedia != nil || !next.current.isEmpty
-        if activate {
-            phase = hasForeground
-                ? .presenting(next.visible ? .live : .hidden)
-                : .presenting(.cleared(slidesVisible: next.visible))
-        } else if case .presenting = phase {
-            phase = hasForeground
-                ? .presenting(next.visible ? .live : .hidden)
-                : .presenting(.cleared(slidesVisible: next.visible))
-        }
-        // Preserve outer .stopped / .standby / .backgroundOnly phase on non-activating refreshes.
+        phase = hasForeground
+            ? .presenting(next.visible ? .live : .hidden)
+            : .presenting(.cleared(slidesVisible: next.visible))
     }
 
     func hide() {
@@ -117,7 +113,6 @@ final class OutputWorkspaceProgram {
         snapshot.next = nil
         snapshot.localMedia = nil
         snapshot.acceptedPDF = nil
-        snapshot.kind = .empty
         snapshot.revision &+= 1
     }
 

@@ -104,7 +104,7 @@ final class NetworkUXAndPerformanceTests: XCTestCase {
 
     func testFailureAndPerformanceNoticesNameTheAffectedSourceAndPreserveCurrent() async throws {
         let fixture = Fixture(); defer { fixture.outputs.stop() }
-        fixture.session.showSlides()
+        _ = fixture.outputs.makeControlPlane().execute(.show(workspaceID: fixture.session.outputSourceID))
         fixture.driver.reportPerformance("Output is below 30 fps (5.0 fps).", id: fixture.media)
         try await Task.sleep(for: .milliseconds(20))
         XCTAssertTrue(fixture.outputs.issue?.contains("Projector (eucaly Media)") == true)
@@ -133,7 +133,7 @@ final class NetworkUXAndPerformanceTests: XCTestCase {
 
     func testRecoveryClearsPerformanceWarningWithoutDismissingAndFailureHasPriority() async throws {
         let fixture = Fixture(); defer { fixture.outputs.stop() }
-        fixture.session.showSlides()
+        _ = fixture.outputs.makeControlPlane().execute(.show(workspaceID: fixture.session.outputSourceID))
         fixture.driver.reportPerformance("Output is below 30 fps.", id: fixture.media)
         try await Task.sleep(for: .milliseconds(20))
         XCTAssertNotNil(fixture.session.projectionDisplayIssue)

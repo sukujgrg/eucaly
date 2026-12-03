@@ -720,11 +720,11 @@ final class WorkspaceControlPlane {
         case .toggleBackgroundVisual(let workspaceID):
             guard let session = outputs.preparedSession(workspace: workspaceID) else { return .rejected(.emptyCurrent) }
             if !session.isPresenting && !outputs.hasOpenAudienceOutput(workspace: workspaceID) {
-                guard outputs.setAudienceBackgroundVisibility(true, for: session) else {
-                    return .rejected(.appearanceEditRejected(outputs.outputIssue(workspace: workspaceID) ?? "Appearance edit could not be saved."))
-                }
                 guard outputs.openBackgroundOutputs(for: session) else {
                     return .rejected(.operationFailed(outputs.outputIssue(workspace: workspaceID) ?? "Background visuals need an available native output."))
+                }
+                guard outputs.setAudienceBackgroundVisibility(true, for: session) else {
+                    return .rejected(.appearanceEditRejected(outputs.outputIssue(workspace: workspaceID) ?? "Appearance edit could not be saved."))
                 }
                 return .executed(snapshot())
             }
@@ -736,13 +736,13 @@ final class WorkspaceControlPlane {
 
         case .setBackgroundVisualVisible(let workspaceID, let visible):
             guard let session = outputs.preparedSession(workspace: workspaceID) else { return .rejected(.emptyCurrent) }
-            guard outputs.setAudienceBackgroundVisibility(visible, for: session) else {
-                return .rejected(.appearanceEditRejected(outputs.outputIssue(workspace: workspaceID) ?? "Appearance edit could not be saved."))
-            }
             if visible && !session.isPresenting && !outputs.hasOpenAudienceOutput(workspace: workspaceID) {
                 guard outputs.openBackgroundOutputs(for: session) else {
                     return .rejected(.operationFailed(outputs.outputIssue(workspace: workspaceID) ?? "Background visuals need an available native output."))
                 }
+            }
+            guard outputs.setAudienceBackgroundVisibility(visible, for: session) else {
+                return .rejected(.appearanceEditRejected(outputs.outputIssue(workspace: workspaceID) ?? "Appearance edit could not be saved."))
             }
             return .executed(snapshot())
 
@@ -806,7 +806,11 @@ final class WorkspaceControlPlane {
         case .clearAllLayers(let workspaceID):
             guard let session = outputs.preparedSession(workspace: workspaceID) else { return .rejected(.emptyCurrent) }
             guard outputs.clearAllLayers(for: session) else {
-                return .rejected(.appearanceEditRejected(outputs.outputIssue(workspace: workspaceID) ?? "Appearance edit could not be saved."))
+                let message = outputs.outputIssue(workspace: workspaceID)
+                if outputs.hasAppearanceEditIssue(workspace: workspaceID) {
+                    return .rejected(.appearanceEditRejected(message ?? "Appearance edit could not be saved."))
+                }
+                return .rejected(.operationFailed(message ?? "Layers could not be cleared."))
             }
             return .executed(snapshot())
 
@@ -850,6 +854,24 @@ final class WorkspaceControlPlane {
             outputs.dismissIssue(workspace: workspaceID)
             return .executed(snapshot())
         }
+    }
+
+    @discardableResult
+    func moveOutput(
+        _ destinationID: UUID,
+        toWorkspaceID: UUID,
+        reportingTo requesterWorkspaceID: UUID?
+    ) -> WorkspaceCommandResult {
+        if let rejection = preflight(.moveOutput(destinationID: destinationID, toWorkspaceID: toWorkspaceID)) {
+            return .rejected(rejection)
+        }
+        guard outputs.moveOutput(destinationID, toWorkspace: toWorkspaceID, reportingTo: requesterWorkspaceID) else {
+            let reason = requesterWorkspaceID.flatMap { outputs.outputIssue(workspace: $0) }
+                ?? outputs.outputIssue(workspace: toWorkspaceID)
+                ?? "Unable to move output."
+            return .rejected(.operationFailed(reason))
+        }
+        return .executed(snapshot())
     }
 
     // MARK: - Private Helpers

@@ -22,7 +22,7 @@ final class OMTOutputTests: XCTestCase {
         peer.setSlides(LyricsParser.parseDocument("Verse\nOnline program").slides)
         outputs.program(online).flow.setPreviewSlides(LyricsParser.parseDocument("Verse\nPrivate draft").slides)
         XCTAssertTrue(factory.senders.isEmpty, "Preparation and browsing must not create either network source")
-        home.showSlides()
+        _ = outputs.makeControlPlane().execute(.show(workspaceID: home.outputSourceID))
         try await until { factory.senders.count == 2 && factory.senders.allSatisfy { !$0.submissions.isEmpty } }
         let oldNDI = try XCTUnwrap(factory.senders.first { $0.configuration?.technology == .ndi })
         let sender = try XCTUnwrap(factory.senders.first { $0.configuration?.technology == .omt })

@@ -8,15 +8,14 @@ final class WorkspaceWindowLifecycleTests: XCTestCase {
     func testNativeWorkspaceCancellationHidesOnlyItsSlidesAndRetainsOutput() throws {
         let hub = LocalOutputHarness()
         hub.load("Verse\nCurrent remains live")
-        hub.session.showSlides()
+        _ = hub.outputs.makeControlPlane().execute(.show(workspaceID: hub.session.outputSourceID))
         let accepted = hub.outputs.snapshot(for: hub.nativeRow).current
         let windows = makeWorkspaceWindows(outputs: hub.outputs)
         defer { for window in windows.windows.values { window.close() }; hub.outputs.stopAllOutputs() }
         let window = try XCTUnwrap(windows.open(hub.session.outputSourceID)?.window as? OutputWorkspaceWindow)
         let secondID = try XCTUnwrap(hub.outputs.profiles.addWorkspace())
         let second = hub.outputs.session(workspace: secondID)
-        second.isPresenting = true
-        second.areSlidesVisible = true
+        second.applyOutputState(running: true, visible: true)
 
         window.cancelOperation(nil)
 
@@ -148,7 +147,7 @@ final class WorkspaceWindowLifecycleTests: XCTestCase {
             flow.setCurrentSlides(LyricsParser.parseDocument("Verse\nRetained Current").slides,
                                   in: controller.session, lyricsSourceURL: lyricsURL)
             flow.setPreviewSlides([Slide(index: 0, content: .image(imageURL), label: "Image")])
-            flow.previewSource = .file(imageURL)
+            flow.setPreviewSource(.file(imageURL))
             controller.window?.performClose(nil)
         }
         try await Task.sleep(for: .milliseconds(50))

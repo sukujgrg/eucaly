@@ -31,7 +31,7 @@ final class OutputProfileReviewTests: XCTestCase {
         XCTAssertTrue(displays.select(monitors[1].target), "Toolbar and monitor settings use the same constraint")
         XCTAssertEqual(profiles.document.destinations[0].monitor, monitors[1].target)
         let session = PresentationSession(projectionDisplays: displays, outputCoordinator: outputs)
-        session.setSlides(LyricsParser.parseDocument("Verse\nCurrent").slides); session.showSlides()
+        session.setSlides(LyricsParser.parseDocument("Verse\nCurrent").slides); showSlides(session)
         defer { outputs.stop() }
         XCTAssertFalse(outputs.assignMonitor(monitors[5].target, to: original.destinations[0].id))
     }
@@ -50,15 +50,15 @@ final class OutputProfileReviewTests: XCTestCase {
         XCTAssertNil(displays.selectionProblem(for: monitors[1].target))
         XCTAssertTrue(outputs.assignMonitor(monitors[1].target, to: confidenceID), "Disabled rows can be prepared without reserving an enabled output's monitor")
         let session = PresentationSession(projectionDisplays: displays, outputCoordinator: outputs)
-        session.setSlides(LyricsParser.parseDocument("Verse\nCurrent").slides); session.showSlides()
+        session.setSlides(LyricsParser.parseDocument("Verse\nCurrent").slides); showSlides(session)
         XCTAssertTrue(outputs.isRunning); XCTAssertEqual(opens, 1)
         outputs.stop()
         profiles.edit { $0.destinations[0].enabled = false; $0.destinations[1].enabled = true }
-        session.showSlides(); XCTAssertTrue(outputs.isRunning); XCTAssertEqual(opens, 2)
+        showSlides(session); XCTAssertTrue(outputs.isRunning); XCTAssertEqual(opens, 2)
         XCTAssertNil(profiles.monitorConflictNotice)
         outputs.stop()
         profiles.edit { $0.destinations[0].enabled = true }
-        session.showSlides(); XCTAssertFalse(outputs.isRunning); XCTAssertEqual(opens, 2)
+        showSlides(session); XCTAssertFalse(outputs.isRunning); XCTAssertEqual(opens, 2)
         XCTAssertNotNil(profiles.monitorConflictNotice)
         XCTAssertTrue(outputs.assignMonitor(nil, to: confidenceID))
         XCTAssertNil(profiles.document.destinations[1].monitor)
@@ -79,12 +79,12 @@ final class OutputProfileReviewTests: XCTestCase {
         var opens = 0
         let outputs = OutputCoordinator(profiles: profiles, displays: displays, driverFactory: { opens += 1; return FakeOutputDriver() })
         let session = PresentationSession(projectionDisplays: displays, outputCoordinator: outputs)
-        session.setSlides(LyricsParser.parseDocument("Verse\nRetained Current").slides); session.showSlides()
+        session.setSlides(LyricsParser.parseDocument("Verse\nRetained Current").slides); showSlides(session)
         XCTAssertFalse(outputs.isRunning); XCTAssertEqual(opens, 0); XCTAssertNotNil(outputs.issue)
         XCTAssertTrue(outputs.destinationStatuses().allSatisfy { $0.readiness == .unavailable })
         XCTAssertNil(outputs.ownership.source); XCTAssertEqual(session.currentSlide?.lines.first?.text, "Retained Current")
         XCTAssertTrue(outputs.assignMonitor(nil, to: profiles.document.destinations[1].id))
-        session.showSlides(); XCTAssertTrue(outputs.isRunning); XCTAssertEqual(opens, 1)
+        showSlides(session); XCTAssertTrue(outputs.isRunning); XCTAssertEqual(opens, 1)
         outputs.stop()
     }
 
@@ -93,7 +93,7 @@ final class OutputProfileReviewTests: XCTestCase {
             let (outputs, session, destination) = setup(kind)
             defer { outputs.stop() }
             let slides = LyricsParser.parseDocument("Verse\nPrimary\nMeaning\nMeaning text\nTranslation\nTranslation text").slides
-            session.setSlides(slides); session.showSlides()
+            session.setSlides(slides); showSlides(session)
             let (window, view) = host(outputs, destination: destination)
             defer { window.close() }
             await settle()
@@ -112,7 +112,7 @@ final class OutputProfileReviewTests: XCTestCase {
             }
             XCTAssertTrue(outputs.isRunning); XCTAssertEqual(session.currentSlideID, slides[0].id)
             XCTAssertNil(outputs.ownership.source)
-            session.showSlides(); await settle()
+            showSlides(session); await settle()
             XCTAssertGreaterThan(try brightSamples(view), 0)
         }
     }
@@ -136,7 +136,7 @@ final class OutputProfileReviewTests: XCTestCase {
         for kind in OutputProfile.Kind.allCases {
             let (outputs, session, destination) = setup(kind); defer { outputs.stop() }
             session.setSlides([Slide(index: 1, content: .image(imageURL), label: "Image")])
-            session.showSlides()
+            showSlides(session)
             let (window, view) = host(outputs, destination: destination); defer { window.close() }
             var rendered = false
             for _ in 0..<20 {
@@ -150,7 +150,7 @@ final class OutputProfileReviewTests: XCTestCase {
             session.hideSlides(); await settle()
             XCTAssertEqual(try redSamples(view), 0, "Hidden media must disappear from \(kind)")
             session.setSlides([Slide(index: 1, content: .pdf(url: pdfURL, pageIndex: 0), label: "PDF")])
-            session.showSlides(); await settle()
+            showSlides(session); await settle()
             let pdf = try XCTUnwrap(descendants(view).compactMap { $0 as? PDFView }.first, "\(kind) needs a native PDF renderer")
             let accepted = try XCTUnwrap(outputs.snapshot(for: destination).acceptedPDF)
             XCTAssertEqual(accepted.url, pdfURL.standardizedFileURL)
@@ -182,7 +182,7 @@ final class OutputProfileReviewTests: XCTestCase {
         defer { outputs.stop() }
         session.videoPaused = true
         session.setSlides([Slide(index: 1, content: .video(url), label: "Video")])
-        session.showSlides()
+        showSlides(session)
         let program = try XCTUnwrap(outputs.media.program)
         var hosts: [(NSWindow, NSHostingView<OutputCompositionView>)] = []
         defer { for (window, _) in hosts { window.close() } }
@@ -242,24 +242,25 @@ final class OutputProfileReviewTests: XCTestCase {
         let profile = try XCTUnwrap(outputs.profiles.profile(outputs.profiles.document.destinations[0].profileID))
         outputs.workspaceWindowReady(session)
         await settle()
-        PresentationFlowController().toggleSlidesVisibility(in: session)
+        let plane = outputs.makeControlPlane()
+        _ = plane.execute(.toggleSlides(workspaceID: session.outputSourceID))
         XCTAssertTrue(outputs.isRunning, "Confidence opens its clock independently of slide commands")
         XCTAssertFalse(session.isPresenting)
         let (window, view) = host(outputs, destination: destination); defer { window.close() }
         await settle(); try assertCenteredClock(view)
-        outputs.stop(); outputs.toggleSlides(); await settle()
+        outputs.stop(); _ = plane.execute(.toggleSlides(workspaceID: session.outputSourceID)); await settle()
         XCTAssertFalse(outputs.isRunning, "Show/Hide Current cannot start outputs with empty Current")
         outputs.openConfidence(destination); await settle(); try assertCenteredClock(view)
         XCTAssertTrue(outputs.isRunning, "Open Confidence resumes the clock without a slide")
         XCTAssertFalse(session.isPresenting)
-        session.setSlides(LyricsParser.parseDocument("Verse\nPresented lyrics").slides); session.showSlides()
+        session.setSlides(LyricsParser.parseDocument("Verse\nPresented lyrics").slides); showSlides(session)
         await settle(); XCTAssertFalse(OutputConfidenceContent(snapshot: outputs.snapshot, profile: profile).isIdle)
         session.hideSlides()
         await settle(); try assertCenteredClock(view)
         XCTAssertNil(outputs.ownership.source)
         session.setSlides(LyricsParser.parseDocument("Verse\nPrivate Current").slides)
         await settle(); try assertCenteredClock(view)
-        session.showSlides(); await settle()
+        showSlides(session); await settle()
         XCTAssertFalse(OutputConfidenceContent(snapshot: outputs.snapshot, profile: profile).isIdle)
         session.clearSlides(); await settle(); try assertCenteredClock(view)
         XCTAssertTrue(session.isEmpty); XCTAssertTrue(outputs.isRunning)
@@ -340,7 +341,7 @@ final class OutputProfileReviewTests: XCTestCase {
         XCTAssertEqual(session.currentSlideID, selection)
         let (window, view) = host(outputs, destination: destination); defer { window.close() }
         await settle(); try assertCenteredClock(view)
-        outputs.toggleSlides(); await settle()
+        _ = outputs.makeControlPlane().execute(.toggleSlides(workspaceID: session.outputSourceID)); await settle()
         XCTAssertEqual(opened.count, 3); XCTAssertTrue(session.isPresenting)
         XCTAssertEqual(outputs.text.components.first?.text, "Private prepared lyrics")
         outputs.stop(); await settle()
@@ -411,7 +412,7 @@ final class OutputProfileReviewTests: XCTestCase {
         defer { outputs.stop() }
         let session = PresentationSession(projectionDisplays: displays, outputCoordinator: outputs)
         outputs.workspaceWindowReady(session)
-        session.setSlides(LyricsParser.parseDocument("Verse\nPresented lyrics").slides); session.showSlides()
+        session.setSlides(LyricsParser.parseDocument("Verse\nPresented lyrics").slides); showSlides(session)
         let current = outputs.snapshot.current, generation = outputs.ownership.generation
         let action = outputs.actionClock.current
         profiles.edit { $0.destinations[1].enabled = true }
@@ -440,7 +441,7 @@ final class OutputProfileReviewTests: XCTestCase {
         let session = PresentationSession(projectionDisplays: displays, outputCoordinator: outputs)
         session.setSlides(LyricsParser.parseDocument("Verse\nPrevious visible lyrics").slides)
         outputs.workspaceWindowReady(session)
-        session.showSlides()
+        showSlides(session)
         let destination = profiles.document.destinations[0].id
         outputs.closeOutput(destination)
         XCTAssertFalse(outputs.isRunning); XCTAssertNil(outputs.ownership.source)
@@ -468,7 +469,7 @@ final class OutputProfileReviewTests: XCTestCase {
         var first: Data?
         for url in urls {
             session.setSlides([Slide(index: 1, content: .image(url), label: nil)])
-            session.showSlides()
+            showSlides(session)
             let deadline = ContinuousClock.now.advanced(by: .seconds(2))
             while try redSamples(view) == 0, ContinuousClock.now < deadline {
                 try await Task.sleep(for: .milliseconds(25))
@@ -491,7 +492,7 @@ final class OutputProfileReviewTests: XCTestCase {
     func testConfidenceStacksCurrentAboveNextCollapsesWithoutNextAndKeepsBackdropClock() async throws {
         let (outputs, session, destination) = setup(.confidence); defer { outputs.stop() }
         let slides = LyricsParser.parseDocument("Verse 1\nCurrent words\n\nVerse 2\nUpcoming words").slides
-        session.setSlides(slides); session.showSlides()
+        session.setSlides(slides); showSlides(session)
         let profile = try XCTUnwrap(outputs.profiles.profile(outputs.profiles.document.destinations[0].profileID))
         let content = OutputConfidenceContent(snapshot: outputs.snapshot, profile: profile)
         XCTAssertNotNil(content.next); XCTAssertFalse(content.isIdle)
@@ -528,7 +529,7 @@ final class OutputProfileReviewTests: XCTestCase {
         try rendered.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "/tmp/eucaly-confidence-stack.png"))
         let original = try bitmap(view).representation(using: .png, properties: [:])
         let other = PresentationSession(projectionDisplays: outputs.displays, outputCoordinator: outputs)
-        other.setSlides(session.slides); other.showSlides()
+        other.setSlides(session.slides); showSlides(other)
         await settle()
         XCTAssertEqual(original, try bitmap(view).representation(using: .png, properties: [:]), "Workspace ownership must not occupy stage pixels")
     }
@@ -548,6 +549,10 @@ final class OutputProfileReviewTests: XCTestCase {
         XCTAssertEqual(Double(minX + maxX) / 2, Double(bitmap.pixelsWide) / 2, accuracy: Double(bitmap.pixelsWide) * 0.05, file: file, line: line)
         XCTAssertEqual(Double(minY + maxY) / 2, Double(bitmap.pixelsHigh) / 2, accuracy: Double(bitmap.pixelsHigh) * 0.05, file: file, line: line)
         XCTAssertGreaterThan(minY, bitmap.pixelsHigh / 4, "No source/header text should remain above the idle clock", file: file, line: line)
+    }
+
+    private func showSlides(_ session: PresentationSession) {
+        _ = session.outputCoordinator.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
     }
 
     private func setup(_ kind: OutputProfile.Kind) -> (OutputCoordinator, PresentationSession, UUID) {

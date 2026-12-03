@@ -6,13 +6,13 @@ import AppKit
 final class LocalOutputTests: XCTestCase {
     func testAnotherWorkspaceCannotPublishUntilAnOutputIsExplicitlyMoved() async throws {
         let output = LocalOutputHarness(); defer { output.stop() }
-        output.load("Verse\nLive lyrics"); output.session.showSlides()
+        output.load("Verse\nLive lyrics"); _ = output.outputs.makeControlPlane().execute(.show(workspaceID: output.session.outputSourceID))
         let other = PresentationSession(projectionDisplays: output.outputs.displays, outputCoordinator: output.outputs)
         other.setSlides(LyricsParser.parseDocument("Verse\nPrepared workspace").slides)
         output.outputs.passiveLocal(other)
         try await Task.sleep(for: .milliseconds(30))
         XCTAssertEqual(output.outputs.text.components.first?.text, "Live lyrics")
-        other.showSlides()
+        _ = output.outputs.makeControlPlane().execute(.show(workspaceID: other.outputSourceID))
         XCTAssertTrue(output.session.isPresenting); XCTAssertFalse(other.isPresenting)
         XCTAssertTrue(output.outputs.moveOutput(output.nativeRow, to: other))
         output.outputs.focusWorkspace(other)
@@ -23,7 +23,7 @@ final class LocalOutputTests: XCTestCase {
 
     func testDisablingLastDestinationsRetainsCurrentAndCancelsQueuedNavigation() async throws {
         let output = LocalOutputHarness(); defer { output.stop() }
-        output.load("Verse\nFirst\n\nChorus\nSecond"); output.session.showSlides()
+        output.load("Verse\nFirst\n\nChorus\nSecond"); _ = output.outputs.makeControlPlane().execute(.show(workspaceID: output.session.outputSourceID))
         let current = output.session.currentSlideID
         output.session.moveSelection(1)
         output.outputs.profiles.edit { document in for i in document.destinations.indices { document.destinations[i].enabled = false } }

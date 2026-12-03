@@ -251,7 +251,7 @@ final class WorkspaceManagementTests: XCTestCase {
         let f = Fixture(); defer { f.close() }
         let output = f.store.document.destinations[0].id
         f.store.edit { $0.destinations[0].ndi = .init(sourceName: "eucaly") }
-        f.session.setSlides(LyricsParser.parseDocument("Verse\nLive").slides); f.session.showSlides()
+        f.session.setSlides(LyricsParser.parseDocument("Verse\nLive").slides); _ = f.outputs.makeControlPlane().execute(.show(workspaceID: f.session.outputSourceID))
         let audio = try silentAudio(); defer { try? FileManager.default.removeItem(at: audio) }
         f.session.setBackgroundAudio(url: audio, autoplay: true)
         let id = f.session.outputSourceID, current = f.session.currentSlideID

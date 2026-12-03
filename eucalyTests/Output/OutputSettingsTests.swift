@@ -745,7 +745,7 @@ final class OutputSettingsTests: XCTestCase {
         let fixture = OutputSettingsFixture(monitors: true)
         defer { fixture.close() }
         let session = PresentationSession(projectionDisplays: fixture.displays, outputCoordinator: fixture.outputs)
-        session.setSlides(LyricsParser.parseDocument("Verse\nCurrent lyrics").slides); session.showSlides()
+        session.setSlides(LyricsParser.parseDocument("Verse\nCurrent lyrics").slides); _ = session.outputCoordinator.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         // Readability probes live on the Outputs pane; keep it presented while
         // profile store edits and destination selection refresh notices.
         fixture.showOutputs()
@@ -768,7 +768,7 @@ final class OutputSettingsTests: XCTestCase {
         }
         XCTAssertTrue(fixture.controller.issueLabel.isHidden)
         session.setSlides(LyricsParser.parseDocument("Verse\n" + String(repeating: "Long lyrics ", count: 500)).slides)
-        session.showSlides()
+        _ = session.outputCoordinator.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         fixture.controller.reload()
         for _ in 0..<40 {
             if fixture.controller.issueLabel.stringValue.contains("shorten") { break }
@@ -862,7 +862,7 @@ final class OutputSettingsTests: XCTestCase {
             document.profiles[0].background.displayName = "stage.png"
         }
         let session = PresentationSession(projectionDisplays: fixture.displays, outputCoordinator: fixture.outputs)
-        session.setSlides(LyricsParser.parseDocument("Verse\nCurrent lyrics").slides); session.showSlides()
+        session.setSlides(LyricsParser.parseDocument("Verse\nCurrent lyrics").slides); _ = session.outputCoordinator.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         let owner = fixture.outputs.ownership.source, current = session.currentSlideID
         fixture.controller.reload()
         let destinationEditor = try XCTUnwrap(fixture.controller.destinationEditor)
@@ -890,7 +890,7 @@ final class OutputSettingsTests: XCTestCase {
         defer { fixture.close() }
         let session = PresentationSession(projectionDisplays: fixture.displays, outputCoordinator: fixture.outputs)
         let slides = LyricsParser.parseDocument("Verse\nCurrent lyrics").slides
-        session.setSlides(slides); session.showSlides()
+        session.setSlides(slides); _ = session.outputCoordinator.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         let source = fixture.outputs.ownership.source
         let current = session.currentSlideID
         let revision = fixture.outputs.revision
@@ -1287,7 +1287,7 @@ final class OutputSettingsTests: XCTestCase {
         let confidence = OutputDestinationConfiguration(name: "Confidence", profileID: OutputProfile.confidenceID, monitor: audience.monitor, enabled: false)
         fixture.store.edit { $0.destinations.append(confidence) }
         let session = PresentationSession(projectionDisplays: fixture.displays, outputCoordinator: fixture.outputs)
-        session.setSlides(LyricsParser.parseDocument("Verse\nLive lyrics").slides); session.showSlides()
+        session.setSlides(LyricsParser.parseDocument("Verse\nLive lyrics").slides); _ = session.outputCoordinator.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         // Drain the initial model transaction before measuring the enable action.
         // NSButton.performClick can otherwise run that already-queued refresh.
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
@@ -1325,7 +1325,7 @@ final class OutputSettingsTests: XCTestCase {
         let fixture = OutputSettingsFixture()
         defer { fixture.close() }
         let session = PresentationSession(projectionDisplays: fixture.displays, outputCoordinator: fixture.outputs)
-        session.setSlides(LyricsParser.parseDocument("Verse\nPrepared Current").slides); session.showSlides()
+        session.setSlides(LyricsParser.parseDocument("Verse\nPrepared Current").slides); _ = session.outputCoordinator.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         XCTAssertNotNil(session.projectionDisplayIssue)
         XCTAssertNotNil(fixture.outputs.issue)
         let current = session.currentSlideID, revision = fixture.outputs.revision, owner = fixture.outputs.ownership.source
@@ -1335,7 +1335,7 @@ final class OutputSettingsTests: XCTestCase {
         XCTAssertEqual(session.currentSlideID, current)
         XCTAssertEqual(fixture.outputs.revision, revision)
         XCTAssertEqual(fixture.outputs.ownership.source, owner)
-        session.showSlides()
+        _ = session.outputCoordinator.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         XCTAssertNotNil(session.projectionDisplayIssue, "A new failed presentation must show its inline notice again")
     }
 
@@ -1348,7 +1348,7 @@ final class OutputSettingsTests: XCTestCase {
         let editor = try XCTUnwrap(fixture.controller.destinationEditor)
         XCTAssertFalse(try XCTUnwrap(editor.monitorPicker.item(at: 1)).isEnabled)
         let session = PresentationSession(projectionDisplays: fixture.displays, outputCoordinator: fixture.outputs)
-        session.setSlides(LyricsParser.parseDocument("Verse\nCurrent").slides); session.showSlides()
+        session.setSlides(LyricsParser.parseDocument("Verse\nCurrent").slides); _ = session.outputCoordinator.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         fixture.controller.selectDestination(fixture.store.document.destinations[0].id)
         XCTAssertFalse(try XCTUnwrap(fixture.controller.destinationEditor).monitorPicker.isEnabled)
     }
@@ -1447,7 +1447,7 @@ final class OutputSettingsTests: XCTestCase {
         XCTAssertNil(displays.target)
         XCTAssertNil(store.setEnabled(true, for: primary))
         XCTAssertTrue(outputs.assignMonitor(first.target, to: primary))
-        session.showSlides()
+        _ = session.outputCoordinator.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         let owner = outputs.ownership.source
         XCTAssertTrue(outputs.isOpen(primary))
         XCTAssertFalse(outputs.assignMonitor(nil, to: primary), "An open primary output keeps its own monitor lock")
@@ -1514,7 +1514,7 @@ final class OutputSettingsTests: XCTestCase {
         XCTAssertTrue(fixture.outputs.assignMonitor(nil, to: id))
         let session = PresentationSession(projectionDisplays: fixture.displays, outputCoordinator: fixture.outputs)
         session.setSlides(LyricsParser.parseDocument("Verse\nPrepared Current").slides)
-        session.showSlides()
+        _ = session.outputCoordinator.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         XCTAssertNotNil(session.projectionDisplayIssue)
         let current = session.currentSlideID
         fixture.store.edit { $0.profiles[0].alignment = "left" }
@@ -1537,7 +1537,7 @@ final class OutputSettingsTests: XCTestCase {
         let outputs = OutputCoordinator(profiles: store, displays: displays, driverFactory: { FakeOutputDriver() })
         defer { outputs.stop() }
         let session = PresentationSession(projectionDisplays: displays, outputCoordinator: outputs)
-        session.setSlides(LyricsParser.parseDocument("Verse\nRetain Current").slides); session.showSlides()
+        session.setSlides(LyricsParser.parseDocument("Verse\nRetain Current").slides); _ = session.outputCoordinator.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         let current = session.currentSlideID
         inventory.displays = []; displays.refresh()
         let notice = try XCTUnwrap(session.projectionDisplayIssue)
@@ -1548,7 +1548,7 @@ final class OutputSettingsTests: XCTestCase {
         XCTAssertEqual(session.projectionDisplayIssue, notice)
         XCTAssertFalse(outputs.isRunning)
         XCTAssertEqual(session.currentSlideID, current)
-        session.showSlides()
+        _ = session.outputCoordinator.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         XCTAssertTrue(outputs.isRunning)
         XCTAssertNil(outputs.issue)
         XCTAssertNil(session.projectionDisplayIssue)
@@ -1559,7 +1559,7 @@ final class OutputSettingsTests: XCTestCase {
         let fixture = OutputSettingsFixture(monitors: true)
         defer { fixture.close() }
         let session = PresentationSession(projectionDisplays: fixture.displays, outputCoordinator: fixture.outputs)
-        session.setSlides(LyricsParser.parseDocument("Verse\nLive Current").slides); session.showSlides()
+        session.setSlides(LyricsParser.parseDocument("Verse\nLive Current").slides); _ = session.outputCoordinator.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         let current = session.currentSlideID, owner = fixture.outputs.ownership.source
         let generation = fixture.outputs.audienceIdentity.1, snapshot = fixture.outputs.snapshot.current
         fixture.selectProfile(OutputProfile.audienceID)

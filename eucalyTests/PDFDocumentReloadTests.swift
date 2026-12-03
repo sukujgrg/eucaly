@@ -15,7 +15,7 @@ final class PDFDocumentReloadTests: XCTestCase {
             let prepared = OutputPreparedMedia()
             defer { prepared.stop(); outputs.stopAllOutputs() }
             session.setPDFSlideSource(.init(url: url, pageCount: 2))
-            session.showSlides()
+            _ = outputs.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
             let source = try XCTUnwrap(outputs.snapshot(for: destination).acceptedPDF)
             let native = makeView()
             try displayCurrent(in: native, session: session)
@@ -59,7 +59,7 @@ final class PDFDocumentReloadTests: XCTestCase {
             let prepared = OutputPreparedMedia()
             defer { prepared.stop(); outputs.stopAllOutputs() }
             session.setPDFSlideSource(.init(url: url, pageCount: 2))
-            session.showSlides()
+            _ = outputs.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
             let original = try XCTUnwrap(outputs.snapshot(for: destination).acceptedPDF)
             let originalPixel = pixel(try await preparedFrame(prepared, source: original, page: 0))
 
@@ -95,7 +95,7 @@ final class PDFDocumentReloadTests: XCTestCase {
             let bID = try XCTUnwrap(outputs.profiles.addWorkspace())
             let b = PresentationSession(projectionDisplays: outputs.displays, outputCoordinator: outputs, workspaceID: bID)
             a.setPDFSlideSource(.init(url: url, pageCount: 2))
-            a.showSlides()
+            _ = outputs.makeControlPlane().execute(.show(workspaceID: a.outputSourceID))
             let acceptedA = try XCTUnwrap(outputs.snapshot(for: destination).acceptedPDF)
             let originalPixel = pixel(try await preparedFrame(prepared, source: acceptedA, page: 1))
             try writePDF(to: url, pageCount: 3)

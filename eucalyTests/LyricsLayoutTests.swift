@@ -157,7 +157,7 @@ final class LyricsLayoutRenderingTests: XCTestCase {
         let session = fixture.session
         fixture.outputs.profiles.editDestinationProfile(fixture.nativeRow) { $0.layout = "columns" }
         session.setSlides([slide])
-        session.showSlides()
+        _ = session.outputCoordinator.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         let displaySize = CGSize(width: 960, height: 270)
 
         func cardView(displaySize: CGSize) -> some View {
@@ -246,7 +246,7 @@ final class LyricsLayoutRenderingTests: XCTestCase {
         let fixture = LocalOutputHarness(); defer { fixture.stop() }
         let session = fixture.session
         session.setSlides([slide])
-        session.showSlides()
+        _ = session.outputCoordinator.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
 
         for position in PresentationVerticalPosition.allCases {
             preferences.set(position.rawValue, forKey: "presentationVerticalPosition")
@@ -358,7 +358,7 @@ final class LyricsLayoutRenderingTests: XCTestCase {
         let fixture = LocalOutputHarness(); defer { fixture.stop() }
         let session = fixture.session
         session.setSlides([slide])
-        session.showSlides()
+        _ = session.outputCoordinator.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         let thumbnailSize = CGSize(width: 320, height: 180)
 
         for layout in PresentationLyricsLayout.allCases {
@@ -419,7 +419,7 @@ final class LyricsLayoutRenderingTests: XCTestCase {
         for (source, columnStarts) in fixtures {
             let slide = try XCTUnwrap(LyricsParser.parseDocument(source).slides.first)
             session.setSlides([slide])
-            session.showSlides()
+            _ = session.outputCoordinator.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
             let projection = try render(
                 OutputCompositionView(coordinator: fixture.outputs, destinationID: fixture.nativeRow),
                 size: CGSize(width: 960, height: 360),

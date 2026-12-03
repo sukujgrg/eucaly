@@ -15,7 +15,7 @@ final class NetworkOutputTests: XCTestCase {
         fixture.store.setEnabled(false, for: fixture.lyrics)
         fixture.store.setEnabled(true, for: fixture.lyrics)
         XCTAssertTrue(fixture.ndi.starts.isEmpty); XCTAssertFalse(fixture.outputs.isRunning)
-        session.showSlides()
+        _ = fixture.outputs.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         XCTAssertEqual(Set(fixture.ndi.starts), [fixture.lyrics, fixture.media])
         XCTAssertTrue(fixture.outputs.isPresenting); XCTAssertTrue(session.isPresenting)
         XCTAssertEqual(fixture.nativeOpens, 0)
@@ -23,7 +23,7 @@ final class NetworkOutputTests: XCTestCase {
     }
     func testNDIOnlyKeepsPrivateWorkspaceAndUnsupportedContentOutOfAcceptedProgram() async throws {
         let fixture = Fixture(); defer { fixture.outputs.stop() }
-        fixture.session.setSlides(LyricsParser.parseDocument("Verse\nLive").slides); fixture.session.showSlides()
+        fixture.session.setSlides(LyricsParser.parseDocument("Verse\nLive").slides); _ = fixture.outputs.makeControlPlane().execute(.show(workspaceID: fixture.session.outputSourceID))
         let other = PresentationSession(projectionDisplays: fixture.outputs.displays, outputCoordinator: fixture.outputs)
         other.setSlides(LyricsParser.parseDocument("Verse\nPrivate").slides)
         fixture.outputs.passiveLocal(other)
@@ -33,10 +33,10 @@ final class NetworkOutputTests: XCTestCase {
         fixture.outputs.passiveLocal(fixture.session)
         await Task.yield()
         XCTAssertEqual(fixture.outputs.text.components.first?.text, "Live", "A deferred refresh must preserve the accepted NDI program")
-        fixture.session.showSlides()
+        _ = fixture.outputs.makeControlPlane().execute(.show(workspaceID: fixture.session.outputSourceID))
         XCTAssertEqual(fixture.outputs.text.components.first?.text, "Live")
         XCTAssertNotNil(fixture.session.projectionDisplayIssue)
-        other.showSlides()
+        _ = fixture.outputs.makeControlPlane().execute(.show(workspaceID: other.outputSourceID))
         XCTAssertFalse(other.isPresenting)
         XCTAssertTrue(fixture.outputs.moveOutput(fixture.lyrics, to: other))
         XCTAssertTrue(fixture.outputs.moveOutput(fixture.media, to: other))
@@ -54,7 +54,7 @@ final class NetworkOutputTests: XCTestCase {
     }
     func testIndependentStopDisableAndFailureKeepOtherConsumerAndCurrent() async throws {
         let fixture = Fixture(); defer { fixture.outputs.stop() }
-        fixture.session.setSlides(LyricsParser.parseDocument("Verse\nLive").slides); fixture.session.showSlides()
+        fixture.session.setSlides(LyricsParser.parseDocument("Verse\nLive").slides); _ = fixture.outputs.makeControlPlane().execute(.show(workspaceID: fixture.session.outputSourceID))
         fixture.outputs.closeOutput(fixture.lyrics)
         XCTAssertEqual(fixture.ndi.activeIDs, [fixture.media])
         XCTAssertTrue(fixture.session.isPresenting)
@@ -75,7 +75,7 @@ final class NetworkOutputTests: XCTestCase {
         fixture.store.edit { doc in let native = doc.destinations.removeFirst(); doc.destinations.append(native) }
         fixture.store.setEnabled(true, for: fixture.native)
         let slide = Slide(index: 0, content: .capturedWindow(42), label: "Picked Window")
-        fixture.session.setSlides([slide]); fixture.session.showSlides()
+        fixture.session.setSlides([slide]); _ = fixture.outputs.makeControlPlane().execute(.show(workspaceID: fixture.session.outputSourceID))
         XCTAssertNil(fixture.session.projectionDisplayIssue)
         XCTAssertEqual(fixture.nativeOpens, 1); XCTAssertEqual(fixture.ndi.activeIDs.count, 2)
         XCTAssertNotNil(fixture.outputs.audienceTarget)

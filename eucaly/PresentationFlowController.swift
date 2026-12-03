@@ -27,7 +27,6 @@ final class PresentationFlowController: ObservableObject {
     }
 
     struct PendingPreviewLoad: Equatable {
-        let token: UUID
         let source: PreviewSource
     }
 
@@ -40,12 +39,16 @@ final class PresentationFlowController: ObservableObject {
     struct PreviewState: Equatable {
         var content: PreviewContentState = .empty()
         var pendingLoad: PendingPreviewLoad? = nil
+        var loadToken = UUID()
     }
 
     @Published private(set) var previewState = PreviewState()
-    private(set) var previewLoadToken = UUID()
     @Published var isCurrentCollapsed: Bool = true
     let previewSelection = PreviewSelectionState()
+
+    var previewLoadToken: UUID {
+        previewState.loadToken
+    }
 
     var previewDocument: PresentationDocument? {
         if case .loaded(let document, _, _) = previewState.content { return document }
@@ -53,24 +56,10 @@ final class PresentationFlowController: ObservableObject {
     }
 
     var previewSource: PreviewSource {
-        get {
-            switch previewState.content {
-            case .empty(let source): source
-            case .loaded(_, let source, _): source
-            case .unavailable: .none
-            }
-        }
-        set {
-            switch previewState.content {
-            case .loaded(let document, _, let notice):
-                previewState.content = .loaded(document: document, source: newValue, notice: notice)
-            case .empty:
-                previewState.content = .empty(source: newValue)
-            case .unavailable:
-                if newValue != .none {
-                    previewState.content = .empty(source: newValue)
-                }
-            }
+        switch previewState.content {
+        case .empty(let source): source
+        case .loaded(_, let source, _): source
+        case .unavailable: .none
         }
     }
 
@@ -192,8 +181,7 @@ final class PresentationFlowController: ObservableObject {
     }
 
     func clearPreviewDocument() {
-        previewLoadToken = UUID()
-        previewState = PreviewState(content: .empty(source: .none), pendingLoad: nil)
+        previewState = PreviewState(content: .empty(source: .none), pendingLoad: nil, loadToken: UUID())
         previewSelection.selectedSlideID = nil
     }
 
@@ -277,7 +265,6 @@ final class PresentationFlowController: ObservableObject {
     @discardableResult
     func beginPreviewLoad(to source: PreviewSource) -> UUID {
         let token = UUID()
-        previewLoadToken = token
         let nextContent: PreviewContentState
         switch previewState.content {
         case .loaded(let document, let existingSource, _):
@@ -289,7 +276,8 @@ final class PresentationFlowController: ObservableObject {
         }
         previewState = PreviewState(
             content: nextContent,
-            pendingLoad: PendingPreviewLoad(token: token, source: source)
+            pendingLoad: PendingPreviewLoad(source: source),
+            loadToken: token
         )
         return token
     }
@@ -297,9 +285,8 @@ final class PresentationFlowController: ObservableObject {
     @discardableResult
     func completePreviewLoad(token: UUID, source: PreviewSource) -> Bool {
         guard let pending = previewState.pendingLoad,
-              pending.token == token,
-              pending.source == source,
-              previewLoadToken == token else { return false }
+              previewState.loadToken == token,
+              pending.source == source else { return false }
         let nextContent: PreviewContentState
         switch previewState.content {
         case .loaded(let document, _, let notice):
@@ -307,27 +294,28 @@ final class PresentationFlowController: ObservableObject {
         case .empty, .unavailable:
             nextContent = .empty(source: source)
         }
-        previewState = PreviewState(content: nextContent, pendingLoad: nil)
+        previewState = PreviewState(content: nextContent, pendingLoad: nil, loadToken: token)
         return true
     }
 
     @discardableResult
     func failPreviewLoad(token: UUID, source: PreviewSource) -> Bool {
         guard let pending = previewState.pendingLoad,
-              pending.token == token,
-              pending.source == source,
-              previewLoadToken == token else { return false }
+              previewState.loadToken == token,
+              pending.source == source else { return false }
         showUnavailablePreview("Couldn’t load \(previewSourceName(source)).")
         return true
     }
 
     func cancelPreviewLoad() {
-        previewLoadToken = UUID()
-        previewState.pendingLoad = nil
+        previewState = PreviewState(
+            content: previewState.content,
+            pendingLoad: nil,
+            loadToken: UUID()
+        )
     }
 
     func setPreviewSource(_ source: PreviewSource) {
-        previewLoadToken = UUID()
         let nextContent: PreviewContentState
         switch previewState.content {
         case .loaded(let document, _, _):
@@ -335,7 +323,7 @@ final class PresentationFlowController: ObservableObject {
         case .empty, .unavailable:
             nextContent = .empty(source: source)
         }
-        previewState = PreviewState(content: nextContent, pendingLoad: nil)
+        previewState = PreviewState(content: nextContent, pendingLoad: nil, loadToken: UUID())
     }
 
     func setPreviewLoadNotice(_ notice: String?) {
@@ -408,8 +396,7 @@ final class PresentationFlowController: ObservableObject {
     }
 
     func showUnavailablePreview(_ message: String) {
-        previewLoadToken = UUID()
-        previewState = PreviewState(content: .unavailable(message: message), pendingLoad: nil)
+        previewState = PreviewState(content: .unavailable(message: message), pendingLoad: nil, loadToken: UUID())
         previewSelection.selectedSlideID = nil
     }
 
@@ -496,17 +483,5 @@ final class PresentationFlowController: ObservableObject {
 
     func selectCurrentSlide(_ slideID: Slide.ID, in session: PresentationSession) {
         session.selectCurrentSlide(slideID)
-    }
-
-    func toggleSlidesVisibility(in session: PresentationSession) {
-        let wasPresenting = session.isPresenting
-        session.toggleSlidesVisibility()
-        if !wasPresenting && session.isPresenting {
-            isCurrentCollapsed = false
-        }
-    }
-
-    func hideSlides(in session: PresentationSession) {
-        session.hideSlides()
     }
 }

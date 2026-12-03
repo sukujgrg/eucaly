@@ -123,7 +123,7 @@ final class OMTProductionHarnessTests: XCTestCase {
         try await until { router.state(row.id) == .publishing }
         let firstGeneration = try XCTUnwrap(senders.first?.generation)
         var snapshot = OutputContentSnapshot()
-        snapshot.source = OutputWorkspaceRecord.primaryID; snapshot.kind = .pdf
+        snapshot.source = OutputWorkspaceRecord.primaryID
         snapshot.localMedia = Slide(index: 0, content: .pdf(url: folder.appendingPathComponent("not-loaded.pdf"), pageIndex: 0), label: "Missing accepted bytes")
         // The real broker rejects a workspace PDF without accepted bytes. The
         // fake child exits normally, reproducing the missing-helper-failure gap.
@@ -288,7 +288,7 @@ private final class OMTProductionRun {
             try loadVideo(video, in: home)
             phase = "stablehold"; audio.beginPhase(phase)
             start = ProcessInfo.processInfo.systemUptime
-            home.showSlides()
+            _ = outputs.makeControlPlane().execute(.show(workspaceID: home.outputSourceID))
             try await until("primary OMT production sender", timeout: 30) { (self.router.statistics[self.primary]?.submittedFrames ?? 0) > 3 }
             try await checkpoint(state: "running")
             try await writeJSON(["sourceName": "eucaly Production Stress", "advertisedSource": router.statistics[primary]?.sourceName ?? "",
@@ -418,7 +418,7 @@ private final class OMTProductionRun {
             if action == "generated" { url = try await generatedVideo() }
             else { url = try readable((command["path"] as? String).map { URL(fileURLWithPath: $0) } ?? initialMedia ?? fixtures.movie) }
             try loadVideo(url, in: session)
-            session.showSlides()
+            _ = outputs.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         case "image":
             let url = try readable((command["path"] as? String).map { URL(fileURLWithPath: $0) } ?? fixtures.image)
             flow.setPreviewSlides([Slide(index: 0, content: .image(url), label: "\(workspace) IMAGE CURRENT")])
@@ -440,7 +440,7 @@ private final class OMTProductionRun {
             guard let slide = session.slide(at: index) else { throw OMTProductionFailure.invalid("Slide index out of range") }
             flow.selectCurrentSlide(slide.id, in: session)
         case "hide": session.hideSlides()
-        case "show": session.showSlides()
+        case "show": _ = outputs.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         case "clear": flow.clearCurrentDocument(in: session)
         case "pause": session.videoPaused = true
         case "play": session.videoPaused = false
@@ -637,7 +637,7 @@ private final class OMTProductionRun {
         else { accepted = flow.setCurrentSlides(flow.previewSlides, in: session, preferredSelection: flow.previewSelectionID) }
         guard accepted else { throw OMTProductionFailure.invalid("Current replacement was rejected") }
         flow.clearPreviewDocument(); flow.isCurrentCollapsed = false
-        if show { session.showSlides() } else { session.requestCurrentProjection() }
+        if show { _ = outputs.makeControlPlane().execute(.show(workspaceID: session.outputSourceID)) } else { session.requestCurrentProjection() }
     }
     private func readable(_ url: URL) throws -> URL {
         guard url.isFileURL, FileManager.default.isReadableFile(atPath: url.path) else { throw OMTProductionFailure.invalid("Fixture is unreadable: \(url.path)") }

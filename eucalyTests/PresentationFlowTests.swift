@@ -8,7 +8,8 @@ final class PresentationFlowTests: XCTestCase {
         let displays = ProjectionDisplayManager(displays: { [monitor] }); displays.select(monitor.target)
         let outputs = OutputCoordinator(profiles: OutputProfileStore(monitor: monitor.target), displays: displays, driverFactory: { FakeOutputDriver() })
         let session = PresentationSession(projectionDisplays: displays, outputCoordinator: outputs)
-        session.setSlides(LyricsParser.parseDocument("Verse\nFlow test").slides); session.showSlides()
+        session.setSlides(LyricsParser.parseDocument("Verse\nFlow test").slides)
+        _ = outputs.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         return (outputs, session)
     }
     func testThumbnailGridNavigationUsesVisibleColumnCount() {
@@ -303,8 +304,7 @@ final class PresentationFlowTests: XCTestCase {
                 .appendingPathComponent("eucaly-test-bg.jpg")
             FileManager.default.createFile(atPath: tempURL.path, contents: Data([0x00]), attributes: nil)
             session.setBackgroundVisual(tempURL)
-            session.isPresenting = true
-            session.areSlidesVisible = true
+            session.applyOutputState(running: true, visible: true)
 
             session.hideSlides()
 
@@ -319,9 +319,9 @@ final class PresentationFlowTests: XCTestCase {
         let result = await MainActor.run { () -> Bool in
             let (outputs, session) = projectedSession()
             defer { outputs.stop() }
-            session.areSlidesVisible = false
+            session.applyOutputState(running: true, visible: false)
 
-            session.showSlides()
+            _ = outputs.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
 
             return session.areSlidesVisible
         }
@@ -331,20 +331,19 @@ final class PresentationFlowTests: XCTestCase {
 
     func testToggleSlidesVisibilityWhilePresentingDoesNotClearBackground() async {
         let result = await MainActor.run { () -> (firstToggleVisible: Bool, secondToggleVisible: Bool, backgroundURL: URL?) in
-            let flow = PresentationFlowController()
             let (outputs, session) = projectedSession()
             defer { outputs.stop() }
+            let plane = outputs.makeControlPlane()
             let tempURL = URL(fileURLWithPath: NSTemporaryDirectory())
                 .appendingPathComponent("eucaly-test-bg2.jpg")
             FileManager.default.createFile(atPath: tempURL.path, contents: Data([0x00]), attributes: nil)
             session.setBackgroundVisual(tempURL)
-            session.isPresenting = true
-            session.areSlidesVisible = true
+            session.applyOutputState(running: true, visible: true)
 
-            flow.toggleSlidesVisibility(in: session)
+            _ = plane.execute(.toggleSlides(workspaceID: session.outputSourceID))
             let firstVisible = session.areSlidesVisible
 
-            flow.toggleSlidesVisibility(in: session)
+            _ = plane.execute(.toggleSlides(workspaceID: session.outputSourceID))
             let secondVisible = session.areSlidesVisible
 
             return (firstVisible, secondVisible, session.backgroundVisualURL)
@@ -357,12 +356,12 @@ final class PresentationFlowTests: XCTestCase {
 
     func testToggleSlidesVisibilityDoesNotPromotePreviewWhenCurrentIsEmpty() async {
         let result = await MainActor.run { () -> (currentCount: Int, previewCount: Int, isPresenting: Bool) in
-            let flow = PresentationFlowController()
             let session = PresentationSession()
+            let flow = session.outputCoordinator.program(session.outputSourceID).flow
             let slides = makeTestSlides(count: 2)
 
             flow.setPreviewSlides(slides)
-            flow.toggleSlidesVisibility(in: session)
+            _ = session.outputCoordinator.makeControlPlane().execute(.toggleSlides(workspaceID: session.outputSourceID))
 
             return (session.slides.count, flow.previewSlides.count, session.isPresenting)
         }

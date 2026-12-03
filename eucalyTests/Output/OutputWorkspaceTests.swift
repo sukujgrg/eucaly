@@ -19,7 +19,7 @@ final class OutputWorkspaceTests: XCTestCase {
     }
     func testWorkspaceSwitchAndExplicitWindowRetainProgramOwnership() throws {
         let hub = LocalOutputHarness(); defer { hub.outputs.stopAllOutputs() }
-        hub.load("Verse\nHouse"); hub.session.showSlides()
+        hub.load("Verse\nHouse"); _ = hub.outputs.makeControlPlane().execute(.show(workspaceID: hub.session.outputSourceID))
         let registry = makeWorkspaceWindows(outputs: hub.outputs)
         defer { for window in registry.windows.values { window.close() } }
         let id = hub.session.outputSourceID
@@ -41,7 +41,7 @@ final class OutputWorkspaceTests: XCTestCase {
 
     func testOpenReusesControllerAndCloseReopensSameProgramWithoutStoppingOutput() throws {
         let hub = LocalOutputHarness(); defer { hub.outputs.stopAllOutputs() }
-        hub.load("Verse\nRetained"); hub.session.showSlides()
+        hub.load("Verse\nRetained"); _ = hub.outputs.makeControlPlane().execute(.show(workspaceID: hub.session.outputSourceID))
         let windows = makeWorkspaceWindows(outputs: hub.outputs)
         defer { for window in windows.windows.values { window.close() } }
         let id = hub.session.outputSourceID
@@ -93,7 +93,7 @@ final class OutputWorkspaceTests: XCTestCase {
         let id = hub.session.outputSourceID
         let window = try XCTUnwrap(windows.restoreWindow(identifier: OutputWorkspaceWindows.identifier(for: id)))
         hub.outputs.profiles.renameWorkspace(id, name: "Morning Service")
-        hub.load("Verse\nLive"); hub.session.showSlides()
+        hub.load("Verse\nLive"); _ = hub.outputs.makeControlPlane().execute(.show(workspaceID: hub.session.outputSourceID))
         try await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(window.title, "Morning Service — 1 output · Live")
         XCTAssertEqual(window.tabbingMode, .disallowed)

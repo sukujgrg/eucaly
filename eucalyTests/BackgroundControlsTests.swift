@@ -31,10 +31,12 @@ final class BackgroundControlsTests: XCTestCase {
                 .appendingPathComponent("eucaly-test-bg-toggle.jpg")
             FileManager.default.createFile(atPath: tempURL.path, contents: Data([0x00]), attributes: nil)
 
+            let plane = fixture.outputs.makeControlPlane()
+            fixture.load("Verse\nBackground toggle")
             session.setBackgroundVisual(tempURL)
-            session.showSlides()
+            _ = plane.execute(.show(workspaceID: session.outputSourceID))
 
-            session.toggleBackgroundVisualVisibility()
+            _ = plane.execute(.toggleBackgroundVisual(workspaceID: session.outputSourceID))
 
             return (session.areSlidesVisible, session.isBackgroundVisualVisible)
         }
@@ -51,13 +53,16 @@ final class BackgroundControlsTests: XCTestCase {
                 .appendingPathComponent("eucaly-test-bg-toggle2.jpg")
             FileManager.default.createFile(atPath: tempURL.path, contents: Data([0x00]), attributes: nil)
 
+            let plane = fixture.outputs.makeControlPlane()
+            fixture.load("Verse\nBackground toggle")
             session.setBackgroundVisual(tempURL)
-            session.showSlides(); session.hideSlides()
+            _ = plane.execute(.show(workspaceID: session.outputSourceID))
+            _ = plane.execute(.hide(workspaceID: session.outputSourceID))
 
-            session.toggleBackgroundVisualVisibility()
+            _ = plane.execute(.toggleBackgroundVisual(workspaceID: session.outputSourceID))
             let firstVisible = session.isBackgroundVisualVisible
 
-            session.toggleBackgroundVisualVisibility()
+            _ = plane.execute(.toggleBackgroundVisual(workspaceID: session.outputSourceID))
             let secondVisible = session.isBackgroundVisualVisible
 
             return (firstVisible, secondVisible)
@@ -73,10 +78,11 @@ final class BackgroundControlsTests: XCTestCase {
             let session = fixture.session
             let hasAvailable = session.hasAvailableBackgroundVisual
 
-            session.isBackgroundVisualVisible = true
+            let plane = fixture.outputs.makeControlPlane()
+            session.setFallbackBackgroundVisualVisible(true)
             let visibleAfterSetAttempt = session.isBackgroundVisualVisible
 
-            session.toggleBackgroundVisualVisibility()
+            _ = plane.execute(.toggleBackgroundVisual(workspaceID: session.outputSourceID))
             let visibleAfterToggle = session.isBackgroundVisualVisible
 
             return (
@@ -116,7 +122,7 @@ final class BackgroundControlsTests: XCTestCase {
             XCTAssertTrue(session.isBackgroundVisualVisible)
             XCTAssertTrue(session.referencedFileURLs.contains(firstURL.standardizedFileURL))
 
-            session.isBackgroundVisualVisible = false
+            session.setFallbackBackgroundVisualVisible(false)
             XCTAssertFalse(session.isBackgroundVisualVisible)
             XCTAssertEqual(session.fallbackBackgroundVisual?.visible, false)
 

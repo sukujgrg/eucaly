@@ -52,7 +52,7 @@ final class OutputVideoPlaybackTests: XCTestCase {
         f.a.hideSlides()
         try await until("hidden slides pause the runtime") { f.a.playbackProgress.videoPlaybackState == .paused }
         XCTAssertFalse(f.a.videoPaused)
-        f.a.showSlides()
+        _ = f.outputs.makeControlPlane().execute(.show(workspaceID: f.a.outputSourceID))
         try await until("Show resumes playback") { f.a.playbackProgress.videoPlaybackState == .playing }
         XCTAssertEqual(f.b.playbackProgress.videoPlaybackState, .paused)
         XCTAssertEqual(second.currentTime().seconds, 1, accuracy: 0.05)
@@ -140,7 +140,7 @@ final class OutputVideoPlaybackTests: XCTestCase {
         )
         session.videoPaused = false
         session.setSlides([videoSlide])
-        session.showSlides()
+        _ = session.outputCoordinator.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         session.playbackProgress.updateVideoPlaybackState(.ended)
         XCTAssertFalse(session.videoPaused)
         XCTAssertEqual(session.videoPlaybackActionTitle, "Replay")
@@ -277,7 +277,7 @@ final class OutputVideoPlaybackTests: XCTestCase {
         func load(_ url: URL, into session: PresentationSession) {
             session.videoPaused = true
             session.setSlides([Slide(index: 0, content: .video(url), label: "Video fixture")])
-            session.showSlides()
+            _ = session.outputCoordinator.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         }
     }
 

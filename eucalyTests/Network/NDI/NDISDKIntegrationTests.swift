@@ -59,7 +59,7 @@ final class NDISDKIntegrationTests: XCTestCase {
             peer.setSlides(LyricsParser.parseDocument("Verse\nThis Current was cleared").slides)
             peer.clearSlides()
         }
-        home.showSlides()
+        _ = outputs.makeControlPlane().execute(.show(workspaceID: home.outputSourceID))
         try await until("format-switch sender ready") { senderLog.state.ready || senderLog.state.failure != nil }
         XCTAssertNil(senderLog.state.failure)
         let source = try XCTUnwrap(senderLog.state.status?.sourceName), generation = try XCTUnwrap(senderLog.state.generation)
@@ -215,7 +215,7 @@ final class NDISDKIntegrationTests: XCTestCase {
         defer { probe.stop(); outputs.stopAllOutputs() }
         a.setSlides(LyricsParser.parseDocument("Verse\nHome · தமிழ்").slides)
         b.setSlides(LyricsParser.parseDocument("Verse\nOnline · Ελληνικά").slides)
-        a.showSlides()
+        _ = outputs.makeControlPlane().execute(.show(workspaceID: a.outputSourceID))
         try await until("sender ready") { senderLog.state.ready || senderLog.state.failure != nil }
         XCTAssertNil(senderLog.state.failure)
         let source = try XCTUnwrap(senderLog.state.status?.sourceName)
@@ -550,7 +550,7 @@ final class NDISDKIntegrationTests: XCTestCase {
         defer { outputs.stop() }
         session.videoLoop = true
         session.setSlides([Slide(index: 0, content: .video(url), label: "Video")])
-        session.showSlides()
+        _ = outputs.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         let player = try XCTUnwrap(outputs.media.program)
         try await until("NDI-only video sending") { (router.statistics[destination.id]?.submittedFrames ?? 0) > 3 || !router.state(destination.id).active }
         XCTAssertTrue(router.state(destination.id).active, router.state(destination.id).title)
@@ -618,7 +618,7 @@ final class NDISDKIntegrationTests: XCTestCase {
         XCTAssertNotNil(player.videoOutput)
         let survivingCount = router.statistics[destination.id]?.submittedFrames ?? 0
         try await until("remaining destination keeps sending") { (router.statistics[destination.id]?.submittedFrames ?? 0) >= survivingCount + 10 }
-        store.setEnabled(true, for: native); session.showSlides()
+        store.setEnabled(true, for: native); _ = outputs.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         XCTAssertTrue(outputs.media.program === player); XCTAssertEqual(opened, 1)
         outputs.closeOutput(native)
         XCTAssertTrue(outputs.media.program === player); XCTAssertTrue(session.isPresenting)
@@ -647,7 +647,7 @@ final class NDISDKIntegrationTests: XCTestCase {
         let outputs = OutputCoordinator(profiles: store, displays: ProjectionDisplayManager(displays: { [] }), network: router)
         let session = PresentationSession(projectionDisplays: outputs.displays, outputCoordinator: outputs)
         defer { outputs.stop() }
-        session.setSlides(LyricsParser.parseDocument("Verse\nLive").slides); session.showSlides()
+        session.setSlides(LyricsParser.parseDocument("Verse\nLive").slides); _ = outputs.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         try await until("first sender starts") { router.state(destination.id) == .publishing }
         var renamed = try XCTUnwrap(destination.ndi); renamed.sourceName += " New"
         XCTAssertNil(store.setNetworkSettings(renamed, for: destination.id))
@@ -673,7 +673,7 @@ final class NDISDKIntegrationTests: XCTestCase {
         let outputs = OutputCoordinator(profiles: store, displays: ProjectionDisplayManager(displays: { [] }), network: router)
         let session = PresentationSession(projectionDisplays: outputs.displays, outputCoordinator: outputs)
         defer { outputs.stop() }
-        session.setSlides(LyricsParser.parseDocument("Verse\nLive").slides); session.showSlides()
+        session.setSlides(LyricsParser.parseDocument("Verse\nLive").slides); _ = outputs.makeControlPlane().execute(.show(workspaceID: session.outputSourceID))
         try await until("both sources started") { router.state(lyrics.id) == .publishing && router.state(media.id) == .publishing }
         // Matches AppDelegate's confirmed-quit path, including a source which
         // was already retiring before the async termination barrier begins.

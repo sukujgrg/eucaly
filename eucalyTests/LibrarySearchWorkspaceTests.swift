@@ -88,7 +88,7 @@ final class LibrarySearchWorkspaceTests: XCTestCase {
         let playlist = PlaylistStore()
         let hub = LocalOutputHarness()
         hub.load("Verse\nCurrent remains live")
-        hub.session.showSlides()
+        _ = hub.outputs.makeControlPlane().execute(.show(workspaceID: hub.session.outputSourceID))
         let current = hub.outputs.snapshot(for: hub.nativeRow).current
         let updates = AppUpdateViewModel(driver: WorkspaceUpdateDriver())
         let focus = WindowFocus()
@@ -285,7 +285,7 @@ final class LibrarySearchWorkspaceTests: XCTestCase {
 
         let hub = LocalOutputHarness()
         hub.load("Verse\nCurrent must stay live")
-        hub.session.showSlides()
+        _ = hub.outputs.makeControlPlane().execute(.show(workspaceID: hub.session.outputSourceID))
         let windows = makeWorkspaceWindows(outputs: hub.outputs)
         defer { for window in windows.windows.values { window.close() }; hub.outputs.stopAllOutputs() }
         let primary = hub.session.outputSourceID
