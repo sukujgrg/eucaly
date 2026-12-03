@@ -1330,6 +1330,7 @@ private final class SidebarKeyboardFixture {
     }
 
     func settle() async throws {
+        try await activateNativeSearchTestWindow(window)
         for _ in 0..<5 {
             window.contentView?.layoutSubtreeIfNeeded()
             try await Task.sleep(for: .milliseconds(20))
