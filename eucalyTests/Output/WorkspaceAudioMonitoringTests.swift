@@ -133,9 +133,7 @@ final class WorkspaceAudioMonitoringTests: XCTestCase {
     func testConfiguredButClosedNativeOutputDoesNotEnableLocalNDIMusic() throws {
         let f = try Fixture(native: true); defer { f.home.clearBackgroundAudio(); f.outputs.stopAllOutputs() }
         let native = try XCTUnwrap(f.native)
-        f.home.setSlides([.init(index: 0, lines: [], label: "NDI only",
-            videoURL: URL(fileURLWithPath: "/tmp/workspace-audio-monitoring-home.mov"),
-            pdfURL: nil, pdfPageIndex: nil, imageURL: nil)])
+        f.home.setSlides([Slide(index: 0, content: .video(URL(fileURLWithPath: "/tmp/workspace-audio-monitoring-home.mov")), label: "NDI only")])
         f.outputs.startNetworkOutput(f.homeNDI)
         XCTAssertFalse(f.outputs.isOpen(native))
         XCTAssertEqual(f.outputs.media(for: f.homeNDI)?.program?.volume, 0)
@@ -300,9 +298,7 @@ final class WorkspaceAudioMonitoringTests: XCTestCase {
 
         func showVideos() {
             for (name, session) in [("home", home), ("online", peer)] {
-                session.setSlides([.init(index: 0, lines: [], label: name,
-                    videoURL: URL(fileURLWithPath: "/tmp/workspace-audio-monitoring-\(name).mov"),
-                    pdfURL: nil, pdfPageIndex: nil, imageURL: nil)])
+                session.setSlides([Slide(index: 0, content: .video(URL(fileURLWithPath: "/tmp/workspace-audio-monitoring-\(name).mov")), label: name)])
                 session.showSlides()
             }
         }

@@ -813,50 +813,17 @@ public struct ContentView: View {
     }
 
     private func buildImageSlides(from url: URL) -> [Slide] {
-        return [
-            Slide(
-                index: 1,
-                lines: [],
-                label: url.lastPathComponent,
-                videoURL: nil,
-                pdfURL: nil,
-                pdfPageIndex: nil,
-                imageURL: url,
-                captureWindowID: nil
-            )
-        ]
+        [Slide(index: 1, content: .image(url), label: url.lastPathComponent)]
     }
 
     private func buildVideoSlides(from url: URL) -> [Slide] {
-        return [
-            Slide(
-                index: 1,
-                lines: [],
-                label: url.lastPathComponent,
-                videoURL: url,
-                pdfURL: nil,
-                pdfPageIndex: nil,
-                imageURL: nil,
-                captureWindowID: nil
-            )
-        ]
+        [Slide(index: 1, content: .video(url), label: url.lastPathComponent)]
     }
 
     private func buildWindowSlides(from window: ScreenCaptureManager.CapturedWindow) -> [Slide] {
         let trimmedTitle = window.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let displayTitle = trimmedTitle.isEmpty ? window.appName : trimmedTitle
-        return [
-            Slide(
-                index: 1,
-                lines: [],
-                label: "Window: \(displayTitle)",
-                videoURL: nil,
-                pdfURL: nil,
-                pdfPageIndex: nil,
-                imageURL: nil,
-                captureWindowID: window.windowID
-            )
-        ]
+        return [Slide(index: 1, content: .capturedWindow(window.windowID), label: "Window: \(displayTitle)")]
     }
 
     private func isLyricsFile(_ url: URL) -> Bool {

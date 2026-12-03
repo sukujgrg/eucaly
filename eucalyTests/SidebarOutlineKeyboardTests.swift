@@ -1168,8 +1168,7 @@ private final class SidebarKeyboardFixture {
             styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         // Native input checks do not exercise show/close window transforms.
         window.animationBehavior = .none
-        session.setSlides([Slide(id: currentSlideID, index: 1, lines: [], label: "Current",
-            videoURL: nil, pdfURL: nil, pdfPageIndex: nil, imageURL: nil)])
+        session.setSlides([Slide(id: currentSlideID, index: 1, content: .lyrics([]), label: "Current")])
         if selectsFirstLeaf {
             recorder.accepted = firstLeaf.id
             recorder.selected = [firstLeaf.id]

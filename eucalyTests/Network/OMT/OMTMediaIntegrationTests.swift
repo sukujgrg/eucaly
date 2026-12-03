@@ -61,8 +61,7 @@ final class OMTMediaIntegrationTests: XCTestCase {
             try await until("decoded red PDF page") { picture.events.state.pictures.contains { $0.pixel.isRed } }
             XCTAssertEqual(nativeCount, 1); XCTAssertTrue(outputs.isOpen(native))
 
-            let imageSlide = Slide(index: 0, lines: [], label: "Green fixture", videoURL: nil,
-                pdfURL: nil, pdfPageIndex: nil, imageURL: image)
+            let imageSlide = Slide(index: 0, content: .image(image), label: "Green fixture")
             let previewBoundary = Self.now100ns
             outputs.program(session.outputSourceID).flow.setPreviewSlides([imageSlide])
             try await until("PDF stays live while a different image is in Preview") {
@@ -95,8 +94,7 @@ final class OMTMediaIntegrationTests: XCTestCase {
             audioProbe = sound
             try await sound.start()
             let videoBoundary = Self.now100ns
-            let videoSlide = Slide(index: 0, lines: [], label: "Moving stereo fixture", videoURL: video,
-                pdfURL: nil, pdfPageIndex: nil, imageURL: nil)
+            let videoSlide = Slide(index: 0, content: .video(video), label: "Moving stereo fixture")
             session.videoLoop = true
             XCTAssertTrue(session.setSlides([videoSlide])); session.requestCurrentProjection()
             let player = try XCTUnwrap(outputs.media(for: row.id)?.program)

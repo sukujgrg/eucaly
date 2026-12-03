@@ -147,8 +147,7 @@ final class WorkspaceWindowLifecycleTests: XCTestCase {
             let flow = outputs.program(id).flow
             flow.setCurrentSlides(LyricsParser.parseDocument("Verse\nRetained Current").slides,
                                   in: controller.session, lyricsSourceURL: lyricsURL)
-            flow.setPreviewSlides([Slide(index: 0, lines: [], label: "Image", videoURL: nil, pdfURL: nil,
-                                        pdfPageIndex: nil, imageURL: imageURL)])
+            flow.setPreviewSlides([Slide(index: 0, content: .image(imageURL), label: "Image")])
             flow.previewSource = .file(imageURL)
             controller.window?.performClose(nil)
         }

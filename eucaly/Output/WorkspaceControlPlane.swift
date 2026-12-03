@@ -469,8 +469,10 @@ final class WorkspaceControlPlane {
         case .toggleBackgroundVisual(let workspaceID),
              .setBackgroundVisualVisible(let workspaceID, _):
             guard workspaceExists(workspaceID) else { return .unknownWorkspace(workspaceID) }
-            guard let session = outputs.preparedSession(workspace: workspaceID) else { return .emptyCurrent }
-            guard session.hasAvailableBackgroundVisual else { return .noBackgroundVisual }
+            guard outputs.preparedSession(workspace: workspaceID) != nil else { return .emptyCurrent }
+            guard outputs.backgroundVisualState(workspace: workspaceID).hasAvailableVisual else {
+                return .noBackgroundVisual
+            }
             guard outputs.profiles.isEditable else { return .recoveryModeActive }
             return nil
 
@@ -726,8 +728,8 @@ final class WorkspaceControlPlane {
                 }
                 return .executed(snapshot())
             }
-            let visible = outputs.backgroundVisualVisibility(workspace: workspaceID) ?? session.isBackgroundVisualVisible
-            guard outputs.setAudienceBackgroundVisibility(!visible, for: session) else {
+            let state = outputs.backgroundVisualState(workspace: workspaceID)
+            guard outputs.setAudienceBackgroundVisibility(!state.isVisible, for: session) else {
                 return .rejected(.appearanceEditRejected(outputs.outputIssue(workspace: workspaceID) ?? "Appearance edit could not be saved."))
             }
             return .executed(snapshot())
@@ -966,10 +968,10 @@ final class WorkspaceControlPlane {
             actionTitle: session?.videoPlaybackActionTitle ?? "Pause"
         )
 
-        let profileVisualVisibility = outputs.backgroundVisualVisibility(workspace: workspaceID)
+        let visualState = outputs.backgroundVisualState(workspace: workspaceID)
         let backgroundVisual = WorkspaceStatusSnapshot.BackgroundVisual(
-            hasAvailableVisual: session?.hasAvailableBackgroundVisual ?? (profileVisualVisibility != nil),
-            isVisible: profileVisualVisibility ?? (session?.isBackgroundVisualVisible ?? false)
+            hasAvailableVisual: visualState.hasAvailableVisual,
+            isVisible: visualState.isVisible
         )
 
         let audioState: WorkspaceStatusSnapshot.BackgroundAudio.PlaybackState = {

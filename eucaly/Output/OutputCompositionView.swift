@@ -47,13 +47,25 @@ struct OutputCompositionView: View {
                        session: PresentationSession, size: CGSize) -> some View {
         // Native PDFKit retains its parsed document across pages of one accepted
         // source. Explicit reloads and workspace transfers bring a new source ID.
-        let identity = slide.pdfURL != nil ? snapshot.acceptedPDF?.id ?? slide.id : slide.id
+        let identity: UUID
+        let isVideo: Bool
+        switch slide.content {
+        case .pdf:
+            identity = snapshot.acceptedPDF?.id ?? slide.id
+            isVideo = false
+        case .video:
+            identity = slide.id
+            isVideo = true
+        case .lyrics, .image, .capturedWindow:
+            identity = slide.id
+            isVideo = false
+        }
         return OutputMediaSlideView(slide: slide, snapshot: snapshot, session: session,
                              runtime: coordinator.program(session.outputSourceID).media,
                              showsBackground: profile.background.whenMediaShown).id(identity)
             .frame(width: size.width, height: size.height)
             .overlay(alignment: .bottomLeading) {
-                if profile.kind == .confidence && slide.videoURL != nil {
+                if profile.kind == .confidence && isVideo {
                     OutputConfidencePlaybackStatus(progress: session.playbackProgress,
                                                    typography: profile.typography(for: .footer), size: size)
                 }
@@ -93,14 +105,18 @@ struct OutputMediaSlideView: View {
     var body: some View {
         ZStack {
             if !showsBackground { Color.black }
-            if let windowID = slide.captureWindowID { WindowCaptureSlideView(windowID: windowID, showsOperatorMessages: false) }
-            else if slide.videoURL != nil { AVPlayerViewRepresentable(player: runtime.program, isMuted: session.videoMuted, isFill: session.videoFill) }
-            else if slide.pdfURL != nil, let page = slide.pdfPageIndex {
+            switch slide.content {
+            case .capturedWindow(let windowID):
+                WindowCaptureSlideView(windowID: windowID, showsOperatorMessages: false)
+            case .video:
+                AVPlayerViewRepresentable(player: runtime.program, isMuted: session.videoMuted, isFill: session.videoFill)
+            case .pdf(_, let page):
                 PDFSlideView(source: snapshot.acceptedPDF, pageIndex: page)
-            }
-            else if let url = slide.imageURL {
+            case .image(let url):
                 ImageSlideView(url: url, backgroundColour: showsBackground ? .clear : .black,
                                contentIdentity: ProjectionImageContentIdentity(snapshot: snapshot))
+            case .lyrics:
+                EmptyView()
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
     }

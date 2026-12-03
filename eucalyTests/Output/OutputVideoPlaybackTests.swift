@@ -135,12 +135,8 @@ final class OutputVideoPlaybackTests: XCTestCase {
         )
         let videoSlide = Slide(
             index: 0,
-            lines: [],
-            label: "Replay fixture",
-            videoURL: URL(fileURLWithPath: "/tmp/eucaly-replay-guard.mov"),
-            pdfURL: nil,
-            pdfPageIndex: nil,
-            imageURL: nil
+            content: .video(URL(fileURLWithPath: "/tmp/eucaly-replay-guard.mov")),
+            label: "Replay fixture"
         )
         session.videoPaused = false
         session.setSlides([videoSlide])
@@ -227,8 +223,7 @@ final class OutputVideoPlaybackTests: XCTestCase {
         defer { outputs.stopAllOutputs() }
         let session = PresentationSession(projectionDisplays: displays, outputCoordinator: outputs)
         session.videoPaused = true
-        let slide = Slide(index: 0, lines: [], label: "Video fixture", videoURL: url,
-                          pdfURL: nil, pdfPageIndex: nil, imageURL: nil)
+        let slide = Slide(index: 0, content: .video(url), label: "Video fixture")
 
         var runtime: OutputMediaRuntime? = OutputMediaRuntime()
         weak var weakRuntime = runtime
@@ -281,8 +276,7 @@ final class OutputVideoPlaybackTests: XCTestCase {
         }
         func load(_ url: URL, into session: PresentationSession) {
             session.videoPaused = true
-            session.setSlides([.init(index: 0, lines: [], label: "Video fixture", videoURL: url,
-                pdfURL: nil, pdfPageIndex: nil, imageURL: nil)])
+            session.setSlides([Slide(index: 0, content: .video(url), label: "Video fixture")])
             session.showSlides()
         }
     }

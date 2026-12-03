@@ -27,8 +27,7 @@ final class AcceptedPDFOutputTests: XCTestCase {
                     else { try writePDF(to: url, pageCount: 3) }
                     let requester = try XCTUnwrap(fixture.outputs.profiles.addWorkspace(name: "Picker"))
                     _ = fixture.capture.beginPickerRequest(workspaceID: requester, replacementProblem: { nil })
-                    fixture.session.setSlides([.init(index: 0, lines: [], label: "Picked window",
-                        videoURL: nil, pdfURL: nil, pdfPageIndex: nil, imageURL: nil, captureWindowID: 42)])
+                    fixture.session.setSlides([Slide(index: 0, content: .capturedWindow(42), label: "Picked window")])
                     fixture.session.requestCurrentProjection()
                     try await settle(host)
 

@@ -30,10 +30,10 @@ final class NetworkWorkspaceTransferTests: XCTestCase {
             let homeAccepted = outputs.snapshot(for: row.id), otherAccepted = outputs.snapshot(for: peer.id)
             let saved = store.document
             let candidates = [
-                Slide(index: 0, lines: [.init(kind: .verse, languageTag: "", text: String(repeating: "A", count: 32_769))], label: "Oversized", videoURL: nil, pdfURL: nil, pdfPageIndex: nil, imageURL: nil),
-                Slide(index: 0, lines: [.init(kind: .verse, languageTag: "", text: String(repeating: "\"", count: 32_768))], label: "Escaped", videoURL: nil, pdfURL: nil, pdfPageIndex: nil, imageURL: nil),
-                Slide(index: 0, lines: [.init(kind: .verse, languageTag: "", text: "Text")], label: String(repeating: "A", count: 513), videoURL: nil, pdfURL: nil, pdfPageIndex: nil, imageURL: nil),
-                Slide(index: 0, lines: (0..<33).map { _ in .init(kind: .verse, languageTag: "", text: "Text") }, label: "Too many", videoURL: nil, pdfURL: nil, pdfPageIndex: nil, imageURL: nil)
+                Slide(index: 0, content: .lyrics([.init(kind: .verse, languageTag: "", text: String(repeating: "A", count: 32_769))]), label: "Oversized"),
+                Slide(index: 0, content: .lyrics([.init(kind: .verse, languageTag: "", text: String(repeating: "\"", count: 32_768))]), label: "Escaped"),
+                Slide(index: 0, content: .lyrics([.init(kind: .verse, languageTag: "", text: "Text")]), label: String(repeating: "A", count: 513)),
+                Slide(index: 0, content: .lyrics((0..<33).map { _ in .init(kind: .verse, languageTag: "", text: "Text") }), label: "Too many")
             ]
             for candidate in candidates {
                 home.setSlides([candidate])
@@ -314,7 +314,7 @@ final class NetworkWorkspaceTransferTests: XCTestCase {
 
         let videoURL = try await Task.detached { try await NetworkRegressionTests.makePortraitVideoFixture() }.value
         defer { try? FileManager.default.removeItem(at: videoURL) }
-        b.setSlides([.init(index: 0, lines: [], label: "Video", videoURL: videoURL, pdfURL: nil, pdfPageIndex: nil, imageURL: nil)])
+        b.setSlides([.init(index: 0, content: .video(videoURL), label: "Video")])
         b.videoLoop = true; b.showSlides()
         try await until { sender.submissions.last?.foreground?.pixelBuffer != nil }
         XCTAssertNotNil(outputs.media(for: row.id)?.program)

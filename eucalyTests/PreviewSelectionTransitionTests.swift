@@ -244,16 +244,16 @@ final class PreviewSelectionTransitionTests: XCTestCase {
             case .pdf:
                 flow.setPreviewPDFSource(PDFSlideSource(url: url(for: kind), pageCount: 250))
             case .image:
-                flow.setPreviewSlides([Slide(index: 1, lines: [], label: "Image", videoURL: nil, pdfURL: nil, pdfPageIndex: nil, imageURL: url(for: kind), captureWindowID: nil)])
+                flow.setPreviewSlides([Slide(index: 1, content: .image(url(for: kind)), label: "Image")])
             case .video:
-                flow.setPreviewSlides([Slide(index: 1, lines: [], label: "Video", videoURL: url(for: kind), pdfURL: nil, pdfPageIndex: nil, imageURL: nil, captureWindowID: nil)])
+                flow.setPreviewSlides([Slide(index: 1, content: .video(url(for: kind)), label: "Video")])
             case .window:
                 flow.setPreviewSlides([Self.windowSlide(41)])
             }
         }
 
         static func windowSlide(_ id: CGWindowID) -> Slide {
-            Slide(index: 1, lines: [], label: "Window", videoURL: nil, pdfURL: nil, pdfPageIndex: nil, imageURL: nil, captureWindowID: id)
+            Slide(index: 1, content: .capturedWindow(id), label: "Window")
         }
 
         func assertCurrentUnchanged(file: StaticString = #filePath, line: UInt = #line) {

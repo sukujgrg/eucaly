@@ -210,23 +210,13 @@ final class PresentationFlowTests: XCTestCase {
             let originalSlides = [
                 Slide(
                     index: 1,
-                    lines: [SlideLine(kind: .verse, languageTag: "", text: "Verse 1")],
-                    label: "Verse 1",
-                    videoURL: nil,
-                    pdfURL: nil,
-                    pdfPageIndex: nil,
-                    imageURL: nil,
-                    captureWindowID: nil
+                    content: .lyrics([SlideLine(kind: .verse, languageTag: "", text: "Verse 1")]),
+                    label: "Verse 1"
                 ),
                 Slide(
                     index: 2,
-                    lines: [SlideLine(kind: .chorus, languageTag: "", text: "Chorus")],
-                    label: "Chorus",
-                    videoURL: nil,
-                    pdfURL: nil,
-                    pdfPageIndex: nil,
-                    imageURL: nil,
-                    captureWindowID: nil
+                    content: .lyrics([SlideLine(kind: .chorus, languageTag: "", text: "Chorus")]),
+                    label: "Chorus"
                 )
             ]
 
@@ -235,23 +225,13 @@ final class PresentationFlowTests: XCTestCase {
             let rebuiltSlides = [
                 Slide(
                     index: 1,
-                    lines: [SlideLine(kind: .verse, languageTag: "", text: "Verse 1 updated")],
-                    label: "Verse 1",
-                    videoURL: nil,
-                    pdfURL: nil,
-                    pdfPageIndex: nil,
-                    imageURL: nil,
-                    captureWindowID: nil
+                    content: .lyrics([SlideLine(kind: .verse, languageTag: "", text: "Verse 1 updated")]),
+                    label: "Verse 1"
                 ),
                 Slide(
                     index: 2,
-                    lines: [SlideLine(kind: .chorus, languageTag: "", text: "Chorus updated")],
-                    label: "Chorus",
-                    videoURL: nil,
-                    pdfURL: nil,
-                    pdfPageIndex: nil,
-                    imageURL: nil,
-                    captureWindowID: nil
+                    content: .lyrics([SlideLine(kind: .chorus, languageTag: "", text: "Chorus updated")]),
+                    label: "Chorus"
                 )
             ]
 
@@ -506,19 +486,14 @@ final class PresentationFlowTests: XCTestCase {
         (0..<count).map { index in
             Slide(
                 index: index + 1,
-                lines: [
+                content: .lyrics([
                     SlideLine(
                         kind: .verse,
                         languageTag: "",
                         text: "Slide \(index + 1)"
                     )
-                ],
-                label: "Slide \(index + 1)",
-                videoURL: nil,
-                pdfURL: nil,
-                pdfPageIndex: nil,
-                imageURL: nil,
-                captureWindowID: nil
+                ]),
+                label: "Slide \(index + 1)"
             )
         }
     }

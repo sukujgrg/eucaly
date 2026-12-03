@@ -647,8 +647,7 @@ final class SidebarControlLayoutTests: XCTestCase {
         await fixture.controller.pendingLibraryPreparationForTests?.value
         fixture.window.contentView?.layoutSubtreeIfNeeded()
         let currentID = UUID()
-        fixture.session.setSlides([Slide(id: currentID, index: 1, lines: [], label: "Current",
-            videoURL: nil, pdfURL: nil, pdfPageIndex: nil, imageURL: nil)])
+        fixture.session.setSlides([Slide(id: currentID, index: 1, content: .lyrics([]), label: "Current")])
         let outlines = nativeViews(NSOutlineView.self, in: fixture.controller.view)
         let library = try XCTUnwrap(outlines.first { $0.accessibilityIdentifier() == "sidebar.library.outline" })
         let audio = try XCTUnwrap(outlines.first { $0.accessibilityIdentifier() == "sidebar.audio.outline" })
@@ -696,8 +695,7 @@ final class SidebarControlLayoutTests: XCTestCase {
         await fixture.controller.pendingLibraryPreparationForTests?.value
         fixture.window.contentView?.layoutSubtreeIfNeeded()
         let currentID = UUID()
-        fixture.session.setSlides([Slide(id: currentID, index: 1, lines: [], label: "Current",
-            videoURL: nil, pdfURL: nil, pdfPageIndex: nil, imageURL: nil)])
+        fixture.session.setSlides([Slide(id: currentID, index: 1, content: .lyrics([]), label: "Current")])
         let outlines = nativeViews(NSOutlineView.self, in: fixture.controller.view)
         var expectedTrashRequests: [URL] = []
         var nativeEventNumber = 0

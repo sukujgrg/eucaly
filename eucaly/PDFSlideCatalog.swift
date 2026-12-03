@@ -102,13 +102,8 @@ nonisolated enum PDFSlideCatalog {
         return Slide(
             id: stableSlideID(urlDigest: urlDigest, pageIndex: pageIndex),
             index: pageIndex + 1,
-            lines: [],
-            label: pageLabel(pageIndex: pageIndex, filename: filename),
-            videoURL: nil,
-            pdfURL: url,
-            pdfPageIndex: pageIndex,
-            imageURL: nil,
-            captureWindowID: nil
+            content: .pdf(url: url, pageIndex: pageIndex),
+            label: pageLabel(pageIndex: pageIndex, filename: filename)
         )
     }
 }

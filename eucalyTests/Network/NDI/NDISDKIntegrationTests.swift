@@ -52,8 +52,7 @@ final class NDISDKIntegrationTests: XCTestCase {
                 XCTAssertEqual(Array(UnsafeBufferPointer(start: p + offset, count: 4)), index == 0 ? [0, 0, 128, 128] : [128, 0, 0, 128])
             }
             for (session, url) in zip([home, peer], fixtures) {
-                session.setSlides([.init(index: 0, lines: [], label: "Translucent image", videoURL: nil,
-                    pdfURL: nil, pdfPageIndex: nil, imageURL: url)])
+                session.setSlides([.init(index: 0, content: .image(url), label: "Translucent image")])
             }
         } else {
             home.setSlides(LyricsParser.parseDocument("Verse\nHome · தமிழ் · Ελληνικά · العربية").slides)
@@ -550,7 +549,7 @@ final class NDISDKIntegrationTests: XCTestCase {
         peer.setSlides(LyricsParser.parseDocument("Verse\nOnline · தமிழ்").slides)
         defer { outputs.stop() }
         session.videoLoop = true
-        session.setSlides([Slide(index: 0, lines: [], label: "Video", videoURL: url, pdfURL: nil, pdfPageIndex: nil, imageURL: nil)])
+        session.setSlides([Slide(index: 0, content: .video(url), label: "Video")])
         session.showSlides()
         let player = try XCTUnwrap(outputs.media.program)
         try await until("NDI-only video sending") { (router.statistics[destination.id]?.submittedFrames ?? 0) > 3 || !router.state(destination.id).active }

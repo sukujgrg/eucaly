@@ -312,7 +312,7 @@ final class OutputRenderingTests: XCTestCase {
         let a = PresentationSession(projectionDisplays: displays, outputCoordinator: outputs)
         let b = PresentationSession(projectionDisplays: displays, outputCoordinator: outputs)
         let url = URL(fileURLWithPath: "/tmp/eucaly-media-runtime-test.mov")
-        a.setSlides([.init(index: 1, lines: [], label: "Video", videoURL: url, pdfURL: nil, pdfPageIndex: nil, imageURL: nil)])
+        a.setSlides([Slide(index: 1, content: .video(url), label: "Video")])
         a.showSlides()
         let player = try XCTUnwrap(outputs.media.program)
         outputs.refreshMedia(); XCTAssertTrue(outputs.media.program === player)

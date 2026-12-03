@@ -90,8 +90,7 @@ final class NetworkToolbarRoutingTests: XCTestCase {
         let f = Fixture(); defer { f.outputs.stopAllOutputs() }
         f.a.setSlides(lyrics("House live")); f.a.showSlides()
         let online = f.outputs.session(workspace: f.online)
-        online.setSlides([.init(index: 0, lines: [], label: "Picked Window", videoURL: nil, pdfURL: nil, pdfPageIndex: nil,
-                               imageURL: nil, captureWindowID: 42)])
+        online.setSlides([Slide(index: 0, content: .capturedWindow(42), label: "Picked Window")])
         let controls = OutputQuickControlsController(outputs: f.outputs, workspaceID: f.house, manageOutputs: {})
         let action = try item("Move to Online", in: controls.network.menu)
         let original = f.outputs.destination(f.network), current = f.outputs.snapshot(for: f.network).current

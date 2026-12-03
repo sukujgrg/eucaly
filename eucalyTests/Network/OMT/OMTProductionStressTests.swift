@@ -124,8 +124,7 @@ final class OMTProductionHarnessTests: XCTestCase {
         let firstGeneration = try XCTUnwrap(senders.first?.generation)
         var snapshot = OutputContentSnapshot()
         snapshot.source = OutputWorkspaceRecord.primaryID; snapshot.kind = .pdf
-        snapshot.localMedia = .init(index: 0, lines: [], label: "Missing accepted bytes", videoURL: nil,
-            pdfURL: folder.appendingPathComponent("not-loaded.pdf"), pdfPageIndex: 0, imageURL: nil)
+        snapshot.localMedia = Slide(index: 0, content: .pdf(url: folder.appendingPathComponent("not-loaded.pdf"), pageIndex: 0), label: "Missing accepted bytes")
         // The real broker rejects a workspace PDF without accepted bytes. The
         // fake child exits normally, reproducing the missing-helper-failure gap.
         router.publish(snapshot, document: store.document, media: OutputMediaRuntime(), audioSession: nil)
@@ -422,7 +421,7 @@ private final class OMTProductionRun {
             session.showSlides()
         case "image":
             let url = try readable((command["path"] as? String).map { URL(fileURLWithPath: $0) } ?? fixtures.image)
-            flow.setPreviewSlides([.init(index: 0, lines: [], label: "\(workspace) IMAGE CURRENT", videoURL: nil, pdfURL: nil, pdfPageIndex: nil, imageURL: url)])
+            flow.setPreviewSlides([Slide(index: 0, content: .image(url), label: "\(workspace) IMAGE CURRENT")])
             try commitPreview(in: session, show: true)
         case "pdf":
             let url = try readable((command["path"] as? String).map { URL(fileURLWithPath: $0) } ?? fixtures.pdf)
@@ -563,7 +562,7 @@ private final class OMTProductionRun {
     private func loadVideo(_ url: URL, in session: PresentationSession) throws {
         let flow = outputs.program(session.outputSourceID).flow
         session.videoLoop = true; session.videoPaused = false; session.videoMuted = false
-        flow.setPreviewSlides([.init(index: 0, lines: [], label: url.lastPathComponent, videoURL: url, pdfURL: nil, pdfPageIndex: nil, imageURL: nil)])
+        flow.setPreviewSlides([Slide(index: 0, content: .video(url), label: url.lastPathComponent)])
         try commitPreview(in: session, show: false)
     }
     private func positionMusic(in session: PresentationSession, destination: UUID, seconds: Double) async throws {

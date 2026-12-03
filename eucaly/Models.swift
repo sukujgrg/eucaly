@@ -1,7 +1,7 @@
 import Foundation
 import CoreGraphics
 
-nonisolated enum SectionKind: String, CaseIterable, Identifiable {
+nonisolated enum SectionKind: String, CaseIterable, Identifiable, Sendable {
     case intro = "Intro"
     case verse = "Verse"
     case chorus = "Chorus"
@@ -152,7 +152,7 @@ nonisolated enum LyricsSectionCatalog {
     }
 }
 
-nonisolated struct SlideLine: Identifiable, Hashable {
+nonisolated struct SlideLine: Identifiable, Hashable, Sendable {
     let id = UUID()
     let kind: SectionKind
     let languageTag: String
@@ -163,7 +163,34 @@ nonisolated struct SlideLine: Identifiable, Hashable {
     }
 }
 
-nonisolated struct Slide: Identifiable, Equatable {
+nonisolated enum SlideContent: Equatable, Sendable {
+    case lyrics([SlideLine])
+    case video(URL)
+    case pdf(url: URL, pageIndex: Int)
+    case image(URL)
+    case capturedWindow(CGWindowID)
+
+    var mediaKind: Slide.MediaKind {
+        switch self {
+        case .lyrics: return .lyrics
+        case .video: return .video
+        case .pdf: return .pdf
+        case .image: return .image
+        case .capturedWindow: return .capturedWindow
+        }
+    }
+
+    var fileURL: URL? {
+        switch self {
+        case .video(let url), .pdf(let url, _), .image(let url):
+            return url
+        case .lyrics, .capturedWindow:
+            return nil
+        }
+    }
+}
+
+nonisolated struct Slide: Identifiable, Equatable, Sendable {
     enum MediaKind: String, Codable, Equatable, Hashable, Sendable {
         case lyrics
         case video
@@ -174,48 +201,57 @@ nonisolated struct Slide: Identifiable, Equatable {
 
     let id: UUID
     let index: Int
-    let lines: [SlideLine]
+    let content: SlideContent
     let label: String?
-    let videoURL: URL?
-    let pdfURL: URL?
-    let pdfPageIndex: Int?
-    let imageURL: URL?
-    let captureWindowID: CGWindowID?
 
     var title: String { label ?? "Slide \(index)" }
+    var mediaKind: MediaKind { content.mediaKind }
+    var fileURL: URL? { content.fileURL }
 
-    var mediaKind: MediaKind {
-        if videoURL != nil { return .video }
-        if pdfURL != nil { return .pdf }
-        if imageURL != nil { return .image }
-        if captureWindowID != nil { return .capturedWindow }
-        return .lyrics
+    var lines: [SlideLine] {
+        if case .lyrics(let lines) = content { return lines }
+        return []
+    }
+
+    var videoURL: URL? {
+        if case .video(let url) = content { return url }
+        return nil
+    }
+
+    var pdfURL: URL? {
+        if case .pdf(let url, _) = content { return url }
+        return nil
+    }
+
+    var pdfPageIndex: Int? {
+        if case .pdf(_, let pageIndex) = content { return pageIndex }
+        return nil
+    }
+
+    var imageURL: URL? {
+        if case .image(let url) = content { return url }
+        return nil
+    }
+
+    var captureWindowID: CGWindowID? {
+        if case .capturedWindow(let windowID) = content { return windowID }
+        return nil
     }
 
     init(
         id: UUID = UUID(),
         index: Int,
-        lines: [SlideLine],
-        label: String?,
-        videoURL: URL?,
-        pdfURL: URL?,
-        pdfPageIndex: Int?,
-        imageURL: URL?,
-        captureWindowID: CGWindowID? = nil
+        content: SlideContent,
+        label: String? = nil
     ) {
         self.id = id
         self.index = index
-        self.lines = lines
+        self.content = content
         self.label = label
-        self.videoURL = videoURL
-        self.pdfURL = pdfURL
-        self.pdfPageIndex = pdfPageIndex
-        self.imageURL = imageURL
-        self.captureWindowID = captureWindowID
     }
 }
 
-nonisolated struct LyricsDocument {
+nonisolated struct LyricsDocument: Sendable {
     var slides: [Slide]
     var metadata: [String: String] = [:]
 }

@@ -470,9 +470,11 @@ final class LyricsLayoutRenderingTests: XCTestCase {
         }
         let a = try thumbnail(slide, first)
         let b = try thumbnail(slide, second)
-        let primaryOnly = Slide(index: slide.index,
-            lines: slide.lines.filter { OutputContentAdapter.role(for: $0) == .primary },
-            label: slide.label, videoURL: nil, pdfURL: nil, pdfPageIndex: nil, imageURL: nil)
+        let primaryOnly = Slide(
+            index: slide.index,
+            content: .lyrics(slide.lines.filter { OutputContentAdapter.role(for: $0) == .primary }),
+            label: slide.label
+        )
         let expected = try thumbnail(primaryOnly, second)
         let boundsA = try XCTUnwrap(whiteBounds(in: a, xRange: 0..<a.pixelsWide))
         let boundsB = try XCTUnwrap(whiteBounds(in: b, xRange: 0..<b.pixelsWide))

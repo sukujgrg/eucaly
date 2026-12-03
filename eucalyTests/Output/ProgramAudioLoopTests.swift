@@ -20,8 +20,7 @@ final class ProgramAudioLoopTests: XCTestCase {
         let audio = NetworkProgramAudio(), received = LoopProgramAudio()
         defer { audio.stop(); outputs.stopAllOutputs() }
         audio.sourceFailed = { received.fail($0) }
-        session.setSlides([Slide(index: 0, lines: [], label: "Loop", videoURL: url,
-            pdfURL: nil, pdfPageIndex: nil, imageURL: nil)])
+        session.setSlides([Slide(index: 0, content: .video(url), label: "Loop")])
         session.videoLoop = true
         session.videoPaused = true
         session.showSlides()

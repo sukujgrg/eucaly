@@ -292,7 +292,7 @@ final class WorkspaceOutputTests: XCTestCase {
         let f = Fixture(); defer { f.outputs.stopAllOutputs() }
         let url = URL(fileURLWithPath: "/tmp/accepted-native-identity.png")
         func image() -> Slide {
-            .init(index: 0, lines: [], label: "Image", videoURL: nil, pdfURL: nil, pdfPageIndex: nil, imageURL: url)
+            Slide(index: 0, content: .image(url), label: "Image")
         }
         f.a.setSlides([image()]); f.a.showSlides()
         let accepted = try XCTUnwrap(ProjectionImageContentIdentity(snapshot: f.outputs.snapshot(for: f.network)))
@@ -635,8 +635,7 @@ final class WorkspaceOutputTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: url) }
         let f = Fixture(); defer { f.outputs.stopAllOutputs() }
         XCTAssertNil(f.store.setEnabled(false, for: f.house))
-        let slide = Slide(index: 0, lines: [], label: "Accepted video", videoURL: url,
-                          pdfURL: nil, pdfPageIndex: nil, imageURL: nil)
+        let slide = Slide(index: 0, content: .video(url), label: "Accepted video")
         f.a.videoPaused = true
         f.a.setSlides([slide]); f.a.showSlides()
         let player = try XCTUnwrap(f.outputs.media(for: f.network)?.program)
@@ -915,10 +914,10 @@ final class WorkspaceOutputTests: XCTestCase {
         }
     }
     private func video(_ name: String) -> Slide {
-        Slide(index: 0, lines: [], label: name, videoURL: URL(fileURLWithPath: "/tmp/workspace-\(name).mov"), pdfURL: nil, pdfPageIndex: nil, imageURL: nil)
+        Slide(index: 0, content: .video(URL(fileURLWithPath: "/tmp/workspace-\(name).mov")), label: name)
     }
     private func pickedWindow() -> Slide {
-        Slide(index: 0, lines: [], label: "Picked Window", videoURL: nil, pdfURL: nil, pdfPageIndex: nil, imageURL: nil, captureWindowID: 42)
+        Slide(index: 0, content: .capturedWindow(42), label: "Picked Window")
     }
     @MainActor private final class Fixture {
         let store: OutputProfileStore

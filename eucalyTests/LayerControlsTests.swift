@@ -171,16 +171,16 @@ final class LayerControlsTests: XCTestCase {
     func testIsLyricsSlideDetection() async {
         let result = await MainActor.run { () -> (lyricsIsLyrics: Bool, imageIsLyrics: Bool, pdfIsLyrics: Bool, videoIsLyrics: Bool) in
             let lyricsLine = SlideLine(kind: .verse, languageTag: "Default", text: "Test lyrics")
-            let lyricsSlide = Slide(index: 0, lines: [lyricsLine], label: nil, videoURL: nil, pdfURL: nil, pdfPageIndex: nil, imageURL: nil, captureWindowID: nil)
+            let lyricsSlide = Slide(index: 0, content: .lyrics([lyricsLine]))
 
             let imageURL = URL(fileURLWithPath: "/tmp/test.jpg")
-            let imageSlide = Slide(index: 0, lines: [], label: nil, videoURL: nil, pdfURL: nil, pdfPageIndex: nil, imageURL: imageURL, captureWindowID: nil)
+            let imageSlide = Slide(index: 0, content: .image(imageURL))
 
             let pdfURL = URL(fileURLWithPath: "/tmp/test.pdf")
-            let pdfSlide = Slide(index: 0, lines: [], label: nil, videoURL: nil, pdfURL: pdfURL, pdfPageIndex: 0, imageURL: nil, captureWindowID: nil)
+            let pdfSlide = Slide(index: 0, content: .pdf(url: pdfURL, pageIndex: 0))
 
             let videoURL = URL(fileURLWithPath: "/tmp/test.mp4")
-            let videoSlide = Slide(index: 0, lines: [], label: nil, videoURL: videoURL, pdfURL: nil, pdfPageIndex: nil, imageURL: nil, captureWindowID: nil)
+            let videoSlide = Slide(index: 0, content: .video(videoURL))
 
             // Helper to check if slide is lyrics (no media URLs)
             func isLyricsSlide(_ slide: Slide) -> Bool {
@@ -215,7 +215,7 @@ final class LayerControlsTests: XCTestCase {
 
             // Load lyrics slide
             let lyricsLine = SlideLine(kind: .verse, languageTag: "Default", text: "Test")
-            let lyricsSlide = Slide(index: 0, lines: [lyricsLine], label: nil, videoURL: nil, pdfURL: nil, pdfPageIndex: nil, imageURL: nil, captureWindowID: nil)
+            let lyricsSlide = Slide(index: 0, content: .lyrics([lyricsLine]))
             session.slides = [lyricsSlide]
             session.currentSlideID = lyricsSlide.id
 
@@ -238,19 +238,19 @@ final class LayerControlsTests: XCTestCase {
 
             // Test image slide
             let imageURL = URL(fileURLWithPath: "/tmp/test.jpg")
-            let imageSlide = Slide(index: 0, lines: [], label: nil, videoURL: nil, pdfURL: nil, pdfPageIndex: nil, imageURL: imageURL, captureWindowID: nil)
+            let imageSlide = Slide(index: 0, content: .image(imageURL))
             let imageIsLyrics = imageSlide.videoURL == nil && imageSlide.pdfURL == nil && imageSlide.imageURL == nil
             let imageBlack = session.areSlidesVisible && !imageIsLyrics
 
             // Test PDF slide
             let pdfURL = URL(fileURLWithPath: "/tmp/test.pdf")
-            let pdfSlide = Slide(index: 0, lines: [], label: nil, videoURL: nil, pdfURL: pdfURL, pdfPageIndex: 0, imageURL: nil, captureWindowID: nil)
+            let pdfSlide = Slide(index: 0, content: .pdf(url: pdfURL, pageIndex: 0))
             let pdfIsLyrics = pdfSlide.videoURL == nil && pdfSlide.pdfURL == nil && pdfSlide.imageURL == nil
             let pdfBlack = session.areSlidesVisible && !pdfIsLyrics
 
             // Test video slide
             let videoURL = URL(fileURLWithPath: "/tmp/test.mp4")
-            let videoSlide = Slide(index: 0, lines: [], label: nil, videoURL: videoURL, pdfURL: nil, pdfPageIndex: nil, imageURL: nil, captureWindowID: nil)
+            let videoSlide = Slide(index: 0, content: .video(videoURL))
             let videoIsLyrics = videoSlide.videoURL == nil && videoSlide.pdfURL == nil && videoSlide.imageURL == nil
             let videoBlack = session.areSlidesVisible && !videoIsLyrics
 
@@ -276,7 +276,7 @@ final class LayerControlsTests: XCTestCase {
 
             // When slides are hidden, black background should NOT show
             let imageURL = URL(fileURLWithPath: "/tmp/test.jpg")
-            let imageSlide = Slide(index: 0, lines: [], label: nil, videoURL: nil, pdfURL: nil, pdfPageIndex: nil, imageURL: imageURL, captureWindowID: nil)
+            let imageSlide = Slide(index: 0, content: .image(imageURL))
             session.slides = [imageSlide]
             session.currentSlideID = imageSlide.id
 
@@ -335,11 +335,11 @@ final class LayerControlsTests: XCTestCase {
 
         let result = await MainActor.run { () -> (firstID: Slide.ID?, slide1ID: UUID, slide2ID: UUID, slide3ID: UUID) in
             let line1 = SlideLine(kind: .verse, languageTag: "Default", text: "Slide 1")
-            let slide1 = Slide(index: 0, lines: [line1], label: nil, videoURL: nil, pdfURL: nil, pdfPageIndex: nil, imageURL: nil, captureWindowID: nil)
+            let slide1 = Slide(index: 0, content: .lyrics([line1]))
             let line2 = SlideLine(kind: .verse, languageTag: "Default", text: "Slide 2")
-            let slide2 = Slide(index: 1, lines: [line2], label: nil, videoURL: nil, pdfURL: nil, pdfPageIndex: nil, imageURL: nil, captureWindowID: nil)
+            let slide2 = Slide(index: 1, content: .lyrics([line2]))
             let line3 = SlideLine(kind: .verse, languageTag: "Default", text: "Slide 3")
-            let slide3 = Slide(index: 2, lines: [line3], label: nil, videoURL: nil, pdfURL: nil, pdfPageIndex: nil, imageURL: nil, captureWindowID: nil)
+            let slide3 = Slide(index: 2, content: .lyrics([line3]))
 
             session.slides = [slide1, slide2, slide3]
             session.currentSlideID = slide1.id
@@ -367,9 +367,9 @@ final class LayerControlsTests: XCTestCase {
             let session = PresentationSession()
 
             let line1 = SlideLine(kind: .verse, languageTag: "Default", text: "Slide 1")
-            let slide1 = Slide(index: 0, lines: [line1], label: nil, videoURL: nil, pdfURL: nil, pdfPageIndex: nil, imageURL: nil, captureWindowID: nil)
+            let slide1 = Slide(index: 0, content: .lyrics([line1]))
             let line2 = SlideLine(kind: .verse, languageTag: "Default", text: "Slide 2")
-            let slide2 = Slide(index: 1, lines: [line2], label: nil, videoURL: nil, pdfURL: nil, pdfPageIndex: nil, imageURL: nil, captureWindowID: nil)
+            let slide2 = Slide(index: 1, content: .lyrics([line2]))
 
             session.slides = [slide1, slide2]
             session.currentSlideID = slide1.id
@@ -388,9 +388,9 @@ final class LayerControlsTests: XCTestCase {
             let session = PresentationSession()
 
             let line1 = SlideLine(kind: .verse, languageTag: "Default", text: "Slide 1")
-            let slide1 = Slide(index: 0, lines: [line1], label: nil, videoURL: nil, pdfURL: nil, pdfPageIndex: nil, imageURL: nil, captureWindowID: nil)
+            let slide1 = Slide(index: 0, content: .lyrics([line1]))
             let line2 = SlideLine(kind: .verse, languageTag: "Default", text: "Slide 2")
-            let slide2 = Slide(index: 1, lines: [line2], label: nil, videoURL: nil, pdfURL: nil, pdfPageIndex: nil, imageURL: nil, captureWindowID: nil)
+            let slide2 = Slide(index: 1, content: .lyrics([line2]))
 
             session.slides = [slide1, slide2]
             session.currentSlideID = slide2.id
