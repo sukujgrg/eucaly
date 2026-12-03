@@ -575,6 +575,52 @@ final class LyricsCleanupControllerTests: XCTestCase {
             "Empty notes scroll view must be hidden rather than stuck open"
         )
     }
+
+    func testApplyUpdatesControlsWhenUnmarkingMarkedTextProducesSourceOrBlankProposal() async throws {
+        for markedProposal in ["Source", " \n\t "] {
+            let fixture = CleanupReviewFixture()
+            defer { fixture.close() }
+            let controller = fixture.controller()
+            fixture.present(controller, source: "Source")
+            await controller.pendingTask?.value
+            let review = try XCTUnwrap(controller.reviewViewController)
+            let panel = try XCTUnwrap(fixture.panels.last)
+            panel.makeFirstResponder(review.proposedTextView)
+
+            XCTAssertTrue(review.applyButton.isEnabled)
+            XCTAssertTrue(review.optionButtons.allSatisfy(\.isEnabled))
+
+            let fullRange = NSRange(location: 0, length: (review.proposedTextView.string as NSString).length)
+            review.proposedTextView.setMarkedText(
+                markedProposal,
+                selectedRange: NSRange(location: (markedProposal as NSString).length, length: 0),
+                replacementRange: fullRange
+            )
+            XCTAssertTrue(review.proposedTextView.hasMarkedText())
+            XCTAssertEqual(review.proposedTextView.string, markedProposal)
+            XCTAssertTrue(
+                review.applyButton.isEnabled,
+                "Marked text does not emit textDidChange before Apply unmarks it"
+            )
+
+            review.applyButton.performClick(nil)
+
+            XCTAssertFalse(review.proposedTextView.hasMarkedText())
+            XCTAssertTrue(fixture.applied.isEmpty)
+            XCTAssertTrue(controller.isPresented)
+            XCTAssertFalse(
+                review.applyButton.isEnabled,
+                "Apply must disable when unmarkText() leaves a source-identical or blank proposal"
+            )
+            XCTAssertTrue(
+                review.optionButtons.allSatisfy { !$0.isEnabled },
+                "Manual edits differing from the generated proposal must disable cleanup options"
+            )
+            XCTAssertTrue(review.editingHint.stringValue.contains("Your edits are included"))
+            XCTAssertTrue(review.proposedTextView.isEditable)
+            XCTAssertTrue(review.resetButton.isEnabled)
+        }
+    }
 }
 
 @MainActor

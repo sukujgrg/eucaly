@@ -214,14 +214,20 @@ final class LyricsCleanupController {
     }
 
     private func apply(_ request: Request) {
-        guard active === request, case .ready(let result, let proposal) = request.phase else { return }
+        guard active === request, case .ready = request.phase else { return }
         guard isValid(request) else { markStale(request); return }
         request.review?.proposedTextView.unmarkText()
+        guard active === request, case .ready(let result, let proposal) = request.phase else { return }
         let text = request.review?.proposedTextView.string ?? proposal
         request.phase = .ready(result: result, proposal: text)
-        guard text != request.source, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard text != request.source, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            updateControls(request)
+            return
+        }
         guard request.apply(text) else {
+            guard active === request else { return }
             request.review?.setStatus("The editor couldn’t accept these changes. Your draft is unchanged; close this review and try again.", isError: true)
+            updateControls(request)
             return
         }
         finish(request)

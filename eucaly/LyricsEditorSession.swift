@@ -29,6 +29,12 @@ final class LyricsEditorSession: ObservableObject {
         case editing(Document)
     }
 
+    // Selective @Published mirrors of `state` so SwiftUI only invalidates on
+    // session/file lifecycle transitions instead of on every draft keystroke.
+    // `state` is the single authority; these mirrors are mutated exclusively
+    // inside `mutate(_:)`. `documentID` remains non-optional across `.inactive`
+    // (changing only when a new editing session begins) to preserve editor view
+    // identity, undo boundaries, and `.onChange(of: documentID)` behavior.
     @Published private(set) var documentID = UUID()
     @Published private(set) var sourceURL: URL?
     @Published private(set) var isEditing = false
