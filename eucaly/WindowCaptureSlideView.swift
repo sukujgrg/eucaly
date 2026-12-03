@@ -224,8 +224,8 @@ final class WindowCaptureSlideController: ObservableObject {
             registeredOwners.remove(ownerID)
             if case .starting(targetWindowID, ownerID) = captureState {
                 captureState = .failed(error.localizedDescription)
+                onClearFrame()
             }
-            onClearFrame()
             return false
         }
     }

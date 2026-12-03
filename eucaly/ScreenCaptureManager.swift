@@ -429,6 +429,7 @@ final class ScreenCaptureManager: NSObject, ObservableObject {
                     activeStreams.removeValue(forKey: windowID)
                     existing.fanout.removeAll()
                     if !(error is CancellationError) { reportCaptureFailure(error, windowID: windowID) }
+                    captureConsumersDidChange(windowID: windowID)
                     reconcileIdleResources()
                 }
                 throw error
@@ -452,6 +453,7 @@ final class ScreenCaptureManager: NSObject, ObservableObject {
         catch {
             fanout.removeAll()
             if !(error is CancellationError) { reportCaptureFailure(error, windowID: windowID) }
+            captureConsumersDidChange(windowID: windowID)
             reconcileIdleResources()
             throw error
         }
@@ -473,6 +475,7 @@ final class ScreenCaptureManager: NSObject, ObservableObject {
                 activeStreams.removeValue(forKey: windowID)
                 fanout.removeAll()
                 if !(error is CancellationError) { reportCaptureFailure(error, windowID: windowID) }
+                captureConsumersDidChange(windowID: windowID)
                 reconcileIdleResources()
             }
             throw error
@@ -509,6 +512,11 @@ final class ScreenCaptureManager: NSObject, ObservableObject {
         frameRateUpdates.removeAll()
         for capture in captures {
             capture.fanout.removeAll()
+        }
+        for windowID in Array(pendingSelectionReleases.keys) {
+            captureConsumersDidChange(windowID: windowID)
+        }
+        for capture in captures {
             _ = try? await capture.start.value
             try? await capture.stream.stopCapture()
         }
