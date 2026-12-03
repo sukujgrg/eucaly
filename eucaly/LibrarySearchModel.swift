@@ -181,7 +181,7 @@ final class LibrarySearchModel: ObservableObject {
         }
         if case .pending(let current, _, let lastCompleted) = searchState,
            current.generation == request.generation {
-            searchState = .pending(request: current, task: task, lastCompleted: lastCompleted)
+            transition(to: .pending(request: current, task: task, lastCompleted: lastCompleted))
         }
     }
 
