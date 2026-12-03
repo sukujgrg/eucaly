@@ -79,48 +79,22 @@ final class OutputQuickControlsController: NSObject, ObservableObject {
 
     private(set) var mountingState: MountingState = .parked(toolbar: .init(value: nil))
 
-    /// Window that presents the background open panel. The toolbar installs this
-    /// only while its toolbar is the window's mounted toolbar; unit tests set it
-    /// when exercising sheet admission.
+    /// Window that presents the background open panel. Updated exclusively via
+    /// `mount(on:toolbar:)`, `park(toolbar:)`, and `retire()`.
     var hostWindow: NSWindow? {
-        get {
-            switch mountingState {
-            case .mounted(let mount): return mount.window
-            case .parked, .retired: return nil
-            }
-        }
-        set {
-            guard !mountingState.isRetired else { return }
-            let toolbar = mountedToolbar
-            if let window = newValue {
-                mountingState = .mounted(WeakMount(window: window, toolbar: toolbar))
-            } else {
-                mountingState = .parked(toolbar: .init(value: toolbar))
-            }
+        switch mountingState {
+        case .mounted(let mount): return mount.window
+        case .parked, .retired: return nil
         }
     }
 
     /// Mounted toolbar identity used to refuse Choose… after an in-window switch
     /// parks these controls while a stale hostWindow might still point at the window.
     var mountedToolbar: NSToolbar? {
-        get {
-            switch mountingState {
-            case .parked(let ref): return ref.value
-            case .mounted(let mount): return mount.toolbar
-            case .retired: return nil
-            }
-        }
-        set {
-            guard !mountingState.isRetired else { return }
-            switch mountingState {
-            case .parked:
-                mountingState = .parked(toolbar: .init(value: newValue))
-            case .mounted(var mount):
-                mount.toolbar = newValue
-                mountingState = .mounted(mount)
-            case .retired:
-                break
-            }
+        switch mountingState {
+        case .parked(let ref): return ref.value
+        case .mounted(let mount): return mount.toolbar
+        case .retired: return nil
         }
     }
 
@@ -139,6 +113,7 @@ final class OutputQuickControlsController: NSObject, ObservableObject {
     private(set) var background = ToolbarMenuChrome()
     let outputs: OutputCoordinator
     let workspaceID: UUID?
+    var controlPlane: WorkspaceControlPlane?
     var store: OutputProfileStore { outputs.profiles }
     let manageOutputs: () -> Void
     let manageProfiles: () -> Void
@@ -180,6 +155,7 @@ final class OutputQuickControlsController: NSObject, ObservableObject {
 
     init(outputs: OutputCoordinator, workspaceID: UUID? = nil, manageOutputs: @escaping () -> Void,
          manageProfiles: @escaping () -> Void = {},
+         controlPlane: WorkspaceControlPlane? = nil,
          makeBackgroundPanel: @escaping @MainActor () -> NSOpenPanel = { NSOpenPanel() },
          createBackgroundBookmark: @escaping @Sendable (URL) -> String? = { SecurityScopedBookmarks.createBookmark(for: $0) },
          beginBackgroundSheet: @escaping @MainActor (NSOpenPanel, NSWindow, @escaping (NSApplication.ModalResponse) -> Void) -> Void = {
@@ -189,6 +165,7 @@ final class OutputQuickControlsController: NSObject, ObservableObject {
         self.workspaceID = workspaceID
             ?? outputs.focusedWorkspaceID
             ?? outputs.profiles.document.workspaces.first?.id
+        self.controlPlane = controlPlane
         self.manageOutputs = manageOutputs
         self.manageProfiles = manageProfiles
         self.createBackgroundBookmark = createBackgroundBookmark
@@ -378,7 +355,8 @@ final class OutputQuickControlsController: NSObject, ObservableObject {
         // Revalidate retained menu actions before preparing a session. Removed
         // workspaces and destinations must never be recreated by a stale menu.
         guard outputs.destination(destinationID)?.networkTechnology == technology else { return }
-        _ = outputs.moveOutput(destinationID, toWorkspace: targetWorkspaceID, reportingTo: workspaceID)
+        _ = (controlPlane ?? outputs.makeControlPlane())
+            .moveOutput(destinationID, toWorkspaceID: targetWorkspaceID, reportingTo: workspaceID)
         render()
     }
 
@@ -571,6 +549,7 @@ final class OutputQuickControlsController: NSObject, ObservableObject {
     }
     func retire() {
         mountingState = .retired
+        controlPlane = nil
         network.isEnabled = false
         appearance.isEnabled = false
         background.isEnabled = false

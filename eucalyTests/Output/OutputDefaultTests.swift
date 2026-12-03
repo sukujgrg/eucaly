@@ -213,9 +213,8 @@ final class OutputDefaultTests: XCTestCase {
         // ownership mismatch, not a dead temporary.
         let parked = NSToolbar(identifier: "eucaly.test.parked.\(UUID())")
         let foreign = NSToolbar(identifier: "eucaly.test.foreign.\(UUID())")
-        controls.mountedToolbar = parked
         fixture.window.toolbar = foreign
-        controls.hostWindow = fixture.window
+        controls.mount(on: fixture.window, toolbar: parked)
         try withExtendedLifetime(parked) {
             invoke(try item("Choose…", in: controls.background.menu))
             XCTAssertNil(completion, "Parked controls must not sheet on another workspace's window")
@@ -343,8 +342,6 @@ final class OutputDefaultTests: XCTestCase {
 
         window.toolbar = toolbar
         controls.mount(on: window, toolbar: toolbar)
-        controls.hostWindow = window
-        controls.mountedToolbar = toolbar
         XCTAssertTrue(controls.mountingState.isRetired)
         XCTAssertNil(controls.hostWindow)
         XCTAssertNil(controls.mountedToolbar)
@@ -966,7 +963,7 @@ private struct OutputToolbarFixture: View {
     var body: some View {
         WorkspaceSplitView(sidebarConfiguration: WorkspaceChromeFixture.sidebar(session: session),
             workspaceMenu: workspaceMenu, defaults: thumbnailDefaults, session: session, updates: updates,
-            toggleSlides: session.toggleSlidesVisibility, searchLibrary: {}, manageOutputs: {},
+            toggleSlides: {}, searchLibrary: {}, manageOutputs: {},
             detail: VStack {
                 OutputToolbarSearch(search: search).frame(width: 220)
                 Spacer()
@@ -999,8 +996,7 @@ private final class QuickBackgroundRetirementFixture {
     func host(_ controls: OutputQuickControlsController) {
         let toolbar = NSToolbar(identifier: "eucaly.test.quick.\(UUID())")
         window.toolbar = toolbar
-        controls.mountedToolbar = toolbar
-        controls.hostWindow = window
+        controls.mount(on: window, toolbar: toolbar)
     }
 
     func close() {

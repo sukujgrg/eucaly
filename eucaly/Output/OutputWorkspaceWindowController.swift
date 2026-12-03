@@ -41,8 +41,7 @@ final class OutputWorkspaceWindows: ObservableObject {
                 isControlsOpen: true,
                 isEditorPreviewSource: isEditorPreview,
                 isEditorPreviewSynced: controls.commands.isEditorPreviewSynced,
-                hasSecurityScopedAccess: controls.commands.hasSecurityScopedAccess
-                    || controls.commands.securityScopedRootURL != nil,
+                hasSecurityScopedAccess: controls.commands.hasSecurityScopedAccess,
                 securityScopedRootURL: controls.commands.securityScopedRootURL,
                 editorSourceURL: isEditing ? editorURL : nil
             )
@@ -322,6 +321,7 @@ final class OutputWorkspaceControls {
 @MainActor
 final class OutputWorkspaceWindow: NSWindow {
     weak var workspaceSession: PresentationSession?
+    weak var controlPlane: WorkspaceControlPlane?
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         WorkspacePresentationCommand.handleKeyEquivalent(event, in: self) || super.performKeyEquivalent(with: event)
@@ -332,7 +332,8 @@ final class OutputWorkspaceWindow: NSWindow {
     /// native controls are focused or the controls window is fullscreen.
     override func cancelOperation(_ sender: Any?) {
         guard let session = workspaceSession, session.isPresenting, session.areSlidesVisible else { return }
-        session.hideSlides()
+        _ = (controlPlane ?? session.outputCoordinator.makeControlPlane())
+            .execute(.hide(workspaceID: session.outputSourceID))
     }
 
     /// Menus also route while native search owns the responder chain, outside
@@ -414,7 +415,9 @@ final class OutputWorkspaceWindowController: NSWindowController, NSWindowDelegat
         let frame = window.frame
         window.setFrameAutosaveName("")
         controls = next; next.host = self
-        next.commands.window = window; window.workspaceSession = next.session
+        next.commands.window = window
+        window.workspaceSession = next.session
+        window.controlPlane = next.commands.controlPlane
         window.identifier = OutputWorkspaceWindows.identifier(for: session.outputSourceID)
         window.tabbingIdentifier = window.identifier!.rawValue
         window.toolbar = next.toolbar
@@ -479,7 +482,9 @@ final class OutputWorkspaceWindowController: NSWindowController, NSWindowDelegat
         titleObservation = nil
         commands.window = nil
         if controls.host === self { controls.host = nil }
-        (window as? OutputWorkspaceWindow)?.workspaceSession = nil
+        let workspaceWindow = window as? OutputWorkspaceWindow
+        workspaceWindow?.workspaceSession = nil
+        workspaceWindow?.controlPlane = nil
         window?.toolbar = nil
         window?.contentViewController = nil
         didClose(self, disposition)

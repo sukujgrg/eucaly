@@ -685,6 +685,91 @@ final class AppMenuTests: XCTestCase {
         XCTAssertEqual(app.controlPlane.execute(.loadPreviewToCurrent(workspaceID: homeID)), .rejected(.controlsClosed))
     }
 
+    func testQuickControlsMountParkAndToolbarToggleSlidesUseControlPlane() throws {
+        let suite = "AppMenuQuickControls." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let hub = LocalOutputHarness()
+        let windows = makeWorkspaceWindows(outputs: hub.outputs)
+        let homeID = hub.session.outputSourceID
+        let host = try XCTUnwrap(windows.open(homeID))
+        let window = try XCTUnwrap(host.window)
+        defer {
+            for openWindow in windows.windows.values { openWindow.close() }
+            hub.outputs.stopAllOutputs()
+        }
+
+        // Verify OutputQuickControlsController mount / park / retire single-writer funnel.
+        let quickControls = OutputQuickControlsController(
+            outputs: hub.outputs,
+            workspaceID: homeID,
+            manageOutputs: {},
+            controlPlane: windows.controlPlane
+        )
+        XCTAssertTrue(quickControls.controlPlane === windows.controlPlane)
+        XCTAssertNil(quickControls.hostWindow)
+        XCTAssertNil(quickControls.mountedToolbar)
+        XCTAssertNil(quickControls.mountingState.activeWindow)
+
+        let toolbar = NSToolbar(identifier: "eucaly.test.appmenu.mount.\(UUID())")
+        window.toolbar = toolbar
+        quickControls.mount(on: window, toolbar: toolbar)
+        XCTAssertTrue(quickControls.hostWindow === window)
+        XCTAssertTrue(quickControls.mountedToolbar === toolbar)
+        XCTAssertTrue(quickControls.mountingState.activeWindow === window)
+
+        quickControls.park(toolbar: toolbar)
+        XCTAssertNil(quickControls.hostWindow)
+        XCTAssertTrue(quickControls.mountedToolbar === toolbar)
+        XCTAssertNil(quickControls.mountingState.activeWindow)
+
+        quickControls.retire()
+        XCTAssertTrue(quickControls.mountingState.isRetired)
+        XCTAssertNil(quickControls.controlPlane)
+        quickControls.mount(on: window, toolbar: toolbar)
+        XCTAssertNil(quickControls.hostWindow)
+        XCTAssertNil(quickControls.mountedToolbar)
+
+        // Verify PresentationToolbarController.toggleSlides executes directly via WorkspaceControlPlane.
+        var postToggleCount = 0
+        let toolbarController = PresentationToolbarController(
+            session: hub.session,
+            updates: AppUpdateViewModel(driver: WorkspaceUpdateDriver()),
+            thumbnailDefaults: defaults,
+            toggleSlides: { postToggleCount += 1 },
+            searchLibrary: {},
+            manageOutputs: {},
+            controlPlane: windows.controlPlane
+        )
+        defer { toolbarController.retire() }
+        XCTAssertTrue(toolbarController.quickControls.controlPlane === windows.controlPlane)
+
+        let slidesItem = try XCTUnwrap(toolbarController.toolbar(
+            toolbarController.toolbar,
+            itemForItemIdentifier: PresentationToolbarController.slidesID,
+            willBeInsertedIntoToolbar: true
+        ))
+        let action = try XCTUnwrap(slidesItem.action)
+
+        hub.load("Verse\nToolbar direct execute")
+        _ = NSApp.sendAction(action, to: slidesItem.target, from: slidesItem)
+        XCTAssertTrue(hub.session.isPresenting)
+        XCTAssertTrue(hub.session.areSlidesVisible)
+        XCTAssertEqual(windows.controlPlane.workspaceSnapshot(workspace: homeID)?.programPhase, .presenting(.live))
+        XCTAssertEqual(postToggleCount, 1)
+
+        _ = NSApp.sendAction(action, to: slidesItem.target, from: slidesItem)
+        XCTAssertTrue(hub.session.isPresenting)
+        XCTAssertFalse(hub.session.areSlidesVisible)
+        XCTAssertEqual(windows.controlPlane.workspaceSnapshot(workspace: homeID)?.programPhase, .presenting(.hidden))
+        XCTAssertEqual(postToggleCount, 2)
+
+        XCTAssertTrue(windows.controlPlane.execute(.clear(workspaceID: homeID)).isExecuted)
+        _ = NSApp.sendAction(action, to: slidesItem.target, from: slidesItem)
+        XCTAssertEqual(postToggleCount, 2, "Rejected toggleSlides must not invoke post-execute UI callback")
+    }
+
     private func descendants(_ menu: NSMenu) -> [NSMenuItem] {
         menu.items.flatMap { [$0] + ($0.submenu.map(descendants) ?? []) }
     }

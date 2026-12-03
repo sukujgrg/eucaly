@@ -373,9 +373,17 @@ struct OutputWorkspaceCloseConfirmation: NSViewRepresentable {
 struct OutputIssueBanner: View {
     @ObservedObject var session: PresentationSession
     @ObservedObject private var outputs: OutputCoordinator
+    private let controlPlane: WorkspaceControlPlane?
     let manageOutputs: () -> Void
-    init(session: PresentationSession, manageOutputs: @escaping () -> Void) {
-        self.session = session; outputs = session.outputCoordinator; self.manageOutputs = manageOutputs
+    init(
+        session: PresentationSession,
+        controlPlane: WorkspaceControlPlane? = nil,
+        manageOutputs: @escaping () -> Void
+    ) {
+        self.session = session
+        outputs = session.outputCoordinator
+        self.controlPlane = controlPlane
+        self.manageOutputs = manageOutputs
     }
     var body: some View {
         if let issue = session.projectionDisplayIssue {
@@ -383,7 +391,10 @@ struct OutputIssueBanner: View {
                 Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
                 Text(issue).frame(maxWidth: .infinity, alignment: .leading)
                 Button("Manage Outputs…", action: manageOutputs)
-                Button { outputs.dismissIssue(workspace: session.outputSourceID) } label: { Image(systemName: "xmark") }
+                Button {
+                    _ = (controlPlane ?? outputs.makeControlPlane())
+                        .execute(.dismissIssue(workspaceID: session.outputSourceID))
+                } label: { Image(systemName: "xmark") }
                     .accessibilityLabel("Dismiss output notice")
             }
             .font(.callout).padding(12).background(.regularMaterial)

@@ -313,8 +313,7 @@ final class WorkspaceBackgroundUITests: XCTestCase {
             let window = makeWindow()
             let toolbar = NSToolbar(identifier: "eucaly.test.background.\(UUID())")
             window.toolbar = toolbar
-            controls.mountedToolbar = toolbar
-            controls.hostWindow = window
+            controls.mount(on: window, toolbar: toolbar)
             return window
         }
         func projectionWindow() -> PresentationWindow {

@@ -17,7 +17,7 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
     private var controlPlane: WorkspaceControlPlane?
     private let lifecycleBox: LifecycleBox
     private var resolvedControlPlane: WorkspaceControlPlane {
-        controlPlane ?? WorkspaceControlPlane(outputs: session.outputCoordinator)
+        controlPlane ?? session.outputCoordinator.makeControlPlane()
     }
     private var lifecycle: Lifecycle {
         get { lifecycleBox.state }
@@ -53,7 +53,8 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
             outputs: session.outputCoordinator,
             workspaceID: session.outputSourceID,
             manageOutputs: { lifecycleBox.state.handlers?.manageOutputs() },
-            manageProfiles: { lifecycleBox.state.handlers?.manageProfiles() }
+            manageProfiles: { lifecycleBox.state.handlers?.manageProfiles() },
+            controlPlane: controlPlane
         )
         thumbnailControls = ThumbnailSettingsMenuController(defaults: thumbnailDefaults)
         super.init()
@@ -101,7 +102,10 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
                        manageOutputs: @escaping () -> Void, manageProfiles: @escaping () -> Void = {},
                        controlPlane: WorkspaceControlPlane? = nil) {
         guard lifecycle.isActive else { return }
-        if let controlPlane { self.controlPlane = controlPlane }
+        if let controlPlane {
+            self.controlPlane = controlPlane
+            quickControls.controlPlane = controlPlane
+        }
         lifecycle = .active(Handlers(toggleSlides: toggleSlides, searchLibrary: searchLibrary,
                                      manageOutputs: manageOutputs, manageProfiles: manageProfiles))
     }
@@ -135,12 +139,11 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
     /// mounted. Parked controls clear the host so they cannot present on another
     /// workspace's window after an in-place switch.
     private func syncBackgroundHostWindow() {
-        quickControls.mountedToolbar = toolbar
         guard let window = installedWindow, window.toolbar === toolbar else {
-            quickControls.hostWindow = nil
+            quickControls.park(toolbar: toolbar)
             return
         }
-        quickControls.hostWindow = window
+        quickControls.mount(on: window, toolbar: toolbar)
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -315,8 +318,8 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
         splitController?.toggleSidebar(sender)
     }
     @objc private func toggleSlides(_ sender: Any?) {
-        guard case .active(let handlers) = lifecycle,
-              resolvedControlPlane.preflight(.toggleSlides(workspaceID: session.outputSourceID)) == nil else { return }
+        guard case .active(let handlers) = lifecycle else { return }
+        guard resolvedControlPlane.execute(.toggleSlides(workspaceID: session.outputSourceID)).isExecuted else { return }
         handlers.toggleSlides()
     }
     @objc private func searchLibrary(_ sender: Any?) {

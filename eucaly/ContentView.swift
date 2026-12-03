@@ -55,20 +55,28 @@ public struct ContentView: View {
         var loadFailure: LibraryLoadFailure?
         var revision = 0
         var displayedRootURL: URL?
+        var resolvedRootURL: URL?
         var rootAccess: SecurityScopedAccess?
 
         var securityScopedRootURL: URL? { rootAccess?.url }
+        var hasActiveSecurityScopedAccess: Bool { rootAccess != nil }
 
         mutating func updateRootAccess(_ url: URL?) -> Bool {
-            guard rootAccess?.url != url else { return false }
+            guard resolvedRootURL != url else { return false }
             rootAccess?.release()
-            rootAccess = url.map { SecurityScopedAccess(url: $0) }
+            rootAccess = nil
+            resolvedRootURL = url
+            if let url {
+                let access = SecurityScopedAccess(url: url)
+                rootAccess = access.didStartAccess ? access : nil
+            }
             return true
         }
 
         mutating func releaseRootAccess() {
             rootAccess?.release()
             rootAccess = nil
+            resolvedRootURL = nil
         }
     }
 
@@ -220,7 +228,7 @@ public struct ContentView: View {
                                                  canSaveLyrics: { hasActiveEditorPane && canSaveEditorContent },
                                                  isEditingLyrics: { hasActiveEditorPane },
                                                  isEditorPreviewSynced: { lyricsEditor.isPreviewSynchronized },
-                                                 hasSecurityScopedAccess: { libraryProjection.rootAccess != nil },
+                                                 hasSecurityScopedAccess: { libraryProjection.hasActiveSecurityScopedAccess },
                                                  securityScopedRootURL: { securityScopedRoot },
                                                  didRemoveFile: handleRemovedLibraryFile)
                     .frame(width: 0, height: 0)
@@ -244,7 +252,11 @@ public struct ContentView: View {
 
     private var workspaceNotices: some View {
         VStack(spacing: 0) {
-            OutputIssueBanner(session: session, manageOutputs: showOutputSettings)
+            OutputIssueBanner(
+                session: session,
+                controlPlane: workspaceCommands.controlPlane,
+                manageOutputs: showOutputSettings
+            )
             if isImporting {
                 HStack {
                     ProgressView().controlSize(.small)
@@ -387,7 +399,9 @@ public struct ContentView: View {
                 importState.supersedeIntent()
                 selectedAudioURL = selection
             },
-            setBackgroundAudioLoop: { session.setBackgroundAudioLoop($0) },
+            setBackgroundAudioLoop: {
+                controlPlane.execute(.setBackgroundAudioLooping(workspaceID: session.outputSourceID, looping: $0)).isExecuted
+            },
             setBackgroundAudioVolumeDraft: { backgroundAudioVolumeDraft = $0 },
             setWindowCaptureFrameRate: { windowCaptureFrameRate = $0 }
         )
@@ -512,7 +526,8 @@ public struct ContentView: View {
                 canEditCurrentLyrics: canEditCurrentLyrics,
                 onEditCurrentLyrics: beginCurrentLyricsEditing,
                 onClearCurrent: clearCurrentDocument,
-                focusedDetailTarget: $focusedDetailTarget
+                focusedDetailTarget: $focusedDetailTarget,
+                controlPlane: workspaceCommands.controlPlane
             ),
             hasEditorPane: hasActiveEditorPane,
             isEditorPreviewAreaCollapsed: isEditorPreviewAreaCollapsed
@@ -641,37 +656,6 @@ public struct ContentView: View {
         }
     }
 
-    @discardableResult
-    private func commitCurrentDocument(
-        _ document: PresentationDocument,
-        lyricsSourceURL: URL? = nil,
-        preferredSelection: Slide.ID? = nil,
-        preferredSelectionIndex: Int? = nil
-    ) -> Bool {
-        flow.setCurrentDocument(
-            document,
-            in: session,
-            lyricsSourceURL: lyricsSourceURL,
-            preferredSelection: preferredSelection,
-            preferredSelectionIndex: preferredSelectionIndex
-        )
-    }
-
-    @discardableResult
-    private func commitCurrentSlides(
-        _ slides: [Slide],
-        lyricsSourceURL: URL? = nil,
-        preferredSelection: Slide.ID? = nil,
-        preferredSelectionIndex: Int? = nil
-    ) -> Bool {
-        commitCurrentDocument(
-            .slides(slides),
-            lyricsSourceURL: lyricsSourceURL,
-            preferredSelection: preferredSelection,
-            preferredSelectionIndex: preferredSelectionIndex
-        )
-    }
-
     private func clearPreviewDocument() {
         let clearedWindowFromPreview = flow.previewContainsCaptureWindow()
         flow.clearPreviewDocument()
@@ -685,7 +669,7 @@ public struct ContentView: View {
         let clearedWindowFromCurrent = (0..<session.slideCount).contains {
             session.slide(at: $0)?.captureWindowID != nil
         }
-        flow.clearCurrentDocument(in: session)
+        _ = controlPlane.execute(.clear(workspaceID: session.outputSourceID))
         flow.isCurrentCollapsed = true
         if clearedWindowFromCurrent, case .window = sidebarSelection {
             setSidebarSelectionWithoutLoading(nil)
@@ -697,10 +681,6 @@ public struct ContentView: View {
 
     private func releaseWindowCaptureSelectionIfUnused() {
         session.outputCoordinator.releaseUnusedWindowCaptureSelection()
-    }
-
-    private func selectCurrentSlide(_ slideID: Slide.ID) {
-        flow.selectCurrentSlide(slideID, in: session)
     }
 
     private var controlPlane: WorkspaceControlPlane {
@@ -718,7 +698,7 @@ public struct ContentView: View {
             isControlsOpen: true,
             isEditorPreviewSource: isEditorPreview,
             isEditorPreviewSynced: lyricsEditor.isPreviewSynchronized,
-            hasSecurityScopedAccess: libraryProjection.rootAccess != nil || securityScopedRoot != nil,
+            hasSecurityScopedAccess: libraryProjection.hasActiveSecurityScopedAccess,
             securityScopedRootURL: securityScopedRoot,
             editorSourceURL: isEditing ? editorURL : nil
         )
@@ -771,7 +751,12 @@ public struct ContentView: View {
         if previewLoadError != nil {
             return "Resolve the Preview load error before loading to Current."
         }
-        if lyricsEditor.isEditing && !lyricsEditor.isPreviewSynchronized {
+        let isEditorPreview = WorkspaceControlsPreviewState.isEditorPreviewSource(
+            isEditingLyrics: hasActiveEditorPane,
+            editingFileURL: lyricsEditor.isEditing ? lyricsEditor.sourceURL : nil,
+            previewSource: flow.previewSource
+        )
+        if isEditorPreview && !lyricsEditor.isPreviewSynchronized {
             return lyricsEditor.hasLoadableDraft
                 ? "Choose Preview Draft to update Preview before loading to Current."
                 : "Add lyrics, then choose Preview Draft before loading to Current."
@@ -780,9 +765,7 @@ public struct ContentView: View {
     }
 
     private func toggleSlidesFromUI() {
-        let wasPresenting = session.isPresenting
-        _ = controlPlane.execute(.toggleSlides(workspaceID: session.outputSourceID))
-        if !wasPresenting && session.isPresenting {
+        if session.isPresenting && session.areSlidesVisible {
             flow.isCurrentCollapsed = false
         }
     }
@@ -807,24 +790,6 @@ public struct ContentView: View {
     }
 
 
-
-    private func buildPDFSlides(pageCount: Int, url: URL) -> [Slide] {
-        PDFSlideCatalog.slides(url: url, pageCount: pageCount)
-    }
-
-    private func buildImageSlides(from url: URL) -> [Slide] {
-        [Slide(index: 1, content: .image(url), label: url.lastPathComponent)]
-    }
-
-    private func buildVideoSlides(from url: URL) -> [Slide] {
-        [Slide(index: 1, content: .video(url), label: url.lastPathComponent)]
-    }
-
-    private func buildWindowSlides(from window: ScreenCaptureManager.CapturedWindow) -> [Slide] {
-        let trimmedTitle = window.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let displayTitle = trimmedTitle.isEmpty ? window.appName : trimmedTitle
-        return [Slide(index: 1, content: .capturedWindow(window.windowID), label: "Window: \(displayTitle)")]
-    }
 
     private func isLyricsFile(_ url: URL) -> Bool {
         LibraryFileKind(url: url).isEditableLyrics
@@ -1089,10 +1054,6 @@ public struct ContentView: View {
         flow.setPreviewLoadNotice(notice)
     }
 
-    private func applyPreviewMediaLoad(slides: [Slide]) {
-        applyPreviewDocumentLoad(.slides(slides))
-    }
-
     private func setPreviewSlides(_ slides: [Slide], preferredSelection: Slide.ID? = nil) {
         setPreviewSlides(slides, preferredSelection: preferredSelection, preferredSelectionIndex: nil)
     }
@@ -1113,8 +1074,8 @@ public struct ContentView: View {
     }
 
     private var libraryRootURL: URL? {
-        if let securityScopedRoot {
-            return securityScopedRoot
+        if let resolved = libraryProjection.resolvedRootURL {
+            return resolved
         }
         if libraryRootPath.isEmpty {
             return nil
@@ -1163,13 +1124,13 @@ public struct ContentView: View {
     @discardableResult
     private func clearBackgroundAudio() -> Bool {
         importState.supersedeIntent()
-        return session.clearBackgroundAudio()
+        return controlPlane.execute(.clearBackgroundAudio(workspaceID: session.outputSourceID)).isExecuted
     }
 
     private func applyBackgroundAudioVolume(_ value: Double) {
         let clamped = min(max(value, 0.0), 1.0)
         deferSessionChange {
-            if !session.setBackgroundAudioVolume(clamped) {
+            if !controlPlane.execute(.setBackgroundAudioVolume(workspaceID: session.outputSourceID, volume: clamped)).isExecuted {
                 backgroundAudioVolumeDraft = session.backgroundAudioVolume
             }
         }
@@ -1402,25 +1363,21 @@ public struct ContentView: View {
     private func toggleBackgroundAudioPlayback() {
         importState.supersedeIntent()
         deferSessionChange {
-            if session.isBackgroundAudioPlaying {
-                session.pauseBackgroundAudio()
-            } else {
-                session.playBackgroundAudio()
-            }
+            _ = controlPlane.execute(.toggleBackgroundAudio(workspaceID: session.outputSourceID))
         }
     }
 
     private func stopBackgroundAudioPlayback() {
         importState.supersedeIntent()
         deferSessionChange {
-            session.stopBackgroundAudioPlayback()
+            _ = controlPlane.execute(.stopBackgroundAudio(workspaceID: session.outputSourceID))
         }
     }
 
     private func seekBackgroundAudio(to time: Double) {
         importState.supersedeIntent()
         deferSessionChange {
-            session.seekBackgroundAudio(to: time)
+            _ = controlPlane.execute(.seekBackgroundAudio(workspaceID: session.outputSourceID, seconds: time))
         }
     }
 
