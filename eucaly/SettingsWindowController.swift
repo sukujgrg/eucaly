@@ -70,7 +70,7 @@ final class NativeSettingsController: NSTabViewController {
          defaults: UserDefaults, general: GeneralSettingsController?) {
         self.defaults = defaults
         self.general = general ?? GeneralSettingsController(updates: updates, defaults: defaults)
-        self.outputs = ManageOutputsController(coordinator: outputs)
+        self.outputs = ManageOutputsController(coordinator: outputs, controlPlane: workspaces.controlPlane)
         self.profiles = ManageProfilesController(coordinator: outputs)
         self.workspaces = ManageWorkspacesController(outputs: outputs, workspaces: workspaces)
         let saved = defaults.string(forKey: "settingsTab") ?? "general"

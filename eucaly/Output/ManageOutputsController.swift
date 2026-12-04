@@ -21,6 +21,7 @@ final class ManageOutputsController: NSViewController, NSTableViewDataSource, NS
     /// Settings shell jumps to the Profiles pane when destination Edit Profile… is used.
     var onEditProfile: ((UUID) -> Void)?
     let coordinator: OutputCoordinator
+    let controlPlane: WorkspaceControlPlane
     var store: OutputProfileStore { coordinator.profiles }
     private let chrome = OutputSettingsListDetailChrome(
         tableAccessibilityLabel: "Outputs",
@@ -89,8 +90,9 @@ final class ManageOutputsController: NSViewController, NSTableViewDataSource, NS
     var isPresented: Bool { presentationMode == .presented }
     var destinationEditor: OutputDestinationEditor? { mountedDetail.editor }
 
-    init(coordinator: OutputCoordinator) {
+    init(coordinator: OutputCoordinator, controlPlane: WorkspaceControlPlane? = nil) {
         self.coordinator = coordinator
+        self.controlPlane = controlPlane ?? coordinator.makeControlPlane()
         super.init(nibName: nil, bundle: nil)
         for publisher in [coordinator.objectWillChange, coordinator.profiles.objectWillChange,
                           coordinator.displays.objectWillChange] {
@@ -263,7 +265,11 @@ final class ManageOutputsController: NSViewController, NSTableViewDataSource, NS
             if let cached = destinationForms[id] {
                 editor = cached
             } else {
-                editor = OutputDestinationEditor(coordinator: coordinator, destinationID: id)
+                editor = OutputDestinationEditor(
+                    coordinator: coordinator,
+                    destinationID: id,
+                    controlPlane: controlPlane
+                )
                 editor.onEditProfile = { [weak self] profileID in self?.onEditProfile?(profileID) }
                 destinationForms[id] = editor
                 addChild(editor)
