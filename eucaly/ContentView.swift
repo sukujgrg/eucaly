@@ -403,7 +403,8 @@ public struct ContentView: View {
                 controlPlane.execute(.setBackgroundAudioLooping(workspaceID: session.outputSourceID, looping: $0)).isExecuted
             },
             setBackgroundAudioVolumeDraft: { backgroundAudioVolumeDraft = $0 },
-            setWindowCaptureFrameRate: { windowCaptureFrameRate = $0 }
+            setWindowCaptureFrameRate: { windowCaptureFrameRate = $0 },
+            controlPlane: workspaceCommands.controlPlane
         )
     }
 
@@ -1118,7 +1119,12 @@ public struct ContentView: View {
     private func selectBackgroundAudio(_ url: URL) {
         guard permitFileUse(url) else { return }
         importState.supersedeIntent()
-        session.selectBackgroundAudio(url)
+        if case .rejected(.operationFailed(let message)) = controlPlane.selectBackgroundAudio(
+            workspaceID: session.outputSourceID,
+            url: url
+        ), session.projectionDisplayIssue == nil {
+            newFileWarning = message
+        }
     }
 
     @discardableResult

@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import CoreGraphics
 import Foundation
 import XCTest
@@ -1152,6 +1153,63 @@ final class WorkspaceControlPlaneTests: XCTestCase {
         XCTAssertEqual(
             recoveryPlane.preflight(.setGlobalBackgroundAudioDestination(destinationID: nil)),
             .recoveryModeActive
+        )
+    }
+
+    func testSelectBackgroundAudioAdmittedThroughControlPlane() throws {
+        let f = try Fixture(); defer { f.tearDown() }
+        let plane = f.outputs.makeControlPlane()
+
+        let audioURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cp-select-audio-\(UUID().uuidString).caf")
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2))
+        let samples = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4))
+        samples.frameLength = samples.frameCapacity
+        for channel in 0..<2 { samples.floatChannelData?[channel].update(repeating: 0, count: Int(samples.frameLength)) }
+        try AVAudioFile(forWriting: audioURL, settings: format.settings).write(from: samples)
+        defer { try? FileManager.default.removeItem(at: audioURL) }
+
+        // Unopened workspace rejects .emptyCurrent without instantiating session.
+        XCTAssertEqual(plane.preflightSelectBackgroundAudio(workspaceID: f.unopenedID, url: audioURL), .emptyCurrent)
+        XCTAssertNil(f.outputs.preparedSession(workspace: f.unopenedID))
+
+        // Unknown workspace rejects .unknownWorkspace.
+        let unknownID = UUID()
+        XCTAssertEqual(plane.preflightSelectBackgroundAudio(workspaceID: unknownID, url: audioURL), .unknownWorkspace(unknownID))
+
+        // Prepared workspace admits, persists, and plays background audio through the plane.
+        let session = f.outputs.session(workspace: f.homeID)
+        XCTAssertNil(plane.preflightSelectBackgroundAudio(workspaceID: f.homeID, url: audioURL))
+        let result = plane.selectBackgroundAudio(workspaceID: f.homeID, url: audioURL)
+        XCTAssertTrue(result.isExecuted)
+        XCTAssertEqual(session.backgroundAudioURL?.standardizedFileURL, audioURL.standardizedFileURL)
+        XCTAssertTrue(session.isBackgroundAudioPlaying)
+        session.stopBackgroundAudioPlayback()
+        session.clearBackgroundAudio()
+
+        // Recovery mode rejects selectBackgroundAudio with .recoveryModeActive.
+        let recoverySuite = "WorkspaceControlPlaneAudioSelectRecovery.\(UUID())"
+        let recoveryDefaults = try XCTUnwrap(UserDefaults(suiteName: recoverySuite))
+        defer { recoveryDefaults.removePersistentDomain(forName: recoverySuite) }
+        recoveryDefaults.set(Data("corrupted".utf8), forKey: OutputProfileStore.key)
+        let recoveryStore = OutputProfileStore(defaults: recoveryDefaults, monitor: f.monitors[0].target)
+        let recoveryOutputs = OutputCoordinator(
+            profiles: recoveryStore,
+            displays: f.displays,
+            retainsPreparedSessions: true,
+            network: ControlPlaneNetworkStub(),
+            driverFactory: { FakeOutputDriver() }
+        )
+        defer { recoveryOutputs.stopAllOutputs(); recoveryStore.flush() }
+        _ = recoveryOutputs.session(workspace: OutputWorkspaceRecord.primaryID)
+        let recoveryPlane = recoveryOutputs.makeControlPlane()
+        XCTAssertEqual(
+            recoveryPlane.preflightSelectBackgroundAudio(workspaceID: OutputWorkspaceRecord.primaryID, url: audioURL),
+            .recoveryModeActive
+        )
+        XCTAssertEqual(
+            recoveryPlane.selectBackgroundAudio(workspaceID: OutputWorkspaceRecord.primaryID, url: audioURL),
+            .rejected(.recoveryModeActive)
         )
     }
 

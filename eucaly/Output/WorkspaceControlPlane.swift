@@ -890,6 +890,36 @@ final class WorkspaceControlPlane {
         return .executed(snapshot())
     }
 
+    /// Local-only admission for choosing a background audio file. Keeps raw
+    /// filesystem URLs off the Codable remote `WorkspaceCommand` schema while
+    /// enforcing recovery-mode and file-admission checks on the shared plane.
+    func preflightSelectBackgroundAudio(workspaceID: UUID, url: URL? = nil) -> WorkspaceCommandRejection? {
+        guard workspaceExists(workspaceID) else { return .unknownWorkspace(workspaceID) }
+        guard outputs.preparedSession(workspace: workspaceID) != nil else { return .emptyCurrent }
+        guard outputs.profiles.isEditable else { return .recoveryModeActive }
+        if let url, let problem = outputs.fileAdmissionProblem(for: url) {
+            return .operationFailed(problem)
+        }
+        return nil
+    }
+
+    @discardableResult
+    func selectBackgroundAudio(workspaceID: UUID, url: URL) -> WorkspaceCommandResult {
+        if let rejection = preflightSelectBackgroundAudio(workspaceID: workspaceID, url: url) {
+            return .rejected(rejection)
+        }
+        guard let session = outputs.preparedSession(workspace: workspaceID) else {
+            return .rejected(.emptyCurrent)
+        }
+        guard session.selectBackgroundAudio(url) else {
+            return .rejected(.operationFailed(
+                outputs.outputIssue(workspace: workspaceID)
+                    ?? "The selected audio file could not be loaded."
+            ))
+        }
+        return .executed(snapshot())
+    }
+
     // MARK: - Private Helpers
 
     private func workspaceExists(_ id: UUID) -> Bool {
