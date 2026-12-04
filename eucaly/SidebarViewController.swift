@@ -12,6 +12,7 @@ final class SidebarViewController: NSViewController {
         if case .attached(let configuration, _) = lifecycle { return configuration }
         return nil
     }
+    private var fallbackControlPlane: WorkspaceControlPlane?
     private let defaults: UserDefaults
     private let expansionStore = SidebarOutlineExpansionStore()
     private let navigation = SidebarOutlineNavigationCoordinator()
@@ -75,6 +76,10 @@ final class SidebarViewController: NSViewController {
 
     init(configuration: SidebarConfiguration, defaults: UserDefaults = .standard) {
         self.lifecycle = .attached(configuration: configuration, appliedIdentity: nil)
+        // Hosted sidebars receive the shared plane; standalone fixtures get one
+        // private plane for preflight instead of rebuilding it on every refresh.
+        self.fallbackControlPlane = configuration.controlPlane == nil
+            ? configuration.session.outputCoordinator.makeControlPlane() : nil
         self.defaults = defaults
         grouping = defaults.string(forKey: "sidebar.libraryGrouping").flatMap(LibraryGrouping.init(rawValue:)) ?? .kind
         super.init(nibName: nil, bundle: nil)
@@ -163,6 +168,11 @@ final class SidebarViewController: NSViewController {
         let contentUnchanged = appliedIdentity == nextIdentity
         // Install commands and values together before AppKit applies selection.
         lifecycle = .attached(configuration: configuration, appliedIdentity: appliedIdentity)
+        if configuration.controlPlane != nil {
+            fallbackControlPlane = nil
+        } else if fallbackControlPlane == nil {
+            fallbackControlPlane = configuration.session.outputCoordinator.makeControlPlane()
+        }
         if sessionChanged { observeSession() }
         // Identical data: keep closures/session wiring, skip redundant AppKit apply.
         if contentUnchanged, !sessionChanged { return }
@@ -257,6 +267,7 @@ final class SidebarViewController: NSViewController {
         // Retire the callbacks here rather than retaining its ContentView state
         // until the cached native controller itself is eventually released.
         lifecycle = .detached
+        fallbackControlPlane = nil
         libraryTask?.cancel()
         libraryTask = nil
         subscriptions.removeAll()
@@ -276,6 +287,9 @@ final class SidebarViewController: NSViewController {
         }.store(in: &subscriptions)
         configuration.session.playbackProgress.objectWillChange.sink { [weak self] _ in
             self?.scheduleRefresh(progressOnly: true)
+        }.store(in: &subscriptions)
+        configuration.session.outputCoordinator.profiles.$mode.dropFirst().sink { [weak self] _ in
+            self?.scheduleRefresh(progressOnly: false)
         }.store(in: &subscriptions)
     }
 
@@ -643,16 +657,33 @@ final class SidebarViewController: NSViewController {
     private func refreshAudioState() {
         guard let configuration else { return }
         let session = configuration.session
+        let workspaceID = session.outputSourceID
+        let plane = configuration.controlPlane ?? fallbackControlPlane
         let playing = session.isBackgroundAudioPlaying && (configuration.selectedAudioURL?.standardizedFileURL ?? activeAudioURL) == activeAudioURL
         playAudio.image = NSImage(systemSymbolName: playing ? "pause.fill" : "play.fill", accessibilityDescription: nil)
         playAudio.sidebarAccessibilityElement.setAccessibilityLabel(playing ? "Pause Background Audio" : "Play Background Audio")
         playAudio.toolTip = playing ? "Pause Background Audio" : "Play Background Audio"
-        playAudio.isEnabled = configuration.selectedAudioURL != nil || activeAudioURL != nil
-        for control in [stopAudio, clearAudio, loopAudio] { control?.isEnabled = activeAudioURL != nil }
+        switch AudioSidebarInteraction.toggleAction(selectedURL: configuration.selectedAudioURL, activeURL: activeAudioURL) {
+        case .none:
+            playAudio.isEnabled = false
+        case .togglePlayback:
+            playAudio.isEnabled = plane.map { $0.preflight(.toggleBackgroundAudio(workspaceID: workspaceID)) == nil } ?? false
+        case .selectAndPlay(let url):
+            playAudio.isEnabled = plane.map { $0.preflightSelectBackgroundAudio(workspaceID: workspaceID, url: url) == nil } ?? false
+        }
+        stopAudio.isEnabled = plane.map { $0.preflight(.stopBackgroundAudio(workspaceID: workspaceID)) == nil } ?? false
+        clearAudio.isEnabled = activeAudioURL != nil
+            && (plane.map { $0.preflight(.clearBackgroundAudio(workspaceID: workspaceID)) == nil } ?? false)
+        loopAudio.isEnabled = plane.map {
+            $0.preflight(.setBackgroundAudioLooping(workspaceID: workspaceID, looping: !configuration.backgroundAudioLoop)) == nil
+        } ?? false
         loopAudio.state = configuration.backgroundAudioLoop ? .on : .off
         loopAudio.sidebarAccessibilityElement.setAccessibilityValueDescription(
             configuration.backgroundAudioLoop ? "Loop on" : "Loop off")
         volumeSlider.isEnabled = activeAudioURL != nil
+            && (plane.map {
+                $0.preflight(.setBackgroundAudioVolume(workspaceID: workspaceID, volume: configuration.backgroundAudioVolumeDraft)) == nil
+            } ?? false)
         if !volumeSlider.isTracking { volumeSlider.doubleValue = configuration.backgroundAudioVolumeDraft }
         updateVolumeValue()
         refreshProgressControls()

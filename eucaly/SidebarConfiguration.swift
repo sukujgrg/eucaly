@@ -97,4 +97,5 @@ struct SidebarConfiguration {
     let setBackgroundAudioLoop: (Bool) -> Bool
     let setBackgroundAudioVolumeDraft: (Double) -> Void
     let setWindowCaptureFrameRate: (Int) -> Void
+    var controlPlane: WorkspaceControlPlane? = nil
 }

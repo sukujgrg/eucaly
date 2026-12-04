@@ -79,32 +79,44 @@ final class SidebarAudioInteractionTests: XCTestCase {
     }
 
     @MainActor
-    func testLoopCheckboxRestoresSavedStateOnRepeatedRecoveryRejectionThenAcceptsRetry() throws {
+    func testLoopClearVolumeAndTrackSwitchPlayDisableInRecoveryThenReenableOnRecover() async throws {
         let fixture = try SidebarRecoveryAudioFixture()
         defer { fixture.close() }
+        let play = try fixture.button("sidebar.audio.play")
+        let stop = try fixture.button("sidebar.audio.stop")
+        let clear = try fixture.button("sidebar.audio.clear")
         let loop = try fixture.button("sidebar.audio.loop")
-        XCTAssertTrue(loop.isEnabled)
+
+        // In recovery mode: preference-editing audio controls and track-switching Play
+        // are disabled by preflight, while Stop stays enabled.
+        XCTAssertFalse(play.isEnabled, "Switching to a different track writes bookmarks and must be disabled in recovery.")
+        XCTAssertTrue(stop.isEnabled, "Stopping active audio does not persist preferences and stays enabled in recovery.")
+        XCTAssertFalse(clear.isEnabled, "Clear writes preferences and must be disabled in recovery.")
+        XCTAssertFalse(loop.isEnabled, "Loop writes preferences and must be disabled in recovery.")
+        XCTAssertFalse(fixture.controller.volumeSlider.isEnabled, "Volume writes preferences and must be disabled in recovery.")
         XCTAssertEqual(loop.state, .off)
-        var noticePublications = 0
-        let observation = fixture.session.$projectionDisplayIssue.dropFirst().sink { _ in noticePublications += 1 }
-        defer { observation.cancel() }
 
-        for _ in 0..<3 {
-            loop.performClick(nil)
-            XCTAssertEqual(loop.state, .off)
-            XCTAssertEqual(loop.sidebarAccessibilityElement.accessibilityValue() as? NSNumber, 0)
-            XCTAssertFalse(fixture.session.backgroundAudioLoop)
-            XCTAssertFalse(fixture.store.backgroundPreferences.settings(for: fixture.session.outputSourceID).values.audioLoop)
-            XCTAssertFalse(fixture.defaults.bool(forKey: fixture.loopKey))
-            XCTAssertEqual(fixture.defaults.data(forKey: OutputProfileStore.key), fixture.original)
-        }
-        XCTAssertEqual(fixture.state.loopAttempts, [true, true, true])
-        XCTAssertEqual(noticePublications, 0, "Rollback must not depend on an unchanged notice publishing again.")
+        // Selecting the already-active track keeps Play/Pause enabled during recovery.
+        fixture.state.selectedAudioURL = fixture.activeURL
+        fixture.controller.update(fixture.makeConfiguration(selectedAudioURL: fixture.activeURL))
+        XCTAssertTrue(play.isEnabled, "Toggling the already-active track stays enabled in recovery.")
+        fixture.state.selectedAudioURL = fixture.highlightedURL
+        fixture.controller.update(fixture.makeConfiguration(selectedAudioURL: fixture.highlightedURL))
+        XCTAssertFalse(play.isEnabled)
 
+        // Recovering preferences re-enables the controls automatically via profiles.$mode.
         fixture.store.recover()
-        loop.performClick(nil)
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        XCTAssertTrue(play.isEnabled)
+        XCTAssertTrue(clear.isEnabled)
+        XCTAssertTrue(loop.isEnabled)
+        XCTAssertTrue(fixture.controller.volumeSlider.isEnabled)
 
-        XCTAssertEqual(fixture.state.loopAttempts, [true, true, true, true])
+        // Clicking Loop now persists cleanly.
+        loop.performClick(nil)
+        XCTAssertEqual(fixture.state.loopAttempts, [true])
         XCTAssertEqual(loop.state, .on)
         XCTAssertEqual(loop.sidebarAccessibilityElement.accessibilityValue() as? NSNumber, 1)
         XCTAssertTrue(fixture.session.backgroundAudioLoop)
@@ -115,36 +127,48 @@ final class SidebarAudioInteractionTests: XCTestCase {
     }
 
     @MainActor
-    func testRejectedClearPreservesActiveAudioAndDifferentHighlightedTrackThenAcceptedRetryClearsBoth() async throws {
+    func testLoopAndClearRollbackOnRepeatedRejectionThenAcceptRetry() async throws {
         let fixture = try SidebarRecoveryAudioFixture()
         defer { fixture.close() }
+        fixture.store.recover()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        // Simulate a write rejection while controls are enabled (e.g. backgroundPreferences
+        // out of sync with recovery state) to verify UI rollback and selection preservation.
+        fixture.store.backgroundPreferences.prepare(document: fixture.store.document, access: .recoveryPreview)
+
+        let loop = try fixture.button("sidebar.audio.loop")
         let clear = try fixture.button("sidebar.audio.clear")
         let outline = try XCTUnwrap(sidebarRecoveryViews(NSOutlineView.self, in: fixture.controller.view).first {
             $0.accessibilityIdentifier() == "sidebar.audio.outline"
         })
         let player = try XCTUnwrap(fixture.session.programBackgroundAudioPlayer)
         let highlightedID = SidebarOutlineItemID.audio(fixture.highlightedURL.standardizedFileURL)
+        XCTAssertTrue(loop.isEnabled)
+        XCTAssertTrue(clear.isEnabled)
+        XCTAssertEqual(loop.state, .off)
         XCTAssertEqual(fixture.session.backgroundAudioURL, fixture.activeURL)
         XCTAssertEqual(fixture.state.selectedAudioURL, fixture.highlightedURL)
         XCTAssertEqual((outline.item(atRow: outline.selectedRow) as? SidebarOutlineItem)?.id, highlightedID)
-        var noticePublications = 0
-        let observation = fixture.session.$projectionDisplayIssue.dropFirst().sink { _ in noticePublications += 1 }
-        defer { observation.cancel() }
 
         for _ in 0..<3 {
+            loop.performClick(nil)
+            XCTAssertEqual(loop.state, .off)
+            XCTAssertEqual(loop.sidebarAccessibilityElement.accessibilityValue() as? NSNumber, 0)
+            XCTAssertFalse(fixture.session.backgroundAudioLoop)
+
             clear.performClick(nil)
             XCTAssertEqual(fixture.state.selectedAudioURL, fixture.highlightedURL)
             XCTAssertTrue(fixture.state.selectionChanges.isEmpty)
             XCTAssertEqual((outline.item(atRow: outline.selectedRow) as? SidebarOutlineItem)?.id, highlightedID)
             XCTAssertEqual(fixture.session.backgroundAudioURL, fixture.activeURL)
             XCTAssertTrue(fixture.session.programBackgroundAudioPlayer === player)
-            XCTAssertEqual(fixture.store.backgroundPreferences.settings(for: fixture.session.outputSourceID).values.audioBookmark, fixture.activeBookmark)
-            XCTAssertEqual(fixture.defaults.data(forKey: OutputProfileStore.key), fixture.original)
         }
+        XCTAssertEqual(fixture.state.loopAttempts, [true, true, true])
         XCTAssertEqual(fixture.state.clearAttempts, 3)
-        XCTAssertEqual(noticePublications, 0, "Rejected Clear must preserve the pending selection without requiring another notice update.")
 
-        fixture.store.recover()
+        fixture.store.backgroundPreferences.prepare(document: fixture.store.document, access: .editable)
         clear.performClick(nil)
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             DispatchQueue.main.async { continuation.resume() }
@@ -222,12 +246,46 @@ private final class SidebarRecoveryAudioFixture {
         let state = SidebarRecoveryAudioState()
         state.selectedAudioURL = highlightedURL
         self.state = state
-        let configuration = SidebarConfiguration(
+        let configuration = Self.buildConfiguration(
+            session: session,
+            activeURL: activeURL,
+            highlightedURL: highlightedURL,
+            selectedAudioURL: highlightedURL,
+            state: state
+        )
+        let controller = SidebarViewController(configuration: configuration, defaults: defaults)
+        self.controller = controller
+        let window = NSWindow(contentRect: .init(x: -10000, y: -10000, width: 320, height: 900),
+            styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        self.window = window
+        window.isReleasedWhenClosed = false; window.isRestorable = false; window.animationBehavior = .none
+        window.contentViewController = controller
+        window.orderBack(nil); window.layoutIfNeeded()
+    }
+
+    func makeConfiguration(selectedAudioURL: URL?) -> SidebarConfiguration {
+        Self.buildConfiguration(
+            session: session,
+            activeURL: activeURL,
+            highlightedURL: highlightedURL,
+            selectedAudioURL: selectedAudioURL,
+            state: state
+        )
+    }
+
+    private static func buildConfiguration(
+        session: PresentationSession,
+        activeURL: URL,
+        highlightedURL: URL,
+        selectedAudioURL: URL?,
+        state: SidebarRecoveryAudioState
+    ) -> SidebarConfiguration {
+        SidebarConfiguration(
             session: session, isWindowCaptureSupported: false, libraryFiles: [], audioFiles: [activeURL, highlightedURL],
             isLibraryLoading: false, libraryLoadFailure: nil, libraryRevision: 1, playlistItems: [],
             libraryRootURL: nil, captureWindows: [], libraryScrollRequest: nil,
             selectedLibraryURLs: [], selectedPlaylistEntryIDs: [],
-            sidebarSelection: nil, selectedAudioURL: highlightedURL, backgroundAudioLoop: session.backgroundAudioLoop,
+            sidebarSelection: nil, selectedAudioURL: selectedAudioURL, backgroundAudioLoop: session.backgroundAudioLoop,
             backgroundAudioVolumeDraft: session.backgroundAudioVolume, windowCaptureFrameRate: 30,
             displayName: { $0.lastPathComponent }, onImportToLibrary: {}, onRetryLibraryLoad: {}, onImportToAudio: {},
             onAddLibraryItemToPlaylist: { _ in }, onMoveFileToTrash: { _ in }, onRemovePlaylistItem: { _ in },
@@ -239,14 +297,6 @@ private final class SidebarRecoveryAudioFixture {
             setSelectedAudioURL: { state.selectedAudioURL = $0; state.selectionChanges.append($0) },
             setBackgroundAudioLoop: { state.loopAttempts.append($0); return session.setBackgroundAudioLoop($0) },
             setBackgroundAudioVolumeDraft: { _ in }, setWindowCaptureFrameRate: { _ in })
-        let controller = SidebarViewController(configuration: configuration, defaults: defaults)
-        self.controller = controller
-        let window = NSWindow(contentRect: .init(x: -10000, y: -10000, width: 320, height: 900),
-            styleMask: [.titled, .resizable], backing: .buffered, defer: false)
-        self.window = window
-        window.isReleasedWhenClosed = false; window.isRestorable = false; window.animationBehavior = .none
-        window.contentViewController = controller
-        window.orderBack(nil); window.layoutIfNeeded()
     }
 
     func button(_ identifier: String) throws -> NSButton {
