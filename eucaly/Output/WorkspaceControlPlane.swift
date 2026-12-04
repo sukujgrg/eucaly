@@ -857,7 +857,11 @@ final class WorkspaceControlPlane {
             return .executed(snapshot())
 
         case .closeOutput(let destinationID):
-            outputs.closeOutput(destinationID)
+            guard outputs.closeOutput(destinationID) else {
+                let owner = outputs.destination(destinationID)?.workspaceID
+                let reason = owner.flatMap { outputs.outputIssue(workspace: $0) } ?? "Unable to close output."
+                return .rejected(.operationFailed(reason))
+            }
             return .executed(snapshot())
 
         case .moveOutput(let destinationID, let toWorkspaceID):

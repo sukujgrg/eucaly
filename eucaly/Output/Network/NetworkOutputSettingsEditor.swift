@@ -210,7 +210,30 @@ final class NetworkOutputSettingsEditor: NSViewController, NSTextFieldDelegate {
     }
     @objc private func routeChanged(_ sender: Any?) {
         let targetID = audioRoute.selectedItem?.representedObject as? UUID
-        switch controlPlane.execute(.setGlobalBackgroundAudioDestination(destinationID: targetID)) {
+        applyCommandResult(
+            controlPlane.execute(.setGlobalBackgroundAudioDestination(destinationID: targetID)),
+            fallback: "Background audio destination could not be updated."
+        )
+        render()
+    }
+    @objc private func toggle(_ sender: Any?) {
+        let wasActive = coordinator.network.state(destinationID).active
+        finishOutputSettingsFieldEditing(in: view)
+        if wasActive {
+            applyCommandResult(
+                controlPlane.execute(.closeOutput(destinationID: destinationID)),
+                fallback: "Unable to close output."
+            )
+        } else if commitSourceName() {
+            applyCommandResult(
+                controlPlane.execute(.startNetworkOutput(destinationID: destinationID)),
+                fallback: "Unable to start network output."
+            )
+        }
+        render()
+    }
+    private func applyCommandResult(_ result: WorkspaceCommandResult, fallback: String) {
+        switch result {
         case .executed:
             actionProblem = nil
         case .rejected(.recoveryModeActive):
@@ -218,19 +241,8 @@ final class NetworkOutputSettingsEditor: NSViewController, NSTextFieldDelegate {
         case .rejected(.operationFailed(let message)), .rejected(.appearanceEditRejected(let message)):
             actionProblem = message
         case .rejected:
-            actionProblem = "Background audio destination could not be updated."
+            actionProblem = fallback
         }
-        render()
-    }
-    @objc private func toggle(_ sender: Any?) {
-        let wasActive = coordinator.network.state(destinationID).active
-        finishOutputSettingsFieldEditing(in: view)
-        if wasActive {
-            _ = controlPlane.execute(.closeOutput(destinationID: destinationID))
-        } else if commitSourceName() {
-            _ = controlPlane.execute(.startNetworkOutput(destinationID: destinationID))
-        }
-        render()
     }
     @objc private func openInformation(_ sender: Any?) {
         guard let technology = destination?.networkTechnology else { return }

@@ -400,7 +400,7 @@ public struct ContentView: View {
                 selectedAudioURL = selection
             },
             setBackgroundAudioLoop: {
-                controlPlane.execute(.setBackgroundAudioLooping(workspaceID: session.outputSourceID, looping: $0)).isExecuted
+                controlPlane?.execute(.setBackgroundAudioLooping(workspaceID: session.outputSourceID, looping: $0)).isExecuted == true
             },
             setBackgroundAudioVolumeDraft: { backgroundAudioVolumeDraft = $0 },
             setWindowCaptureFrameRate: { windowCaptureFrameRate = $0 },
@@ -670,7 +670,7 @@ public struct ContentView: View {
         let clearedWindowFromCurrent = (0..<session.slideCount).contains {
             session.slide(at: $0)?.captureWindowID != nil
         }
-        _ = controlPlane.execute(.clear(workspaceID: session.outputSourceID))
+        _ = controlPlane?.execute(.clear(workspaceID: session.outputSourceID))
         flow.isCurrentCollapsed = true
         if clearedWindowFromCurrent, case .window = sidebarSelection {
             setSidebarSelectionWithoutLoading(nil)
@@ -684,31 +684,10 @@ public struct ContentView: View {
         session.outputCoordinator.releaseUnusedWindowCaptureSelection()
     }
 
-    private var controlPlane: WorkspaceControlPlane {
-        if let hosted = workspaceCommands.controlPlane {
-            return hosted
-        }
-        let isEditing = hasActiveEditorPane
-        let editorURL = lyricsEditor.isEditing ? lyricsEditor.sourceURL : nil
-        let isEditorPreview = WorkspaceControlsPreviewState.isEditorPreviewSource(
-            isEditingLyrics: isEditing,
-            editingFileURL: editorURL,
-            previewSource: flow.previewSource
-        )
-        let previewState = WorkspaceControlsPreviewState(
-            isControlsOpen: true,
-            isEditorPreviewSource: isEditorPreview,
-            isEditorPreviewSynced: lyricsEditor.isPreviewSynchronized,
-            hasSecurityScopedAccess: libraryProjection.hasActiveSecurityScopedAccess,
-            securityScopedRootURL: securityScopedRoot,
-            editorSourceURL: isEditing ? editorURL : nil
-        )
-        return WorkspaceControlPlane(
-            outputs: session.outputCoordinator,
-            controlsPreviewState: { id in
-                id == session.outputSourceID ? previewState : .closed
-            }
-        )
+    /// Load and audio commands use the window's plane. Unattached content does
+    /// not invent an open-controls policy.
+    private var controlPlane: WorkspaceControlPlane? {
+        workspaceCommands.controlPlane
     }
 
     private func handleLoadPreviewToCurrent() {
@@ -717,6 +696,7 @@ public struct ContentView: View {
             editingFileURL: lyricsEditor.isEditing ? lyricsEditor.sourceURL : nil,
             previewSource: flow.previewSource
         )
+        guard let controlPlane else { return }
         switch controlPlane.execute(.loadPreviewToCurrent(workspaceID: session.outputSourceID)) {
         case .rejected(.operationFailed(let message)):
             newFileWarning = message
@@ -736,6 +716,7 @@ public struct ContentView: View {
     private var canLoadPreviewToCurrent: Bool {
         // Track admission transitions without depending on unpublished draft text.
         _ = lyricsEditor.previewAdmissionGeneration
+        guard let controlPlane else { return false }
         switch controlPlane.preflight(.loadPreviewToCurrent(workspaceID: session.outputSourceID)) {
         case nil, .operationFailed:
             return flow.canLoadPreview
@@ -1117,7 +1098,7 @@ public struct ContentView: View {
     }
 
     private func selectBackgroundAudio(_ url: URL) {
-        guard permitFileUse(url) else { return }
+        guard permitFileUse(url), let controlPlane else { return }
         importState.supersedeIntent()
         if case .rejected(.operationFailed(let message)) = controlPlane.selectBackgroundAudio(
             workspaceID: session.outputSourceID,
@@ -1130,13 +1111,13 @@ public struct ContentView: View {
     @discardableResult
     private func clearBackgroundAudio() -> Bool {
         importState.supersedeIntent()
-        return controlPlane.execute(.clearBackgroundAudio(workspaceID: session.outputSourceID)).isExecuted
+        return controlPlane?.execute(.clearBackgroundAudio(workspaceID: session.outputSourceID)).isExecuted == true
     }
 
     private func applyBackgroundAudioVolume(_ value: Double) {
         let clamped = min(max(value, 0.0), 1.0)
         deferSessionChange {
-            if !controlPlane.execute(.setBackgroundAudioVolume(workspaceID: session.outputSourceID, volume: clamped)).isExecuted {
+            if controlPlane?.execute(.setBackgroundAudioVolume(workspaceID: session.outputSourceID, volume: clamped)).isExecuted != true {
                 backgroundAudioVolumeDraft = session.backgroundAudioVolume
             }
         }
@@ -1369,21 +1350,21 @@ public struct ContentView: View {
     private func toggleBackgroundAudioPlayback() {
         importState.supersedeIntent()
         deferSessionChange {
-            _ = controlPlane.execute(.toggleBackgroundAudio(workspaceID: session.outputSourceID))
+            _ = controlPlane?.execute(.toggleBackgroundAudio(workspaceID: session.outputSourceID))
         }
     }
 
     private func stopBackgroundAudioPlayback() {
         importState.supersedeIntent()
         deferSessionChange {
-            _ = controlPlane.execute(.stopBackgroundAudio(workspaceID: session.outputSourceID))
+            _ = controlPlane?.execute(.stopBackgroundAudio(workspaceID: session.outputSourceID))
         }
     }
 
     private func seekBackgroundAudio(to time: Double) {
         importState.supersedeIntent()
         deferSessionChange {
-            _ = controlPlane.execute(.seekBackgroundAudio(workspaceID: session.outputSourceID, seconds: time))
+            _ = controlPlane?.execute(.seekBackgroundAudio(workspaceID: session.outputSourceID, seconds: time))
         }
     }
 
