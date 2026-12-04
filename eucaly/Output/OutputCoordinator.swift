@@ -781,23 +781,24 @@ final class OutputCoordinator: ObservableObject {
            let problem = windowCaptureStartProblem {
             setIssue(problem, workspace: workspaceID ?? session.outputSourceID, reason: .capture); return false
         }
-        guard profiles.validateEdit({ doc in
+        let reassign: (inout OutputProfileDocument) -> Void = { doc in
             if let index = doc.destinations.firstIndex(where: { $0.id == id }) {
                 doc.destinations[index].workspaceID = session.outputSourceID
             }
-        }) else { return false }
+        }
+        guard profiles.validateEdit(reassign) else { return false }
+        // Commit the owner before accepting the program or advancing clocks.
+        // A failed edit then leaves both programs and their queued navigation untouched.
+        guard profiles.edit(notifying: false, reassign) else { return false }
         if let previous = row.workspaceID { cancelRequests(program(previous)) }
         let state = program(session.outputSourceID); cancelRequests(state)
         if transferringProgram {
             let show = state.isStarted ? state.snapshot.visible : true
             accept(session, into: state, visible: show, activate: true)
         }
-        guard profiles.edit({ doc in
-            if let index = doc.destinations.firstIndex(where: { $0.id == id }) { doc.destinations[index].workspaceID = session.outputSourceID }
-        }) else { return false }
         setIssue(nil, workspace: session.outputSourceID)
         if let workspaceID, case .transfer? = workspaceIssues[workspaceID]?.reason { setIssue(nil, workspace: workspaceID) }
-        changed()
+        profiles.notifyObservers()
         return destination(id)?.workspaceID == session.outputSourceID
     }
     func startNetworkOutput(_ id: UUID) {
@@ -991,10 +992,12 @@ final class OutputCoordinator: ObservableObject {
         for id in network.activeIDs { network.stop(id) }
         changed()
     }
-    func closeOutput(_ id: UUID) {
-        guard let owner = destination(id)?.workspaceID else { return }
+    @discardableResult
+    func closeOutput(_ id: UUID) -> Bool {
+        guard let owner = destination(id)?.workspaceID else { return false }
         cancelRequests(program(owner)); standby.suppress(id)
         closeDestination(id); network.stop(id); changed(workspace: owner)
+        return !isOpen(id)
     }
     func destinationClosed(_ id: UUID, generation: UUID) {
         guard openNativeOutputs[id]?.driver.generation == generation else { return }; closeOutput(id)
@@ -1230,20 +1233,34 @@ final class OutputCoordinator: ObservableObject {
             )
             return false
         }
-        guard clearBackgrounds(for: session) else { return false }
+        // Audio persistence can fail after the visual profile edit. Clear it
+        // first so a rejected clear leaves the visual and the slides in place.
         guard session.clearBackgroundAudio() else { return false }
+        guard clearBackgrounds(for: session) else { return false }
         hide(for: session)
         return true
     }
     @discardableResult
     func clearBackgrounds(for session: PresentationSession? = nil) -> Bool {
         guard let id = backgroundWorkspace(for: session) else { return false }
+        let settings = profiles.backgroundPreferences.settings(for: id)
+        let previousBookmark = settings.values.visualBookmark
+        guard settings.setVisualBookmark("") else {
+            reportBackgroundAudioEditIssue(
+                profiles.recoveryNotice ?? "The background visual could not be cleared.",
+                workspace: id
+            )
+            return false
+        }
         let problem = profiles.editDestinationProfiles(destinations(workspace: id).filter(\.enabled).map(\.id)) { profile, _ in
             profile.clearBackground()
         }
-        reportAppearanceEditIssue(problem, workspace: id)
-        guard problem == nil else { return false }
-        profiles.backgroundPreferences.settings(for: id).setVisualBookmark("")
+        if let problem {
+            _ = settings.setVisualBookmark(previousBookmark)
+            reportAppearanceEditIssue(problem, workspace: id)
+            return false
+        }
+        reportAppearanceEditIssue(nil, workspace: id)
         programs[id]?.session?.setBackgroundVisual(nil)
         return true
     }

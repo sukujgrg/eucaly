@@ -647,10 +647,26 @@ final class SidebarViewController: NSViewController {
 
     private func performAudio(_ intent: AudioSidebarPlaybackIntent) {
         guard let configuration else { return }
+        let workspaceID = configuration.session.outputSourceID
+        let plane = configuration.controlPlane ?? fallbackControlPlane
         switch intent {
-        case .none: break
-        case .selectAndPlay(let url): configuration.onSelectBackgroundAudio(url)
-        case .togglePlayback: configuration.onPlayPauseBackgroundAudio()
+        case .none:
+            break
+        case .selectAndPlay(let url):
+            guard plane.map({ admitsFileAdmissionFailure($0.preflightSelectBackgroundAudio(workspaceID: workspaceID, url: url)) }) == true else { return }
+            configuration.onSelectBackgroundAudio(url)
+        case .togglePlayback:
+            guard plane.map({ $0.preflight(.toggleBackgroundAudio(workspaceID: workspaceID)) == nil }) == true else { return }
+            configuration.onPlayPauseBackgroundAudio()
+        }
+    }
+
+    /// A file-admission failure stays actionable so the click can show the warning.
+    /// Recovery and every other rejection stay disabled.
+    private func admitsFileAdmissionFailure(_ rejection: WorkspaceCommandRejection?) -> Bool {
+        switch rejection {
+        case nil, .operationFailed: true
+        default: false
         }
     }
 
@@ -669,7 +685,9 @@ final class SidebarViewController: NSViewController {
         case .togglePlayback:
             playAudio.isEnabled = plane.map { $0.preflight(.toggleBackgroundAudio(workspaceID: workspaceID)) == nil } ?? false
         case .selectAndPlay(let url):
-            playAudio.isEnabled = plane.map { $0.preflightSelectBackgroundAudio(workspaceID: workspaceID, url: url) == nil } ?? false
+            playAudio.isEnabled = plane.map {
+                admitsFileAdmissionFailure($0.preflightSelectBackgroundAudio(workspaceID: workspaceID, url: url))
+            } ?? false
         }
         stopAudio.isEnabled = plane.map { $0.preflight(.stopBackgroundAudio(workspaceID: workspaceID)) == nil } ?? false
         clearAudio.isEnabled = activeAudioURL != nil

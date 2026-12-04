@@ -1116,6 +1116,13 @@ final class WorkspaceControlPlaneTests: XCTestCase {
         networkEditor.startButton.performClick(nil)
         XCTAssertFalse(f.outputs.isOpen(f.ndiID))
 
+        homeSession.setSlides([Slide(index: 0, content: .capturedWindow(42), label: "Window")])
+        networkEditor.startButton.performClick(nil)
+        XCTAssertFalse(f.outputs.isOpen(f.ndiID))
+        XCTAssertFalse(networkEditor.validationLabel.isHidden)
+        XCTAssertTrue(networkEditor.validationLabel.stringValue.contains("lyrics"))
+        XCTAssertFalse(f.outputs.closeOutput(UUID()))
+
         XCTAssertTrue(networkEditor.audioRoute.isEnabled)
         networkEditor.audioRoute.selectItem(at: 1)
         networkEditor.audioRoute.sendAction(networkEditor.audioRoute.action, to: networkEditor.audioRoute.target)

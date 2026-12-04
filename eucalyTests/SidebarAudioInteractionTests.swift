@@ -184,6 +184,32 @@ final class SidebarAudioInteractionTests: XCTestCase {
         XCTAssertNil(fixture.session.projectionDisplayIssue)
         XCTAssertFalse(fixture.outputs.isRunning)
     }
+
+    @MainActor
+    func testTrackSwitchPlayStaysEnabledWhenFileAdmissionFails() async throws {
+        let fixture = try SidebarRecoveryAudioFixture()
+        defer { fixture.close() }
+        fixture.store.recover()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        let highlighted = fixture.highlightedURL.standardizedFileURL
+        guard case .admitted(let reservation) = fixture.outputs.beginFileRemoval(
+            at: highlighted,
+            requesterWorkspaceID: fixture.session.outputSourceID,
+            matchingFile: { $0.standardizedFileURL == highlighted }
+        ) else {
+            XCTFail("Expected the highlighted track to enter file removal.")
+            return
+        }
+        defer { _ = fixture.outputs.finishFileRemoval(reservation, removed: false) }
+
+        fixture.controller.update(fixture.makeConfiguration(selectedAudioURL: fixture.highlightedURL, libraryRevision: 2))
+        let play = try fixture.button("sidebar.audio.play")
+        XCTAssertTrue(play.isEnabled, "File admission must leave Play enabled so the click can explain the failure.")
+        play.performClick(nil)
+        XCTAssertEqual(fixture.state.selectAttempts, 1)
+    }
 }
 
 @MainActor
@@ -192,6 +218,7 @@ private final class SidebarRecoveryAudioState {
     var selectionChanges: [URL?] = []
     var loopAttempts: [Bool] = []
     var clearAttempts = 0
+    var selectAttempts = 0
 }
 
 @MainActor
@@ -263,13 +290,14 @@ private final class SidebarRecoveryAudioFixture {
         window.orderBack(nil); window.layoutIfNeeded()
     }
 
-    func makeConfiguration(selectedAudioURL: URL?) -> SidebarConfiguration {
+    func makeConfiguration(selectedAudioURL: URL?, libraryRevision: Int = 1) -> SidebarConfiguration {
         Self.buildConfiguration(
             session: session,
             activeURL: activeURL,
             highlightedURL: highlightedURL,
             selectedAudioURL: selectedAudioURL,
-            state: state
+            state: state,
+            libraryRevision: libraryRevision
         )
     }
 
@@ -278,11 +306,12 @@ private final class SidebarRecoveryAudioFixture {
         activeURL: URL,
         highlightedURL: URL,
         selectedAudioURL: URL?,
-        state: SidebarRecoveryAudioState
+        state: SidebarRecoveryAudioState,
+        libraryRevision: Int = 1
     ) -> SidebarConfiguration {
         SidebarConfiguration(
             session: session, isWindowCaptureSupported: false, libraryFiles: [], audioFiles: [activeURL, highlightedURL],
-            isLibraryLoading: false, libraryLoadFailure: nil, libraryRevision: 1, playlistItems: [],
+            isLibraryLoading: false, libraryLoadFailure: nil, libraryRevision: libraryRevision, playlistItems: [],
             libraryRootURL: nil, captureWindows: [], libraryScrollRequest: nil,
             selectedLibraryURLs: [], selectedPlaylistEntryIDs: [],
             sidebarSelection: nil, selectedAudioURL: selectedAudioURL, backgroundAudioLoop: session.backgroundAudioLoop,
@@ -290,7 +319,7 @@ private final class SidebarRecoveryAudioFixture {
             displayName: { $0.lastPathComponent }, onImportToLibrary: {}, onRetryLibraryLoad: {}, onImportToAudio: {},
             onAddLibraryItemToPlaylist: { _ in }, onMoveFileToTrash: { _ in }, onRemovePlaylistItem: { _ in },
             onRemoveSelectedFromPlaylist: {}, onMovePlaylistUp: {}, onMovePlaylistDown: {},
-            onSelectBackgroundAudio: { _ in }, onPlayPauseBackgroundAudio: {}, onStopBackgroundAudio: {},
+            onSelectBackgroundAudio: { _ in state.selectAttempts += 1 }, onPlayPauseBackgroundAudio: {}, onStopBackgroundAudio: {},
             onClearBackgroundAudio: { state.clearAttempts += 1; return session.clearBackgroundAudio() },
             onApplyBackgroundAudioVolume: { _ in }, onSeekBackgroundAudio: { _ in },
             onSelectionRequest: { _ in true }, onPickWindow: {}, onClearSelectedWindow: {},

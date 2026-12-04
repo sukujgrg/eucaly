@@ -327,9 +327,12 @@ final class OutputProfileStore: ObservableObject {
     /// - Parameter seedProfileTargetsForNewDestinations: Add Output seeds a missing
     ///   Profile Target. Undo Remove must pass `false` so restoring a row cannot
     ///   invent a target when the operator left None or chose another output.
+    /// - Parameter notifying: A caller that must accept a program before observers
+    ///   publish passes `false`, then calls `notifyObservers()` after that accept.
     @discardableResult
     func edit(
         seedProfileTargetsForNewDestinations seedNewTargets: Bool = true,
+        notifying: Bool = true,
         _ action: (inout OutputProfileDocument) -> Void
     ) -> Bool {
         guard let next = preparedEditedDocument(seedProfileTargetsForNewDestinations: seedNewTargets, action) else {
@@ -343,8 +346,14 @@ final class OutputProfileStore: ObservableObject {
         if outputChanged { mirrorAudiencePreferences() }
         persist()
         // Profile Target selection is an editing preference, never a lifecycle event.
-        if outputChanged { for action in Array(observers.values) { action() } }
+        if outputChanged && notifying { notifyObservers() }
         return true
+    }
+
+    /// Publishes a committed edit. Move uses this after the program accept so
+    /// observers see the new owner and its accepted content together.
+    func notifyObservers() {
+        for action in Array(observers.values) { action() }
     }
 
     private func sanitizeProfileTargets(_ document: inout OutputProfileDocument) {
