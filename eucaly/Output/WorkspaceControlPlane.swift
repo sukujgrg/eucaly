@@ -254,6 +254,7 @@ nonisolated enum WorkspaceCommand: Codable, Equatable, Sendable {
     case setGlobalBackgroundAudioDestination(destinationID: UUID?)
     case openNativeOutput(destinationID: UUID)
     case openConfidence(destinationID: UUID)
+    case closeOutput(destinationID: UUID)
     case moveOutput(destinationID: UUID, toWorkspaceID: UUID)
     case dismissIssue(workspaceID: UUID)
 }
@@ -560,6 +561,11 @@ final class WorkspaceControlPlane {
             guard row.workspaceID != nil else { return .invalidArgument("Destination has no assigned workspace.") }
             return nil
 
+        case .closeOutput(let destinationID):
+            guard outputs.destination(destinationID) != nil else { return .unknownDestination(destinationID) }
+            guard outputs.isOpen(destinationID) else { return .noRunningOutputs }
+            return nil
+
         case .moveOutput(let destinationID, let toWorkspaceID):
             guard outputs.profiles.isEditable else { return .recoveryModeActive }
             guard outputs.destination(destinationID) != nil else { return .unknownDestination(destinationID) }
@@ -848,6 +854,10 @@ final class WorkspaceControlPlane {
                 let reason = owner.flatMap { outputs.outputIssue(workspace: $0) } ?? "Unable to open Confidence output."
                 return .rejected(.operationFailed(reason))
             }
+            return .executed(snapshot())
+
+        case .closeOutput(let destinationID):
+            outputs.closeOutput(destinationID)
             return .executed(snapshot())
 
         case .moveOutput(let destinationID, let toWorkspaceID):

@@ -8,6 +8,7 @@ final class OutputDestinationEditor: NSViewController, NSTextFieldDelegate {
     let standbyNotice = outputSettingsLabel(secondary: true)
     let moveWorkspaceButton = NSButton(title: "Move to This Workspace", target: nil, action: nil)
     let coordinator: OutputCoordinator
+    let controlPlane: WorkspaceControlPlane
     let destinationID: UUID
     var store: OutputProfileStore { coordinator.profiles }
     var destination: OutputDestinationConfiguration? { store.document.destinations.first { $0.id == destinationID } }
@@ -41,8 +42,10 @@ final class OutputDestinationEditor: NSViewController, NSTextFieldDelegate {
     private var confidenceActions: NSStackView?
     private(set) var networkEditor: NetworkOutputSettingsEditor?
 
-    init(coordinator: OutputCoordinator, destinationID: UUID) {
-        self.coordinator = coordinator; self.destinationID = destinationID
+    init(coordinator: OutputCoordinator, destinationID: UUID, controlPlane: WorkspaceControlPlane? = nil) {
+        self.coordinator = coordinator
+        self.controlPlane = controlPlane ?? coordinator.makeControlPlane()
+        self.destinationID = destinationID
         super.init(nibName: nil, bundle: nil)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -65,7 +68,11 @@ final class OutputDestinationEditor: NSViewController, NSTextFieldDelegate {
         form.add(appearanceNotice)
         form.add(standbyNotice)
         if destination?.isNetworkDestination == true {
-            let editor = NetworkOutputSettingsEditor(coordinator: coordinator, destinationID: destinationID)
+            let editor = NetworkOutputSettingsEditor(
+                coordinator: coordinator,
+                destinationID: destinationID,
+                controlPlane: controlPlane
+            )
             networkEditor = editor; addChild(editor)
             let operations = editor.view
             form.add(editor.configurationView)
@@ -87,9 +94,17 @@ final class OutputDestinationEditor: NSViewController, NSTextFieldDelegate {
         render()
     }
     @objc private func moveWorkspace(_ sender: Any?) {
-        guard let session = coordinator.preferredLocalSession else { return }
-        setValidationMessage(coordinator.moveOutput(destinationID, to: session)
-            ? nil : session.projectionDisplayIssue ?? "Unable to move output.")
+        guard let targetWorkspaceID = coordinator.focusedWorkspaceID else { return }
+        switch controlPlane.execute(.moveOutput(destinationID: destinationID, toWorkspaceID: targetWorkspaceID)) {
+        case .executed:
+            setValidationMessage(nil)
+        case .rejected(.operationFailed(let message)), .rejected(.appearanceEditRejected(let message)):
+            setValidationMessage(message)
+        case .rejected(.recoveryModeActive):
+            setValidationMessage(store.recoveryNotice ?? "Output settings are in recovery mode.")
+        case .rejected:
+            setValidationMessage("Unable to move output.")
+        }
         render()
     }
     private func setValidationMessage(_ message: String?) {
@@ -124,7 +139,13 @@ final class OutputDestinationEditor: NSViewController, NSTextFieldDelegate {
         standbyNotice.stringValue = "Confidence is a native stage monitor: Current above Next when present, with a centered 24-hour clock behind lyrics (full strength when empty or hidden). It opens automatically on its assigned monitor. Changing an idle standby to another appearance closes that standby window."
         standbyNotice.isHidden = !destination.isMonitorDestination || profile.kind != .confidence
         moveWorkspaceButton.title = "Move to This Workspace (" + coordinator.managementWorkspaceName(coordinator.focusedWorkspaceID) + ")"
-        moveWorkspaceButton.isEnabled = coordinator.focusedWorkspaceID != nil && destination.workspaceID != coordinator.focusedWorkspaceID
+        if let focusedID = coordinator.focusedWorkspaceID, destination.workspaceID != focusedID {
+            moveWorkspaceButton.isEnabled = controlPlane.preflight(
+                .moveOutput(destinationID: destinationID, toWorkspaceID: focusedID)
+            ) == nil
+        } else {
+            moveWorkspaceButton.isEnabled = false
+        }
         if nameField.currentEditor() == nil {
             nameField.stringValue = destination.name
             // Restored saved names are valid again; do not keep a stale name error
@@ -189,10 +210,16 @@ final class OutputDestinationEditor: NSViewController, NSTextFieldDelegate {
         confidenceActions?.isHidden = false
         if coordinator.isOpen(destinationID) {
             confidenceButton.title = isConfidence ? "Close Confidence" : "Close Native Output"
+            confidenceButton.isEnabled = controlPlane.preflight(.closeOutput(destinationID: destinationID)) == nil
         } else {
             confidenceButton.title = isConfidence ? "Open Confidence" : "Open Native Output"
+            let openCommand: WorkspaceCommand = isConfidence
+                ? .openConfidence(destinationID: destinationID)
+                : .openNativeOutput(destinationID: destinationID)
+            confidenceButton.isEnabled = controlPlane.preflight(openCommand) == nil
+                && conflict == nil
+                && destination.monitor.flatMap { displays.resolve($0) } != nil
         }
-        confidenceButton.isEnabled = coordinator.isOpen(destinationID) || (destination.enabled && conflict == nil && destination.monitor.flatMap { displays.resolve($0) } != nil)
     }
     func controlTextDidEndEditing(_ notification: Notification) {
         guard notification.object as? NSTextField === nameField, let destination else { return }
@@ -236,8 +263,15 @@ final class OutputDestinationEditor: NSViewController, NSTextFieldDelegate {
         if let target = destination?.monitor { OutputMonitorSettingsController.present(displays: coordinator.displays, target: target, from: view.window) }
     }
     @objc private func toggleConfidence(_ sender: Any?) {
-        if coordinator.isOpen(destinationID) { coordinator.closeOutput(destinationID) }
-        else { coordinator.openNativeOutput(destinationID) }
+        if coordinator.isOpen(destinationID) {
+            _ = controlPlane.execute(.closeOutput(destinationID: destinationID))
+        } else {
+            let isConfidence = destination.flatMap { store.profile($0.profileID)?.kind == .confidence } == true
+            let command: WorkspaceCommand = isConfidence
+                ? .openConfidence(destinationID: destinationID)
+                : .openNativeOutput(destinationID: destinationID)
+            _ = controlPlane.execute(command)
+        }
         render()
     }
 }

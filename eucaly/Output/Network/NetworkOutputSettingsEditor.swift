@@ -5,6 +5,7 @@ import Combine
 @MainActor
 final class NetworkOutputSettingsEditor: NSViewController, NSTextFieldDelegate {
     let coordinator: OutputCoordinator
+    let controlPlane: WorkspaceControlPlane
     let destinationID: UUID
     let sourceName = NSTextField()
     let formatLabel = outputSettingsLabel(secondary: true)
@@ -47,8 +48,10 @@ final class NetworkOutputSettingsEditor: NSViewController, NSTextFieldDelegate {
     private var destination: OutputDestinationConfiguration? { store.document.destinations.first { $0.id == destinationID } }
     private var technology: NetworkOutputTechnology { destination?.networkTechnology ?? .ndi }
 
-    init(coordinator: OutputCoordinator, destinationID: UUID) {
-        self.coordinator = coordinator; self.destinationID = destinationID
+    init(coordinator: OutputCoordinator, destinationID: UUID, controlPlane: WorkspaceControlPlane? = nil) {
+        self.coordinator = coordinator
+        self.controlPlane = controlPlane ?? coordinator.makeControlPlane()
+        self.destinationID = destinationID
         super.init(nibName: nil, bundle: nil)
         // Live helper status must refresh transport labels only. Rewriting
         // configuration controls on every statistics tick fights colour-panel
@@ -148,6 +151,7 @@ final class NetworkOutputSettingsEditor: NSViewController, NSTextFieldDelegate {
         }
         let routeIndex = store.document.backgroundAudioDestinationID.flatMap { id in outputs.firstIndex { $0.id == id }.map { $0 + 1 } } ?? 0
         if audioRoute.indexOfSelectedItem != routeIndex { audioRoute.selectItem(at: routeIndex) }
+        audioRoute.isEnabled = controlPlane.preflight(.setGlobalBackgroundAudioDestination(destinationID: nil)) == nil
     }
     private func renderStatus() {
         guard isViewLoaded, let destination else { return }
@@ -157,7 +161,12 @@ final class NetworkOutputSettingsEditor: NSViewController, NSTextFieldDelegate {
         case .failed: startButton.title = "Retry"
         default: startButton.title = state.active ? "Stop Output" : "Start Output"
         }
-        startButton.isEnabled = state.active || (state.canStart && destination.enabled && destination.workspaceID != nil)
+        if state.active {
+            startButton.isEnabled = controlPlane.preflight(.closeOutput(destinationID: destinationID)) == nil
+        } else {
+            startButton.isEnabled = state.canStart
+                && controlPlane.preflight(.startNetworkOutput(destinationID: destinationID)) == nil
+        }
         let detail = state.title(for: technology)
         publishedNameLabel.stringValue = ""; publishedNameLabel.isHidden = true
         performanceLabel.stringValue = ""; performanceLabel.isHidden = true
@@ -200,13 +209,27 @@ final class NetworkOutputSettingsEditor: NSViewController, NSTextFieldDelegate {
         render()
     }
     @objc private func routeChanged(_ sender: Any?) {
-        store.edit { $0.backgroundAudioDestinationID = audioRoute.selectedItem?.representedObject as? UUID }; render()
+        let targetID = audioRoute.selectedItem?.representedObject as? UUID
+        switch controlPlane.execute(.setGlobalBackgroundAudioDestination(destinationID: targetID)) {
+        case .executed:
+            actionProblem = nil
+        case .rejected(.recoveryModeActive):
+            actionProblem = store.recoveryNotice ?? "Output settings are in recovery mode."
+        case .rejected(.operationFailed(let message)), .rejected(.appearanceEditRejected(let message)):
+            actionProblem = message
+        case .rejected:
+            actionProblem = "Background audio destination could not be updated."
+        }
+        render()
     }
     @objc private func toggle(_ sender: Any?) {
         let wasActive = coordinator.network.state(destinationID).active
         finishOutputSettingsFieldEditing(in: view)
-        if wasActive { coordinator.closeOutput(destinationID) }
-        else if commitSourceName() { coordinator.startNetworkOutput(destinationID) }
+        if wasActive {
+            _ = controlPlane.execute(.closeOutput(destinationID: destinationID))
+        } else if commitSourceName() {
+            _ = controlPlane.execute(.startNetworkOutput(destinationID: destinationID))
+        }
         render()
     }
     @objc private func openInformation(_ sender: Any?) {
@@ -218,6 +241,9 @@ final class NetworkOutputSettingsEditor: NSViewController, NSTextFieldDelegate {
     private func commitSourceName() -> Bool {
         guard var settings = destination?.networkSettings else { return false }
         let name = sourceName.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if name == settings.sourceName && sourceNameState == .synced {
+            return true
+        }
         settings.sourceName = name
         if let problem = store.setNetworkSettings(settings, for: destinationID) {
             sourceNameState = .invalid(draft: name, problem: problem)

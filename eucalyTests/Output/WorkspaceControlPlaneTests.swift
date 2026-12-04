@@ -1053,6 +1053,108 @@ final class WorkspaceControlPlaneTests: XCTestCase {
         XCTAssertEqual(outputs.programPhase(workspace: OutputWorkspaceRecord.primaryID), .stopped)
     }
 
+    func testCloseOutputCommandAndSettingsEditorsUseSharedControlPlane() throws {
+        let f = try Fixture(); defer { f.tearDown() }
+        let updates = AppUpdateViewModel(driver: WorkspaceUpdateDriver())
+        let windows = OutputWorkspaceWindows(
+            outputs: f.outputs,
+            updates: updates,
+            defaults: f.defaults,
+            autosavesWindowFrames: false,
+            contentFactory: { _, _ in NSViewController() }
+        )
+        let settings = SettingsWindowController(
+            outputs: f.outputs,
+            workspaces: windows,
+            updates: updates,
+            defaults: f.defaults
+        )
+        defer { settings.close() }
+        XCTAssertTrue(settings.settings.outputs.controlPlane === windows.controlPlane)
+
+        // Codable round-trip for .closeOutput
+        let closeCmd = WorkspaceCommand.closeOutput(destinationID: f.houseID)
+        let decodedClose = try JSONDecoder().decode(WorkspaceCommand.self, from: try JSONEncoder().encode(closeCmd))
+        XCTAssertEqual(decodedClose, closeCmd)
+
+        // Closed destination rejects with .noRunningOutputs and unknown rejects with .unknownDestination.
+        let plane = windows.controlPlane
+        XCTAssertEqual(plane.preflight(.closeOutput(destinationID: UUID())).map {
+            if case .unknownDestination = $0 { return true }
+            return false
+        }, true)
+        XCTAssertEqual(plane.preflight(.closeOutput(destinationID: f.houseID)), .noRunningOutputs)
+
+        // Native editor shares the control plane and opens/closes/moves through it.
+        settings.settings.selectDestination(f.houseID)
+        let nativeEditor = try XCTUnwrap(settings.settings.outputs.destinationEditor)
+        XCTAssertTrue(nativeEditor.controlPlane === windows.controlPlane)
+        XCTAssertTrue(nativeEditor.confidenceButton.isEnabled)
+        nativeEditor.confidenceButton.performClick(nil)
+        XCTAssertTrue(f.outputs.isOpen(f.houseID))
+        nativeEditor.confidenceButton.performClick(nil)
+        XCTAssertFalse(f.outputs.isOpen(f.houseID))
+
+        // Move through OutputDestinationEditor uses focusedWorkspaceID via controlPlane.
+        f.outputs.focusWorkspace(f.outputs.session(workspace: f.unopenedID))
+        nativeEditor.render()
+        XCTAssertTrue(nativeEditor.moveWorkspaceButton.isEnabled)
+        nativeEditor.moveWorkspaceButton.performClick(nil)
+        XCTAssertEqual(f.outputs.destination(f.houseID)?.workspaceID, f.unopenedID)
+
+        // Network editor shares the control plane for Start, Close, and Global Music routing.
+        let homeSession = f.outputs.session(workspace: f.homeID)
+        homeSession.setSlides(LyricsParser.parseDocument("Verse\nNetwork settings").slides)
+        settings.settings.selectDestination(f.ndiID)
+        let networkWrapper = try XCTUnwrap(settings.settings.outputs.destinationEditor)
+        let networkEditor = try XCTUnwrap(networkWrapper.networkEditor)
+        XCTAssertTrue(networkEditor.controlPlane === windows.controlPlane)
+        XCTAssertTrue(networkEditor.startButton.isEnabled)
+        networkEditor.startButton.performClick(nil)
+        XCTAssertTrue(f.outputs.isOpen(f.ndiID))
+        networkEditor.startButton.performClick(nil)
+        XCTAssertFalse(f.outputs.isOpen(f.ndiID))
+
+        XCTAssertTrue(networkEditor.audioRoute.isEnabled)
+        networkEditor.audioRoute.selectItem(at: 1)
+        networkEditor.audioRoute.sendAction(networkEditor.audioRoute.action, to: networkEditor.audioRoute.target)
+        XCTAssertEqual(f.store.document.backgroundAudioDestinationID, f.ndiID)
+
+        // Recovery mode disables Open/Move/Global Music in editors; .closeOutput never rejects on recovery mode.
+        let recoverySuite = "WorkspaceControlPlaneSettingsRecovery.\(UUID())"
+        let recoveryDefaults = try XCTUnwrap(UserDefaults(suiteName: recoverySuite))
+        defer { recoveryDefaults.removePersistentDomain(forName: recoverySuite) }
+        recoveryDefaults.set(Data("corrupted".utf8), forKey: OutputProfileStore.key)
+        let recoveryStore = OutputProfileStore(defaults: recoveryDefaults, monitor: f.monitors[0].target)
+        let recoveryOutputs = OutputCoordinator(
+            profiles: recoveryStore,
+            displays: f.displays,
+            retainsPreparedSessions: true,
+            network: ControlPlaneNetworkStub(),
+            driverFactory: { FakeOutputDriver() }
+        )
+        defer { recoveryOutputs.stopAllOutputs(); recoveryStore.flush() }
+        let recoveryPlane = recoveryOutputs.makeControlPlane()
+        let recoveryDestID = try XCTUnwrap(recoveryStore.document.destinations.first?.id)
+        let recoveryEditor = OutputDestinationEditor(
+            coordinator: recoveryOutputs,
+            destinationID: recoveryDestID,
+            controlPlane: recoveryPlane
+        )
+        _ = recoveryEditor.view
+        XCTAssertFalse(recoveryEditor.confidenceButton.isEnabled, "Recovery mode must disable Open Native Output.")
+        XCTAssertFalse(recoveryEditor.moveWorkspaceButton.isEnabled, "Recovery mode must disable Move.")
+        XCTAssertEqual(
+            recoveryPlane.preflight(.closeOutput(destinationID: recoveryDestID)),
+            .noRunningOutputs,
+            ".closeOutput must gate on running state rather than recoveryModeActive."
+        )
+        XCTAssertEqual(
+            recoveryPlane.preflight(.setGlobalBackgroundAudioDestination(destinationID: nil)),
+            .recoveryModeActive
+        )
+    }
+
     private func drainMainQueue() async {
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async { continuation.resume() }
