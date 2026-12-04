@@ -869,12 +869,16 @@ final class WorkspaceControlPlaneTests: XCTestCase {
     }
 
     func testClearAllLayersReturnsFalseWhenBackgroundAudioClearFails() throws {
-        // 1. Background audio persistence fails even after appearance clear succeeds:
-        // OutputCoordinator.clearAllLayers must return false and controlPlane must reject.
+        // 1. Background audio persistence fails: clearAllLayers must reject without
+        // clearing visual backgrounds, hiding slides, or bumping outputActionClock.
         let f = try Fixture(); defer { f.tearDown() }
         let plane = f.outputs.makeControlPlane()
         let session = f.outputs.session(workspace: f.homeID)
         session.setSlides(LyricsParser.parseDocument("Verse\nAudio failure test").slides)
+        f.store.editDestinationProfile(f.houseID) {
+            $0.background.bookmark = "visual-must-survive"
+            $0.background.visible = true
+        }
         XCTAssertTrue(plane.execute(.show(workspaceID: f.homeID)).isExecuted)
 
         let audioURL = FileManager.default.temporaryDirectory.appendingPathComponent("cp-clear-audio-fail-\(UUID()).mov")
@@ -882,19 +886,26 @@ final class WorkspaceControlPlaneTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: audioURL) }
         XCTAssertTrue(session.setBackgroundAudio(url: audioURL, autoplay: false))
 
+        let clockBefore = session.outputActionClock.current
         f.store.backgroundPreferences.prepare(document: f.store.document, access: .recoveryPreview)
         XCTAssertFalse(
             f.outputs.clearAllLayers(for: session),
             "clearAllLayers must propagate false when clearBackgroundAudio fails."
         )
         XCTAssertEqual(session.backgroundAudioURL, audioURL)
+        XCTAssertEqual(f.outputs.profile(for: f.houseID)?.background.bookmark, "visual-must-survive")
+        XCTAssertTrue(session.areSlidesVisible)
+        XCTAssertEqual(session.outputActionClock.current, clockBefore)
 
         let planeResult = plane.execute(.clearAllLayers(workspaceID: f.homeID))
         if case .rejected(.operationFailed) = planeResult {
-            // Expected operationFailed when audio clearing fails after appearance clear succeeds.
+            // Expected operationFailed when audio persistence is non-editable.
         } else {
             XCTFail("Expected .rejected(.operationFailed), got \(planeResult)")
         }
+        XCTAssertEqual(f.outputs.profile(for: f.houseID)?.background.bookmark, "visual-must-survive")
+        XCTAssertTrue(session.areSlidesVisible)
+        XCTAssertEqual(session.outputActionClock.current, clockBefore)
 
         // 2. Full recovery mode rejects clearAllLayers at both coordinator and controlPlane levels.
         let recoverySuite = "WorkspaceControlPlaneClearAllRecovery.\(UUID())"
@@ -946,6 +957,100 @@ final class WorkspaceControlPlaneTests: XCTestCase {
         XCTAssertTrue(moved.isExecuted)
         XCTAssertEqual(f.outputs.destination(f.ndiID)?.workspaceID, f.unopenedID)
         XCTAssertNil(f.outputs.outputIssue(workspace: f.homeID))
+    }
+
+    func testRejectedShowAndLoadPreserveQueuedArrowMoveAndActionClock() async throws {
+        let f = try Fixture(); defer { f.tearDown() }
+        let plane = f.outputs.makeControlPlane()
+        let session = f.outputs.session(workspace: f.homeID)
+        let slides = LyricsParser.parseDocument("Verse 1\nFirst\n\nVerse 2\nSecond").slides
+        session.setSlides(slides)
+        XCTAssertEqual(session.currentSlideID, slides[0].id)
+
+        // 1. Rejected .show (no available monitor and disabled network) must not bump
+        // outputActionClock or cancel an in-flight queued arrow step.
+        f.store.edit { doc in
+            if let index = doc.destinations.firstIndex(where: { $0.id == f.ndiID }) {
+                doc.destinations[index].enabled = false
+            }
+        }
+        f.monitors = []
+        f.displays.refresh()
+
+        let clockBeforeShow = session.outputActionClock.current
+        session.moveSelection(1)
+        let showResult = plane.execute(.show(workspaceID: f.homeID))
+        if case .rejected(.operationFailed) = showResult {
+            // Expected when no destination can open.
+        } else {
+            XCTFail("Expected .rejected(.operationFailed), got \(showResult)")
+        }
+        XCTAssertEqual(session.outputActionClock.current, clockBeforeShow)
+        await drainMainQueue()
+        XCTAssertEqual(session.currentSlideID, slides[1].id, "Rejected Show must not cancel an in-flight arrow move.")
+
+        // 2. Rejected .loadPreviewToCurrent (unreadable PDF fails setCurrentDocument)
+        // must not bump outputActionClock or cancel an in-flight queued arrow step.
+        let invalidPDF = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cp-invalid-pdf-\(UUID().uuidString).pdf")
+        try Data("not-a-valid-pdf".utf8).write(to: invalidPDF)
+        defer { try? FileManager.default.removeItem(at: invalidPDF) }
+
+        let flow = try XCTUnwrap(f.outputs.existingProgram(workspace: f.homeID)?.flow)
+        let pdfSlide = Slide(index: 0, content: .pdf(url: invalidPDF, pageIndex: 0), label: "Page 1")
+        flow.setPreviewSlides([pdfSlide])
+
+        let clockBeforeLoad = session.outputActionClock.current
+        session.moveSelection(-1)
+        let loadResult = plane.execute(.loadPreviewToCurrent(workspaceID: f.homeID))
+        if case .rejected(.operationFailed) = loadResult {
+            // Expected when PDF bytes cannot be accepted into Current.
+        } else {
+            XCTFail("Expected .rejected(.operationFailed), got \(loadResult)")
+        }
+        XCTAssertEqual(session.outputActionClock.current, clockBeforeLoad)
+        await drainMainQueue()
+        XCTAssertEqual(session.currentSlideID, slides[0].id, "Rejected Load must not cancel an in-flight arrow move.")
+    }
+
+    func testShowBackgroundVisualRejectsBeforeOpeningOutputsWhenProfileEditCannotSave() throws {
+        let suite = "WorkspaceControlPlaneBgAtomic.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(Data("corrupted".utf8), forKey: OutputProfileStore.key)
+        let monitor = ProjectionMonitor(
+            id: 21,
+            identity: UUID().uuidString,
+            name: "House",
+            frame: CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        )
+        let displays = ProjectionDisplayManager(displays: { [monitor] })
+        let store = OutputProfileStore(defaults: defaults, monitor: monitor.target)
+        XCTAssertFalse(store.isEditable)
+        let outputs = OutputCoordinator(
+            profiles: store,
+            displays: displays,
+            retainsPreparedSessions: true,
+            network: ControlPlaneNetworkStub(),
+            driverFactory: { FakeOutputDriver() }
+        )
+        defer { outputs.stopAllOutputs(); store.flush() }
+
+        let fallbackURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cp-bg-atomic-\(UUID().uuidString).jpg")
+        try Data([0xFF]).write(to: fallbackURL)
+        defer { try? FileManager.default.removeItem(at: fallbackURL) }
+
+        let session = outputs.session(workspace: OutputWorkspaceRecord.primaryID)
+        XCTAssertTrue(session.setBackgroundVisual(fallbackURL))
+        let outcome = outputs.showBackgroundVisualWithOutputs(for: session)
+        if case .appearanceEditRejected = outcome {
+            // Expected when store is not editable.
+        } else {
+            XCTFail("Expected .appearanceEditRejected, got \(outcome)")
+        }
+        XCTAssertFalse(outputs.isRunning, "Rejected background visual show must not leave native outputs open.")
+        XCTAssertEqual(outputs.programPhase(workspace: OutputWorkspaceRecord.primaryID), .stopped)
     }
 
     private func drainMainQueue() async {

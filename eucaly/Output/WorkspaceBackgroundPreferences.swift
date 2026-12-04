@@ -88,6 +88,10 @@ final class WorkspaceBackgroundPreferences {
         }
     }
 
+    func canEdit(workspace: UUID) -> Bool {
+        access == .editable && workspaceIDs.contains(workspace)
+    }
+
     func settings(for workspace: UUID) -> WorkspaceBackgroundSettings {
         if let settings = records[workspace] { return settings }
         // A retained action may outlive deletion. Its object remains harmless:

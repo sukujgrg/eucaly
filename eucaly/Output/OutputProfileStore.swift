@@ -100,28 +100,51 @@ final class OutputProfileStore: ObservableObject {
     func editDestinationProfile(_ destinationID: UUID, _ change: (inout OutputProfile) -> Void) -> String? {
         editDestinationProfiles([destinationID]) { profile, _ in change(&profile) }
     }
+    /// Validates a profile edit across destinations without mutating or notifying observers.
+    func validateDestinationProfilesEdit(
+        _ destinationIDs: [UUID],
+        _ change: (inout OutputProfile, OutputDestinationConfiguration) -> Void
+    ) -> String? {
+        preparedDestinationProfilesDocument(destinationIDs, change).problem
+    }
+
     /// Workspace commands edit each distinct assigned Profile once. No observer
     /// can see half of a multi-output change.
     @discardableResult
     func editDestinationProfiles(_ destinationIDs: [UUID],
                                  _ change: (inout OutputProfile, OutputDestinationConfiguration) -> Void) -> String? {
-        if let recoveryNotice { return recoveryNotice }
+        let prepared = preparedDestinationProfilesDocument(destinationIDs, change)
+        if let problem = prepared.problem { return problem }
+        guard let next = prepared.document else { return nil }
+        if next != document {
+            guard edit({ $0 = next }) else {
+                return recoveryNotice ?? "The appearance change contains invalid settings and could not be saved."
+            }
+        }
+        return nil
+    }
+
+    private func preparedDestinationProfilesDocument(
+        _ destinationIDs: [UUID],
+        _ change: (inout OutputProfile, OutputDestinationConfiguration) -> Void
+    ) -> (document: OutputProfileDocument?, problem: String?) {
+        if let recoveryNotice { return (nil, recoveryNotice) }
         let ids = Set(destinationIDs)
         guard ids.isSubset(of: Set(document.destinations.map(\.id))) else {
-            return "An output no longer exists. Choose its appearance again."
+            return (nil, "An output no longer exists. Choose its appearance again.")
         }
         var next = document
         var editedProfileIDs = Set<UUID>()
         for destination in document.destinations where ids.contains(destination.id) {
             guard let profileIndex = next.profiles.firstIndex(where: { $0.id == destination.profileID }) else {
-                return "An output appearance no longer exists. Choose another appearance in Manage Profiles."
+                return (nil, "An output appearance no longer exists. Choose another appearance in Manage Profiles.")
             }
             guard !editedProfileIDs.contains(destination.profileID) else { continue }
             let original = next.profiles[profileIndex]
             var profile = original
             change(&profile, destination)
             guard profile.id == original.id else {
-                return "An appearance edit cannot change its saved identity."
+                return (nil, "An appearance edit cannot change its saved identity.")
             }
             profile.customizedForDestinationID = nil
             profile.restoreBuiltInNameIfNeeded()
@@ -130,9 +153,10 @@ final class OutputProfileStore: ObservableObject {
             editedProfileIDs.insert(destination.profileID)
         }
         next.restoreBuiltInProfileNames()
-        guard next.isValid else { return "The appearance change contains invalid settings and could not be saved." }
-        if next != document { edit { $0 = next } }
-        return nil
+        guard next.isValid else {
+            return (nil, "The appearance change contains invalid settings and could not be saved.")
+        }
+        return (next, nil)
     }
 
     init(defaults: UserDefaults? = nil, monitor: ProjectionMonitorTarget? = nil,
@@ -278,6 +302,28 @@ final class OutputProfileStore: ObservableObject {
         let id = UUID(); observers[id] = action; return id
     }
     func removeObserver(_ id: UUID) { observers.removeValue(forKey: id) }
+    /// Checks whether a document edit would be accepted without mutating or firing observers.
+    func validateEdit(
+        seedProfileTargetsForNewDestinations seedNewTargets: Bool = true,
+        _ action: (inout OutputProfileDocument) -> Void
+    ) -> Bool {
+        preparedEditedDocument(seedProfileTargetsForNewDestinations: seedNewTargets, action) != nil
+    }
+
+    private func preparedEditedDocument(
+        seedProfileTargetsForNewDestinations seedNewTargets: Bool,
+        _ action: (inout OutputProfileDocument) -> Void
+    ) -> OutputProfileDocument? {
+        guard isEditable else { return nil }
+        var next = document; action(&next)
+        next.restoreBuiltInProfileNames()
+        sanitizeProfileTargets(&next)
+        if seedNewTargets { seedProfileTargetsForNewDestinations(from: document, into: &next) }
+        if !next.destinations.contains(where: { $0.id == next.backgroundAudioDestinationID && $0.isNetworkDestination }) { next.backgroundAudioDestinationID = nil }
+        guard next.isValid else { return nil }
+        return next
+    }
+
     /// - Parameter seedProfileTargetsForNewDestinations: Add Output seeds a missing
     ///   Profile Target. Undo Remove must pass `false` so restoring a row cannot
     ///   invent a target when the operator left None or chose another output.
@@ -286,13 +332,9 @@ final class OutputProfileStore: ObservableObject {
         seedProfileTargetsForNewDestinations seedNewTargets: Bool = true,
         _ action: (inout OutputProfileDocument) -> Void
     ) -> Bool {
-        guard isEditable else { return false }
-        var next = document; action(&next)
-        next.restoreBuiltInProfileNames()
-        sanitizeProfileTargets(&next)
-        if seedNewTargets { seedProfileTargetsForNewDestinations(from: document, into: &next) }
-        if !next.destinations.contains(where: { $0.id == next.backgroundAudioDestinationID && $0.isNetworkDestination }) { next.backgroundAudioDestinationID = nil }
-        guard next.isValid else { return false }
+        guard let next = preparedEditedDocument(seedProfileTargetsForNewDestinations: seedNewTargets, action) else {
+            return false
+        }
         guard next != document else { return true }
         bumpQuickControlsGenerations(from: document, to: next)
         let outputChanged = next.destinations != document.destinations || next.profiles != document.profiles
