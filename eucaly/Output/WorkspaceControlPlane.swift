@@ -652,8 +652,6 @@ final class WorkspaceControlPlane {
             let controls = controlsPreviewState?(workspaceID)
             let isEditorPreview = isEditorPreviewSource(flow: flow, controls: controls)
             let session = outputs.session(workspace: workspaceID)
-            session.cancelPendingProjection()
-            _ = session.outputActionClock.next()
             let lyricsURL = isEditorPreview
                 ? (controls?.editorSourceURL ?? flow.previewEditableLyricsURL())
                 : flow.previewEditableLyricsURL()
@@ -665,6 +663,8 @@ final class WorkspaceControlPlane {
             ) else {
                 return .rejected(.operationFailed("Couldn’t load Preview into Current. One or more files are unavailable."))
             }
+            session.cancelPendingProjection()
+            _ = session.outputActionClock.next()
             if let controls {
                 session.setCurrentResourceScope(controls.securityScopedRootURL)
             }
@@ -720,13 +720,14 @@ final class WorkspaceControlPlane {
         case .toggleBackgroundVisual(let workspaceID):
             guard let session = outputs.preparedSession(workspace: workspaceID) else { return .rejected(.emptyCurrent) }
             if !session.isPresenting && !outputs.hasOpenAudienceOutput(workspace: workspaceID) {
-                guard outputs.openBackgroundOutputs(for: session) else {
-                    return .rejected(.operationFailed(outputs.outputIssue(workspace: workspaceID) ?? "Background visuals need an available native output."))
+                switch outputs.showBackgroundVisualWithOutputs(for: session) {
+                case .shown:
+                    return .executed(snapshot())
+                case .operationFailed(let reason):
+                    return .rejected(.operationFailed(reason))
+                case .appearanceEditRejected(let reason):
+                    return .rejected(.appearanceEditRejected(reason))
                 }
-                guard outputs.setAudienceBackgroundVisibility(true, for: session) else {
-                    return .rejected(.appearanceEditRejected(outputs.outputIssue(workspace: workspaceID) ?? "Appearance edit could not be saved."))
-                }
-                return .executed(snapshot())
             }
             let state = outputs.backgroundVisualState(workspace: workspaceID)
             guard outputs.setAudienceBackgroundVisibility(!state.isVisible, for: session) else {
@@ -737,8 +738,13 @@ final class WorkspaceControlPlane {
         case .setBackgroundVisualVisible(let workspaceID, let visible):
             guard let session = outputs.preparedSession(workspace: workspaceID) else { return .rejected(.emptyCurrent) }
             if visible && !session.isPresenting && !outputs.hasOpenAudienceOutput(workspace: workspaceID) {
-                guard outputs.openBackgroundOutputs(for: session) else {
-                    return .rejected(.operationFailed(outputs.outputIssue(workspace: workspaceID) ?? "Background visuals need an available native output."))
+                switch outputs.showBackgroundVisualWithOutputs(for: session) {
+                case .shown:
+                    return .executed(snapshot())
+                case .operationFailed(let reason):
+                    return .rejected(.operationFailed(reason))
+                case .appearanceEditRejected(let reason):
+                    return .rejected(.appearanceEditRejected(reason))
                 }
             }
             guard outputs.setAudienceBackgroundVisibility(visible, for: session) else {

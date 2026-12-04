@@ -122,6 +122,12 @@ final class OutputWorkspaceProgram {
         snapshot.visible = false
     }
 
+    func restorePhaseAfterFailedBackgroundOpen(_ priorPhase: WorkspaceProgramPhase, visible: Bool) {
+        guard !isStarted else { return }
+        phase = priorPhase
+        snapshot.visible = visible
+    }
+
     func stop() {
         ownership.revoke()
         phase = .stopped

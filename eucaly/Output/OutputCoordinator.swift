@@ -781,15 +781,20 @@ final class OutputCoordinator: ObservableObject {
            let problem = windowCaptureStartProblem {
             setIssue(problem, workspace: workspaceID ?? session.outputSourceID, reason: .capture); return false
         }
+        guard profiles.validateEdit({ doc in
+            if let index = doc.destinations.firstIndex(where: { $0.id == id }) {
+                doc.destinations[index].workspaceID = session.outputSourceID
+            }
+        }) else { return false }
         if let previous = row.workspaceID { cancelRequests(program(previous)) }
         let state = program(session.outputSourceID); cancelRequests(state)
         if transferringProgram {
             let show = state.isStarted ? state.snapshot.visible : true
             accept(session, into: state, visible: show, activate: true)
         }
-        profiles.edit { doc in
+        guard profiles.edit({ doc in
             if let index = doc.destinations.firstIndex(where: { $0.id == id }) { doc.destinations[index].workspaceID = session.outputSourceID }
-        }
+        }) else { return false }
         setIssue(nil, workspace: session.outputSourceID)
         if let workspaceID, case .transfer? = workspaceIssues[workspaceID]?.reason { setIssue(nil, workspace: workspaceID) }
         changed()
@@ -844,7 +849,8 @@ final class OutputCoordinator: ObservableObject {
         if let problem = presentationProblem(for: session.currentSlide, rows: rows) {
             setIssue(problem, workspace: state.id, reason: .contentAdmission); return false
         }
-        cancelRequests(state)
+        let previouslyOpenNative = Set(openNativeOutputs.keys)
+        let previouslyActiveNetwork = network.activeIDs
         // A Current activation updates the surviving consumers. Only explicit
         // Show/Start/Retry may reopen a closed window or restart a failed sender.
         guard activation == .show ? openDestinations(rows) : !rows.isEmpty else {
@@ -852,8 +858,17 @@ final class OutputCoordinator: ObservableObject {
         }
         if let slide = session.currentSlide, !OutputContentClassifier.supportsNetworkOutput(slide),
            !rows.contains(where: { openNativeOutputs[$0.id] != nil }) {
+            if activation == .show {
+                for id in Set(openNativeOutputs.keys).subtracting(previouslyOpenNative) {
+                    closeDestination(id)
+                }
+                for id in network.activeIDs.subtracting(previouslyActiveNetwork) {
+                    network.stop(id)
+                }
+            }
             setIssue("This content needs an available native output.", workspace: state.id, reason: .contentAdmission); return false
         }
+        cancelRequests(state)
         accept(session, into: state, visible: show, activate: true)
         setIssue(nil, workspace: state.id); changed(workspace: state.id)
         return true
@@ -1012,6 +1027,41 @@ final class OutputCoordinator: ObservableObject {
         standby.markExplicitOpen(id)
         setIssue(nil, workspace: row.workspaceID); changed(workspace: row.workspaceID)
     }
+    enum BackgroundVisualShowOutcome: Equatable {
+        case shown
+        case operationFailed(String)
+        case appearanceEditRejected(String)
+    }
+
+    func showBackgroundVisualWithOutputs(for session: PresentationSession) -> BackgroundVisualShowOutcome {
+        guard let id = backgroundWorkspace(for: session) else {
+            return .operationFailed("Background visuals need an available native output.")
+        }
+        let enabledIDs = destinations(workspace: id).filter(\.enabled).map(\.id)
+        if let problem = profiles.validateDestinationProfilesEdit(enabledIDs, { profile, _ in
+            profile.background.visible = true
+        }) {
+            reportAppearanceEditIssue(problem, workspace: id)
+            return .appearanceEditRejected(problem)
+        }
+        let state = program(id)
+        let previouslyOpenNative = Set(openNativeOutputs.keys)
+        let priorPhase = state.phase
+        let priorVisible = state.snapshot.visible
+        guard openBackgroundOutputs(for: session) else {
+            return .operationFailed(outputIssue(workspace: id) ?? "Background visuals need an available native output.")
+        }
+        guard setAudienceBackgroundVisibility(true, for: session) else {
+            for openedID in Set(openNativeOutputs.keys).subtracting(previouslyOpenNative) {
+                closeDestination(openedID)
+            }
+            state.restorePhaseAfterFailedBackgroundOpen(priorPhase, visible: priorVisible)
+            changed(workspace: id)
+            return .appearanceEditRejected(outputIssue(workspace: id) ?? "Appearance edit could not be saved.")
+        }
+        return .shown
+    }
+
     func openBackgroundOutputs(for session: PresentationSession? = nil) -> Bool {
         if let session, !profiles.document.workspaces.contains(where: { $0.id == session.outputSourceID }) { return false }
         guard let session = session ?? commandSession else { return false }
@@ -1165,10 +1215,25 @@ final class OutputCoordinator: ObservableObject {
     @discardableResult
     func clearAllLayers(for session: PresentationSession? = nil) -> Bool {
         guard let session = session ?? commandSession,
-              clearBackgrounds(for: session) else { return false }
+              let id = backgroundWorkspace(for: session) else { return false }
+        let enabledIDs = destinations(workspace: id).filter(\.enabled).map(\.id)
+        if let problem = profiles.validateDestinationProfilesEdit(enabledIDs, { profile, _ in
+            profile.clearBackground()
+        }) {
+            reportAppearanceEditIssue(problem, workspace: id)
+            return false
+        }
+        guard profiles.backgroundPreferences.canEdit(workspace: id) else {
+            reportBackgroundAudioEditIssue(
+                profiles.recoveryNotice ?? "The workspace audio settings could not be saved.",
+                workspace: id
+            )
+            return false
+        }
+        guard clearBackgrounds(for: session) else { return false }
+        guard session.clearBackgroundAudio() else { return false }
         hide(for: session)
-        let clearedAudio = session.clearBackgroundAudio()
-        return clearedAudio
+        return true
     }
     @discardableResult
     func clearBackgrounds(for session: PresentationSession? = nil) -> Bool {
