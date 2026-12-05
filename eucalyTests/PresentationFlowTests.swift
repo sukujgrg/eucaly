@@ -265,6 +265,22 @@ final class PresentationFlowTests: XCTestCase {
         XCTAssertEqual(result.current, result.expected)
     }
 
+    func testReplacingPreviewLeavesCurrentUntouched() async {
+        let result = await MainActor.run { () -> (currentCount: Int, currentLabel: String?, previewCount: Int) in
+            let session = PresentationSession()
+            let flow = session.outputCoordinator.program(session.outputSourceID).flow
+            let current = makeTestSlides(count: 1)
+            flow.setCurrentSlides(current, in: session)
+            flow.setPreviewSlides(makeTestSlides(count: 3))
+            flow.setPreviewSlides(makeTestSlides(count: 2))
+            return (session.slides.count, session.slides.first?.label, flow.previewSlideCount)
+        }
+
+        XCTAssertEqual(result.currentCount, 1)
+        XCTAssertEqual(result.currentLabel, "Slide 1")
+        XCTAssertEqual(result.previewCount, 2)
+    }
+
     @MainActor
     func testSessionGridNavigationUsesCurrentThumbnailColumnCount() async {
         let session = PresentationSession()
