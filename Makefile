@@ -57,6 +57,7 @@ test: test-release test-network-architecture
 
 test-codex-agents:
 	python3 scripts/test-codex-agents.py
+	python3 scripts/check-agent-contracts.py
 
 test-network-architecture:
 	python3 scripts/test-network-architecture.py

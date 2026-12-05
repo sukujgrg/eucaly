@@ -224,6 +224,19 @@ final class WorkspaceMigrationTests: XCTestCase {
         XCTAssertEqual(migrated.destinations.first?.ndi?.keyColour, exclusive.background.colour)
     }
 
+    func testRuntimeProgramPhaseIsAbsentFromSavedDocuments() throws {
+        XCTAssertFalse(WorkspaceProgramPhase.stopped is any Encodable)
+        XCTAssertFalse(WorkspaceProgramPhase.presenting(.live) is any Encodable)
+        let suite = "RuntimePhase.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = OutputProfileStore(defaults: defaults)
+        let saved = String(decoding: try JSONEncoder().encode(store.document), as: UTF8.self)
+        XCTAssertFalse(saved.contains("backgroundOnly"))
+        XCTAssertFalse(saved.contains("\"standby\""))
+        XCTAssertTrue(saved.contains("\"version\""))
+    }
+
     private func legacy(_ document: OutputProfileDocument) throws -> Data {
         var root = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(document)) as? [String: Any])
         root.removeValue(forKey: "profileTargets")

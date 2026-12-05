@@ -94,20 +94,8 @@ Maintainers can sign, notarize, and publish with `make release`; see the
 
 ## Search
 
-Search behavior and implementation details are documented in:
-
-- `SEARCH.md`
+Library search behavior lives in the search controllers and their tests.
 
 ## Developer Notes
 
-The project-specific engineering and flow rules are documented in:
-
-- `AGENTS.md`
-
-This is the authoritative guide for:
-
-- Preview -> Current contract
-- projection layer rules
-- window capture behavior
-- keyboard shortcut expectations
-- state-management and refactor standards
+`AGENTS.md` is the short project guide: sidebar selection stays on Preview, and a disconnected monitor is not replaced automatically. Behavior beyond that is in the code and tests.
