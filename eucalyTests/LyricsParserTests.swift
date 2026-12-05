@@ -468,6 +468,23 @@ final class LyricsParserTests: XCTestCase {
         XCTAssertEqual(document.slides.first?.lines.first?.text, "First lyric")
     }
 
+    func testLyricsWithoutCopyrightDoNotInventCCLINumbers() {
+        let document = LyricsParser.parseDocument("Verse 1\nAmazing grace\n\nChorus\nPraise God", fileName: "Grace.txt")
+        XCTAssertNil(document.metadata["ccli-songnumber"])
+        XCTAssertNil(document.metadata["ccli-licensenumber"])
+        XCTAssertNil(document.metadata["authors"])
+        XCTAssertNil(document.metadata["copyright"])
+        XCTAssertEqual(document.slides.map(\.lines.first?.text), ["Amazing grace", "Praise God"])
+    }
+
+    func testChorusRepeatMarkerStaysLyricText() {
+        let document = LyricsParser.parseDocument("Chorus x2\nSing it again", fileName: "Repeat.txt")
+        XCTAssertFalse(LyricsSectionCatalog.isHeading("Chorus x2"))
+        XCTAssertEqual(document.slides.count, 1)
+        XCTAssertEqual(document.slides[0].lines.map(\.text), ["Chorus x2\nSing it again"])
+        XCTAssertNotEqual(document.slides[0].label, "Chorus")
+    }
+
     func testCopyrightClaimAtTheEndOfAConfirmedFooterIsNotProjected() {
         for suffix in ["", "\n", "\n\n"] {
             let document = LyricsParser.parseDocument("Verse\nKeep this lyric\nCCLI Song #123\n© 2026 Publisher\n(Admin. by Publisher)" + suffix)

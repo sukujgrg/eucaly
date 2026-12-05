@@ -15,6 +15,19 @@ def fail(errors):
     raise SystemExit("FAIL: agent contracts\n" + "\n".join(errors))
 
 
+def brace_body(source, open_index):
+    depth = 0
+    for index in range(open_index, len(source)):
+        char = source[index]
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return source[open_index:index + 1]
+    return None
+
+
 def swift_body(source, signature):
     match = re.search(rf"\bfunc {re.escape(signature)}", source)
     if not match:
@@ -22,16 +35,141 @@ def swift_body(source, signature):
     start = source.find("{", match.end())
     if start < 0:
         return None
-    depth = 0
-    for index in range(start, len(source)):
-        char = source[index]
-        if char == "{":
-            depth += 1
-        elif char == "}":
-            depth -= 1
-            if depth == 0:
-                return source[start:index + 1]
-    return None
+    return brace_body(source, start)
+
+
+def swift_functions(source):
+    found = []
+    for match in re.finditer(r"\bfunc\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^;{]*>)?\s*\(", source):
+        start = source.find("{", match.end())
+        if start < 0:
+            continue
+        body = brace_body(source, start)
+        if body is not None:
+            found.append((match.group(1), body))
+    return found
+
+
+# Copying Preview into Current is allowed only on the explicit load command.
+# A Bool or helper in any other file still matches these symbols.
+PROMOTION_SITES = {
+    "loadPreviewToCurrent": {
+        "eucaly/ContentView.swift": {"handleLoadPreviewToCurrent", "canLoadPreviewToCurrent"},
+        "eucaly/Output/WorkspaceControlPlane.swift": None,
+    },
+    "setCurrentDocument(": {
+        "eucaly/PresentationFlowController.swift": None,
+        "eucaly/Output/WorkspaceControlPlane.swift": None,
+    },
+    "setCurrentSlides(": {
+        "eucaly/PresentationFlowController.swift": None,
+    },
+    ".setSlides(": {
+        "eucaly/PresentationWindowController.swift": None,
+    },
+    "presentLocal(": {
+        "eucaly/PresentationWindowController.swift": None,
+        "eucaly/Output/WorkspaceControlPlane.swift": None,
+        "eucaly/Output/OutputCoordinator.swift": None,
+    },
+}
+
+
+def declaration_spans(source):
+    spans = []
+    patterns = (
+        r"\bfunc\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^;{]*>)?\s*\(",
+        r"\bvar\s+([A-Za-z_][A-Za-z0-9_]*)\s*:[^{=\n]*\{",
+    )
+    for pattern in patterns:
+        for match in re.finditer(pattern, source):
+            start = source.find("{", match.end() - 1)
+            if start < 0:
+                continue
+            body = brace_body(source, start)
+            if body is None:
+                continue
+            spans.append((match.group(1), start, start + len(body)))
+    return spans
+
+
+def promotion_site_errors(app_sources):
+    errors = []
+    files = {path.relative_to(ROOT).as_posix(): path.read_text() for path in app_sources}
+    for symbol, allowed in PROMOTION_SITES.items():
+        for relative, source in files.items():
+            start = 0
+            while True:
+                index = source.find(symbol, start)
+                if index < 0:
+                    break
+                start = index + len(symbol)
+                permit = allowed.get(relative)
+                if permit is None and relative in allowed:
+                    continue
+                if permit is None:
+                    errors.append(f"{relative}: {symbol} is outside the explicit load path")
+                    continue
+                spans = declaration_spans(source)
+                if not any(name in permit and begin <= index < end for name, begin, end in spans):
+                    errors.append(f"{relative}: {symbol} is outside the explicit load path")
+    return errors
+
+
+def without_debug(source):
+    kept = []
+    debug = 0
+    for line in source.splitlines():
+        stripped = line.strip()
+        if debug == 0 and stripped.startswith("#if DEBUG"):
+            debug = 1
+            continue
+        if debug:
+            if stripped.startswith("#if"):
+                debug += 1
+            elif stripped.startswith("#endif"):
+                debug -= 1
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def incoming_receiver_errors():
+    errors = []
+    roots = (ROOT / "eucaly", ROOT / "eucalyNetworkHelper")
+    markers = ("recv_create", "NDIlib_recv_instance", "receive_create", "omt_receive_t")
+    for folder in roots:
+        for path in folder.rglob("*"):
+            if path.suffix not in {".swift", ".c", ".h"}:
+                continue
+            released = without_debug(path.read_text(errors="replace"))
+            if any(marker in released for marker in markers):
+                errors.append(f"{path.relative_to(ROOT)}: release code must not receive NDI or OMT")
+    return errors
+
+
+def program_phase_writer_errors(app_sources):
+    assignment = re.compile(r"phase\s*=\s*\.(?:standby|backgroundOnly|presenting)\b")
+    errors = []
+    for path in app_sources:
+        relative = path.relative_to(ROOT).as_posix()
+        if relative == "eucaly/Output/OutputWorkspace.swift":
+            continue
+        if assignment.search(path.read_text()):
+            errors.append(f"{relative}: program phase has one writer, OutputWorkspace")
+    return errors
+
+
+def display_retarget_errors(source, path):
+    errors = []
+    for name, body in swift_functions(source):
+        if "displays.first" in body and name != "resolve":
+            errors.append(f"{path}: {name} selects a monitor outside resolve()")
+        if "displays.filter" in body and name not in {"problem", "canRename"}:
+            errors.append(f"{path}: {name} filters monitors outside the identity check")
+        if re.search(r"identity\s*!=", body):
+            errors.append(f"{path}: {name} matches a monitor by rejecting an identity")
+    return errors
 
 
 def main():
@@ -68,18 +206,14 @@ def main():
     if "static let creationLimit = 4" not in workspace:
         errors.append("workspace creation limit stays 4")
 
-    content = (ROOT / "eucaly/ContentView.swift").read_text()
-    for name in ("loadSelectedFiles(", "loadWindowPreview(for ", "applyPreviewDocumentLoad("):
-        body = swift_body(content, name)
-        if body is None:
-            errors.append(f"ContentView.{name} missing")
-            continue
-        if re.search(r"loadPreviewToCurrent|setCurrentSlides|setCurrentDocument|\.show\(|LiveTake|takePreviewLive", body):
-            errors.append(f"ContentView.{name} updates Preview only")
-    for path in app_sources:
-        code = path.read_text()
-        if re.search(r"\b(?:fallbackMonitor|takePreviewLive|OneClickLiveTake)\b", code):
-            errors.append(f"{path.relative_to(ROOT)}: selection must not take Current live or retarget a monitor")
+    errors.extend(promotion_site_errors(app_sources))
+    errors.extend(incoming_receiver_errors())
+    errors.extend(program_phase_writer_errors(app_sources))
+    display_source = (ROOT / "eucaly/ProjectionDisplayManager.swift").read_text()
+    errors.extend(display_retarget_errors(
+        display_source,
+        "eucaly/ProjectionDisplayManager.swift",
+    ))
 
     flow_tests = (ROOT / "eucalyTests/PresentationFlowTests.swift").read_text()
     if "func testReplacingPreviewLeavesCurrentUntouched(" not in flow_tests:
