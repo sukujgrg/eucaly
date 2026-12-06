@@ -254,6 +254,12 @@ final class WorkspaceChromeTests: XCTestCase {
         XCTAssertTrue(split.sidebarController.view === scroll)
         XCTAssertFalse(button.isDescendant(of: scroll), "The pinned accessory must not replace the top of the scroll surface")
         XCTAssertTrue(split.sidebarItem.topAlignedAccessoryViewControllers.contains { $0 === split.workspacesAccessory })
+        XCTAssertTrue(split.detailItem.allowsFullHeightLayout,
+                      "Detail background must extend behind the unified titlebar without a separate header band")
+        XCTAssertEqual(split.detailItem.titlebarSeparatorStyle, .none)
+        XCTAssertTrue(window.titlebarAppearsTransparent,
+                      "Unified titlebar must not paint a separate colored band over the detail canvas")
+        XCTAssertEqual(window.titlebarSeparatorStyle, .none)
 
         var buttonWidths: [CGFloat] = []
         for width in [CGFloat(300), CGFloat(460)] {

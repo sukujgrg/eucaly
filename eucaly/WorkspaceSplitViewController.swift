@@ -50,6 +50,8 @@ final class WorkspaceSplitViewController: NSSplitViewController {
         // controls and can leave a reserved column after sidebar collapse.
         detailItem = NSSplitViewItem(viewController: detailController)
         detailItem.minimumThickness = 520
+        detailItem.allowsFullHeightLayout = true
+        detailItem.titlebarSeparatorStyle = .none
         super.init(nibName: nil, bundle: nil)
         addSplitViewItem(sidebarItem)
         addSplitViewItem(detailItem)

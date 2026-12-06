@@ -382,6 +382,8 @@ final class OutputWorkspaceWindowController: NSWindowController, NSWindowDelegat
         window.restorationClass = OutputWorkspaceWindowController.self
         window.tabbingMode = .disallowed
         window.toolbarStyle = .unified
+        window.titlebarAppearsTransparent = true
+        window.titlebarSeparatorStyle = .none
         window.contentMinSize = Self.minimumContentSize
         window.center()
         super.init(window: window)
