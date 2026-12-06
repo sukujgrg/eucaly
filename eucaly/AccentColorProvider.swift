@@ -11,12 +11,4 @@ enum AccentColorProvider {
     static var color: Color {
         Color(nsColor: nsColor)
     }
-
-    static var onAccentNSColor: NSColor {
-        ChromeThemeProvider.shared.color(.onAccent)
-    }
-
-    static var onAccent: Color {
-        Color(nsColor: onAccentNSColor)
-    }
 }

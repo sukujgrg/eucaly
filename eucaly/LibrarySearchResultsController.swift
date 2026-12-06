@@ -111,20 +111,45 @@ final class LibrarySearchResultsController: NSViewController {
     let scrollView = NSScrollView()
     let coordinator: Coordinator
     private let commandRouter: LibrarySearchCommandRouter
+    private var chromeThemeObserver: NSObjectProtocol?
 
     init(commandRouter: LibrarySearchCommandRouter) {
         self.commandRouter = commandRouter
         coordinator = Coordinator(commandRouter: commandRouter)
         super.init(nibName: nil, bundle: nil)
         configureNativeView()
+        chromeThemeObserver = NotificationCenter.default.addObserver(
+            forName: .chromeThemeDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshAccentColors() }
+        }
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    deinit {
+        if let chromeThemeObserver {
+            NotificationCenter.default.removeObserver(chromeThemeObserver)
+        }
+    }
 
     func update(_ configuration: Configuration) { coordinator.update(from: configuration) }
 
     func retire() {
+        if let chromeThemeObserver {
+            NotificationCenter.default.removeObserver(chromeThemeObserver)
+            self.chromeThemeObserver = nil
+        }
         coordinator.prepareForRemoval(table)
         coordinator.retire()
+    }
+
+    private func refreshAccentColors() {
+        table.enumerateAvailableRowViews { rowView, _ in
+            if let cell = rowView.view(atColumn: 0) as? LibrarySearchItemCellView {
+                cell.updateColors()
+            }
+        }
     }
 
     private func configureNativeView() {
@@ -1070,7 +1095,7 @@ private final class LibrarySearchItemCellView: NSTableCellView {
         _ = onAddToPlaylist?()
     }
 
-    private func updateColors() {
+    func updateColors() {
         if backgroundStyle == .emphasized {
             let selectedColor = NSColor.alternateSelectedControlTextColor
             titleField.textColor = selectedColor

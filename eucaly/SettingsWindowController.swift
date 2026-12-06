@@ -59,14 +59,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 final class NativeSettingsController: NSTabViewController {
     enum Pane: String {
         case general
-        case themes
         case outputs = "projection"
         case profiles
         case workspaces
     }
 
     let general: GeneralSettingsController
-    let themes: ThemesSettingsController
     let outputs: ManageOutputsController
     let profiles: ManageProfilesController
     let workspaces: ManageWorkspacesController
@@ -80,8 +78,11 @@ final class NativeSettingsController: NSTabViewController {
     init(outputs: OutputCoordinator, workspaces: OutputWorkspaceWindows, updates: AppUpdateViewModel,
          defaults: UserDefaults, general: GeneralSettingsController?, themes: ChromeThemeProvider?) {
         self.defaults = defaults
-        self.general = general ?? GeneralSettingsController(updates: updates, defaults: defaults)
-        self.themes = ThemesSettingsController(themes: themes ?? ChromeThemeProvider.shared)
+        self.general = general ?? GeneralSettingsController(
+            updates: updates,
+            defaults: defaults,
+            themes: themes ?? ChromeThemeProvider.shared
+        )
         self.outputs = ManageOutputsController(coordinator: outputs, controlPlane: workspaces.controlPlane)
         self.profiles = ManageProfilesController(coordinator: outputs)
         self.workspaces = ManageWorkspacesController(outputs: outputs, workspaces: workspaces)
@@ -91,7 +92,6 @@ final class NativeSettingsController: NSTabViewController {
         self.outputs.onEditProfile = { [weak self] id in self?.selectProfile(id) }
         for (controller, label, symbol) in [
             (self.general as NSViewController, "General", "gearshape"),
-            (self.themes as NSViewController, "Themes", "circle.lefthalf.filled"),
             (self.outputs, "Outputs", "display"),
             (self.profiles, "Profiles", "paintpalette"),
             (self.workspaces, "Workspaces", "rectangle.stack")
@@ -129,7 +129,6 @@ final class NativeSettingsController: NSTabViewController {
         isPresented = value
         let pane = selectedPane
         general.setPresented(value && pane == .general)
-        themes.setPresented(value && pane == .themes)
         outputs.setPresented(value && pane == .outputs)
         profiles.setPresented(value && pane == .profiles)
         workspaces.setPresented(value && pane == .workspaces)
@@ -139,7 +138,6 @@ final class NativeSettingsController: NSTabViewController {
     }
     override func tabView(_ tabView: NSTabView, willSelect tabViewItem: NSTabViewItem?) {
         general.finishEditing()
-        themes.finishEditing()
         outputs.finishEditing()
         profiles.finishEditing()
         super.tabView(tabView, willSelect: tabViewItem)
@@ -154,20 +152,18 @@ final class NativeSettingsController: NSTabViewController {
     private func index(for pane: Pane) -> Int {
         switch pane {
         case .general: return 0
-        case .themes: return 1
-        case .outputs: return 2
-        case .profiles: return 3
-        case .workspaces: return 4
+        case .outputs: return 1
+        case .profiles: return 2
+        case .workspaces: return 3
         }
     }
 
     private func pane(at index: Int) -> Pane {
         switch index {
         case 0: return .general
-        case 1: return .themes
-        case 2: return .outputs
-        case 3: return .profiles
-        case 4: return .workspaces
+        case 1: return .outputs
+        case 2: return .profiles
+        case 3: return .workspaces
         default: return .general
         }
     }

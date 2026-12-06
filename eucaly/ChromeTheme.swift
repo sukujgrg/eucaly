@@ -2,15 +2,13 @@ import AppKit
 import Combine
 import SwiftUI
 
-/// Jobs chrome colors fill for operator windows (not projection Profiles).
+/// Color roles supplied by operator chrome themes (separate from projection Profiles).
 enum ChromeColorRole: String, CaseIterable, Equatable, Sendable {
     case surface
-    case onSurface
     case accent
-    case onAccent
 }
 
-/// Light or dark table for a theme. Drawn scheme follows system appearance.
+/// Light or dark table for a theme. Drawn scheme follows macOS appearance.
 enum ChromeColorScheme: String, CaseIterable, Equatable, Sendable {
     case light
     case dark
@@ -21,13 +19,13 @@ enum ChromeColorScheme: String, CaseIterable, Equatable, Sendable {
     }
 }
 
-/// How a chrome surface is owned: system material vs opaque token fill.
+/// How a pane surface is drawn: native system material or tinted surface token.
 enum ChromeSurfaceStyle: Equatable, Sendable {
     case systemMaterial
     case tokenSurface
 }
 
-/// Persisted chrome theme identity. Invalid stored values become `.system`.
+/// Persisted chrome theme identity. Invalid stored values fall back to `.system`.
 enum ChromeThemeID: String, CaseIterable, Equatable, Sendable {
     case system
     case eucaly
@@ -63,16 +61,12 @@ enum ChromeThemeID: String, CaseIterable, Equatable, Sendable {
 
 struct ChromeSchemeColors: Equatable {
     var surface: NSColor
-    var onSurface: NSColor
     var accent: NSColor
-    var onAccent: NSColor
 
     func color(_ role: ChromeColorRole) -> NSColor {
         switch role {
         case .surface: return surface
-        case .onSurface: return onSurface
         case .accent: return accent
-        case .onAccent: return onAccent
         }
     }
 }
@@ -103,34 +97,26 @@ struct ChromeTheme: Equatable, Identifiable {
         tokens: ChromeColorTokens(
             light: ChromeSchemeColors(
                 surface: .windowBackgroundColor,
-                onSurface: .labelColor,
-                accent: .controlAccentColor,
-                onAccent: .alternateSelectedControlTextColor
+                accent: .controlAccentColor
             ),
             dark: ChromeSchemeColors(
                 surface: .windowBackgroundColor,
-                onSurface: .labelColor,
-                accent: .controlAccentColor,
-                onAccent: .alternateSelectedControlTextColor
+                accent: .controlAccentColor
             )
         )
     )
 
-    /// Calm green-leaning accent with neutral surfaces for both schemes.
+    /// Calm green-leaning accent with subtle neutral surfaces for both schemes.
     static let eucaly = ChromeTheme(
         id: .eucaly,
         tokens: ChromeColorTokens(
             light: ChromeSchemeColors(
                 surface: NSColor(srgbRed: 0.94, green: 0.96, blue: 0.94, alpha: 1),
-                onSurface: NSColor(srgbRed: 0.12, green: 0.16, blue: 0.13, alpha: 1),
-                accent: NSColor(srgbRed: 0.18, green: 0.52, blue: 0.36, alpha: 1),
-                onAccent: NSColor(srgbRed: 0.98, green: 0.99, blue: 0.98, alpha: 1)
+                accent: NSColor(srgbRed: 0.18, green: 0.52, blue: 0.36, alpha: 1)
             ),
             dark: ChromeSchemeColors(
                 surface: NSColor(srgbRed: 0.11, green: 0.14, blue: 0.12, alpha: 1),
-                onSurface: NSColor(srgbRed: 0.90, green: 0.93, blue: 0.91, alpha: 1),
-                accent: NSColor(srgbRed: 0.38, green: 0.74, blue: 0.54, alpha: 1),
-                onAccent: NSColor(srgbRed: 0.06, green: 0.10, blue: 0.07, alpha: 1)
+                accent: NSColor(srgbRed: 0.38, green: 0.74, blue: 0.54, alpha: 1)
             )
         )
     )
@@ -141,15 +127,11 @@ struct ChromeTheme: Equatable, Identifiable {
         tokens: ChromeColorTokens(
             light: ChromeSchemeColors(
                 surface: NSColor(srgbRed: 0.97, green: 0.94, blue: 0.90, alpha: 1),
-                onSurface: NSColor(srgbRed: 0.22, green: 0.14, blue: 0.10, alpha: 1),
-                accent: NSColor(srgbRed: 0.72, green: 0.42, blue: 0.18, alpha: 1),
-                onAccent: NSColor(srgbRed: 1.00, green: 0.98, blue: 0.95, alpha: 1)
+                accent: NSColor(srgbRed: 0.72, green: 0.42, blue: 0.18, alpha: 1)
             ),
             dark: ChromeSchemeColors(
                 surface: NSColor(srgbRed: 0.14, green: 0.11, blue: 0.09, alpha: 1),
-                onSurface: NSColor(srgbRed: 0.94, green: 0.90, blue: 0.85, alpha: 1),
-                accent: NSColor(srgbRed: 0.90, green: 0.58, blue: 0.28, alpha: 1),
-                onAccent: NSColor(srgbRed: 0.10, green: 0.07, blue: 0.04, alpha: 1)
+                accent: NSColor(srgbRed: 0.90, green: 0.58, blue: 0.28, alpha: 1)
             )
         )
     )
@@ -160,37 +142,41 @@ struct ChromeTheme: Equatable, Identifiable {
         tokens: ChromeColorTokens(
             light: ChromeSchemeColors(
                 surface: NSColor(srgbRed: 0.93, green: 0.95, blue: 0.97, alpha: 1),
-                onSurface: NSColor(srgbRed: 0.12, green: 0.18, blue: 0.24, alpha: 1),
-                accent: NSColor(srgbRed: 0.22, green: 0.45, blue: 0.62, alpha: 1),
-                onAccent: NSColor(srgbRed: 0.97, green: 0.98, blue: 1.00, alpha: 1)
+                accent: NSColor(srgbRed: 0.22, green: 0.45, blue: 0.62, alpha: 1)
             ),
             dark: ChromeSchemeColors(
                 surface: NSColor(srgbRed: 0.10, green: 0.13, blue: 0.17, alpha: 1),
-                onSurface: NSColor(srgbRed: 0.88, green: 0.92, blue: 0.96, alpha: 1),
-                accent: NSColor(srgbRed: 0.45, green: 0.70, blue: 0.88, alpha: 1),
-                onAccent: NSColor(srgbRed: 0.05, green: 0.08, blue: 0.12, alpha: 1)
+                accent: NSColor(srgbRed: 0.45, green: 0.70, blue: 0.88, alpha: 1)
             )
         )
     )
 
-    /// Techy phosphor cyan on near-black / paper-white surfaces.
+    /// Crisp cyan accent on clean neutral surfaces.
     static let phosphor = ChromeTheme(
         id: .phosphor,
         tokens: ChromeColorTokens(
             light: ChromeSchemeColors(
                 surface: NSColor(srgbRed: 0.96, green: 0.97, blue: 0.98, alpha: 1),
-                onSurface: NSColor(srgbRed: 0.08, green: 0.12, blue: 0.16, alpha: 1),
-                accent: NSColor(srgbRed: 0.00, green: 0.62, blue: 0.72, alpha: 1),
-                onAccent: NSColor(srgbRed: 0.94, green: 1.00, blue: 1.00, alpha: 1)
+                accent: NSColor(srgbRed: 0.00, green: 0.62, blue: 0.72, alpha: 1)
             ),
             dark: ChromeSchemeColors(
                 surface: NSColor(srgbRed: 0.05, green: 0.07, blue: 0.09, alpha: 1),
-                onSurface: NSColor(srgbRed: 0.82, green: 0.95, blue: 0.96, alpha: 1),
-                accent: NSColor(srgbRed: 0.10, green: 0.92, blue: 0.88, alpha: 1),
-                onAccent: NSColor(srgbRed: 0.02, green: 0.08, blue: 0.09, alpha: 1)
+                accent: NSColor(srgbRed: 0.10, green: 0.92, blue: 0.88, alpha: 1)
             )
         )
     )
+
+    /// Dynamic AppKit color that automatically adapts when macOS switches Light/Dark.
+    func dynamicColor(_ role: ChromeColorRole) -> NSColor {
+        if id == .system {
+            return tokens.light.color(role)
+        }
+        let light = tokens.light.color(role)
+        let dark = tokens.dark.color(role)
+        return NSColor(name: nil) { appearance in
+            ChromeColorScheme.resolving(from: appearance) == .dark ? dark : light
+        }
+    }
 
     static func theme(id: ChromeThemeID) -> ChromeTheme {
         switch id {
@@ -207,7 +193,7 @@ extension Notification.Name {
     static let chromeThemeDidChange = Notification.Name("chromeThemeDidChange")
 }
 
-/// Resolves operator chrome tokens. One theme id; scheme follows aqua/darkAqua.
+/// Resolves operator chrome tokens. One theme id; Light/Dark follows macOS appearance.
 @MainActor
 final class ChromeThemeProvider: ObservableObject {
     static let defaultsKey = "chromeTheme"
@@ -230,13 +216,9 @@ final class ChromeThemeProvider: ObservableObject {
     }
 
     func select(_ id: ChromeThemeID) {
-        guard id != themeID else {
-            defaults.set(id.rawValue, forKey: Self.defaultsKey)
-            return
-        }
-        themeID = id
         defaults.set(id.rawValue, forKey: Self.defaultsKey)
-        objectWillChange.send()
+        guard id != themeID else { return }
+        themeID = id
         NotificationCenter.default.post(name: .chromeThemeDidChange, object: self)
     }
 
@@ -244,7 +226,6 @@ final class ChromeThemeProvider: ObservableObject {
         let next = ChromeThemeID(persisted: defaults.string(forKey: Self.defaultsKey))
         guard next != themeID else { return }
         themeID = next
-        objectWillChange.send()
         NotificationCenter.default.post(name: .chromeThemeDidChange, object: self)
     }
 
@@ -253,8 +234,13 @@ final class ChromeThemeProvider: ObservableObject {
         scheme: ChromeColorScheme? = nil,
         appearance: NSAppearance? = nil
     ) -> NSColor {
-        let resolvedScheme = scheme ?? .resolving(from: appearance)
-        return theme.tokens.colors(for: resolvedScheme).color(role)
+        if let scheme {
+            return theme.tokens.colors(for: scheme).color(role)
+        }
+        if let appearance {
+            return theme.tokens.colors(for: .resolving(from: appearance)).color(role)
+        }
+        return theme.dynamicColor(role)
     }
 
     func swiftUIColor(

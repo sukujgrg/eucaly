@@ -1,5 +1,4 @@
 import AppKit
-import Combine
 import SwiftUI
 
 /// Zero-size key-view landing inside the detail host. SwiftUI hosting views do
@@ -31,7 +30,6 @@ final class WorkspaceSplitViewController: NSSplitViewController {
     weak var toolbarController: PresentationToolbarController?
     private let detailKeyPortal = WorkspaceDetailKeyPortal()
     private var initialSidebarWidthPending = true
-    private var chromeThemeSubscription: AnyCancellable?
 
     init(configuration: SidebarConfiguration, workspaceMenu: OutputWorkspaceMenuController,
          defaults: UserDefaults, detail: AnyView) {
@@ -46,6 +44,7 @@ final class WorkspaceSplitViewController: NSSplitViewController {
         // Preserve the operator's absolute width on entering fullscreen.
         sidebarItem.preferredThicknessFraction = NSSplitViewItem.unspecifiedDimension
         sidebarItem.holdingPriority = .defaultHigh
+        sidebarItem.addTopAlignedAccessoryViewController(workspacesAccessory)
         // Operator controls occupy an adjacent content pane. Extending and
         // mirroring this hierarchy beneath the sidebar duplicates interactive
         // controls and can leave a reserved column after sidebar collapse.
@@ -54,14 +53,8 @@ final class WorkspaceSplitViewController: NSSplitViewController {
         super.init(nibName: nil, bundle: nil)
         addSplitViewItem(sidebarItem)
         addSplitViewItem(detailItem)
-        // Workspace switcher is the first row of the sidebar column, not a
-        // topAlignedAccessory (that read as a stitched chip over the scroll).
-        sidebarController.attachWorkspaceChrome(workspacesAccessory)
         installDetailKeyPortal()
         repairWorkspaceKeyViewLoop()
-        chromeThemeSubscription = NotificationCenter.default.publisher(for: .chromeThemeDidChange)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.applyChromeTheme() }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -78,12 +71,6 @@ final class WorkspaceSplitViewController: NSSplitViewController {
         super.viewDidAppear()
         toolbarController?.install(in: view.window)
         repairWorkspaceKeyViewLoop()
-        applyChromeTheme()
-    }
-
-    private func applyChromeTheme() {
-        sidebarController.applyChromeSurfaceStyle()
-        workspacesAccessory.applyChromeSurfaceStyle()
     }
 
     func update(configuration: SidebarConfiguration, detail: AnyView) {
@@ -109,7 +96,7 @@ final class WorkspaceSplitViewController: NSSplitViewController {
     }
 
     private func repairWorkspaceKeyViewLoop() {
-        // Workspaces is the first sidebar-column control; splice it into the
+        // Workspaces sits outside the scrolling sidebar; splice it into the
         // explicit Tab chain while autorecalculation remains disabled.
         sidebarController.keyViewPredecessor = workspacesAccessory.controls.button
         sidebarController.keyViewSuccessor = detailKeyPortal
@@ -117,7 +104,6 @@ final class WorkspaceSplitViewController: NSSplitViewController {
     }
 
     func detach() {
-        chromeThemeSubscription = nil
         toolbarController?.retire()
         toolbarController = nil
         sidebarController.detach()

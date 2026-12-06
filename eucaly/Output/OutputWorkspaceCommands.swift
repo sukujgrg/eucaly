@@ -38,26 +38,10 @@ final class OutputWorkspaceMenuController: NSObject, ObservableObject, NSMenuDel
         menu.autoenablesItems = workspaceID == nil
         button.imagePosition = .imageLeading
         button.alignment = .left
-        button.setContentHuggingPriority(.fittingSizeCompression, for: .horizontal)
-        button.setContentCompressionResistancePriority(.fittingSizeCompression, for: .horizontal)
-        installSidebarChromeAppearance()
+        button.setContentHuggingPriority(.required, for: .horizontal)
+        button.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
         rebuild()
         if workspaceID != nil { button.menu = menu }
-    }
-
-    /// Borderless full-width sidebar row — not a bordered toolbar chip.
-    func installSidebarChromeAppearance() {
-        button.isBordered = false
-        button.bezelStyle = .inline
-        button.controlSize = .regular
-        button.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
-        button.contentTintColor = nil
-        (button.cell as? NSPopUpButtonCell)?.arrowPosition = .arrowAtCenter
-    }
-
-    func applyChromeButtonStyle(_ style: ChromeSurfaceStyle) {
-        _ = style
-        installSidebarChromeAppearance()
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -109,19 +93,11 @@ final class OutputWorkspaceMenuController: NSObject, ObservableObject, NSMenuDel
     func updateButtonLabel() {
         guard let workspaceID else { return }
         let name = profiles.workspaceName(workspaceID)
-        // Title only on the pulls-down face. The sidebar chrome row owns the
-        // badge image view so AppKit cannot stack symbol + title in one cell.
         menu.items.first?.title = name
-        menu.items.first?.image = nil
-        button.image = nil
+        menu.items.first?.image = badges.badge(for: workspaceID).menuImage
         button.toolTip = "Current workspace: " + name + " — Switch or open a workspace in a new window"
         button.setControlAccessibility(label: "Workspaces", value: name,
             help: "Switch workspaces, open a workspace in a new window, rename or manage workspaces.")
-    }
-
-    func currentBadgeImage() -> NSImage? {
-        guard let workspaceID else { return nil }
-        return badges.badge(for: workspaceID).menuImage
     }
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         guard let action = action(for: item), let workspaces else { return false }
@@ -170,23 +146,12 @@ final class OutputWorkspaceMenuController: NSObject, ObservableObject, NSMenuDel
     }
 }
 
-/// Sidebar workspace row: badge | title popup | trailing space.
-/// Badge stays in its own image view so it cannot paint over the name.
-private final class WorkspaceChromeHostView: NSView {
-    override var intrinsicContentSize: NSSize {
-        NSSize(width: NSView.noIntrinsicMetric, height: 44)
-    }
-}
-
-/// Workspace switcher row owned by the sidebar column (not a split accessory).
-/// Shares surface, inset, and width with Library instead of overlaying a chip.
+/// Register the pinned menu with the sidebar's native layout and scroll-edge
+/// geometry instead of taking space away from its scrolling surface.
 @MainActor
-final class WorkspaceSidebarAccessoryController: NSViewController {
+final class WorkspaceSidebarAccessoryController: NSSplitViewItemAccessoryViewController {
     let controls: OutputWorkspaceMenuController
-    private let badgeView = NSImageView()
     private var labelSubscription: AnyCancellable?
-    private var chromeThemeSubscription: AnyCancellable?
-    private var appliedSurfaceStyle: ChromeSurfaceStyle?
 
     init(controls: OutputWorkspaceMenuController) {
         self.controls = controls
@@ -194,63 +159,26 @@ final class WorkspaceSidebarAccessoryController: NSViewController {
         labelSubscription = Publishers.Merge(controls.profiles.$document.map { _ in () },
             controls.badges.$assignments.map { _ in () })
             .receive(on: RunLoop.main)
-            .sink { [weak self] in self?.renderChrome() }
-        chromeThemeSubscription = NotificationCenter.default.publisher(for: .chromeThemeDidChange)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.applyChromeSurfaceStyle() }
+            .sink { [weak self] in self?.controls.updateButtonLabel() }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override func loadView() {
-        let host = WorkspaceChromeHostView()
-        view = host
+        view = NSView()
         let button = controls.button
         button.translatesAutoresizingMaskIntoConstraints = false
-        badgeView.translatesAutoresizingMaskIntoConstraints = false
-        badgeView.imageScaling = .scaleProportionallyDown
-        badgeView.setAccessibilityElement(false)
-
-        let row = NSStackView(views: [badgeView, button])
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 8
-        row.translatesAutoresizingMaskIntoConstraints = false
-        host.addSubview(row)
-
-        let inset = SidebarSectionMetrics.outerInset
+        view.addSubview(button)
         NSLayoutConstraint.activate([
-            host.heightAnchor.constraint(equalToConstant: 44),
-            row.leadingAnchor.constraint(equalTo: host.leadingAnchor, constant: inset),
-            row.trailingAnchor.constraint(equalTo: host.trailingAnchor, constant: -inset),
-            row.centerYAnchor.constraint(equalTo: host.centerYAnchor),
-            badgeView.widthAnchor.constraint(equalToConstant: 16),
-            badgeView.heightAnchor.constraint(equalToConstant: 16),
-            button.heightAnchor.constraint(greaterThanOrEqualToConstant: 26)
+            button.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            button.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor),
+            button.topAnchor.constraint(equalTo: view.topAnchor, constant: 8),
+            button.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -8)
         ])
-        button.setContentHuggingPriority(.fittingSizeCompression, for: .horizontal)
-        button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        renderChrome()
-        applyChromeSurfaceStyle()
-    }
-
-    func applyChromeSurfaceStyle() {
-        let style = ChromeThemeProvider.shared.surfaceStyle
-        appliedSurfaceStyle = style
-        view.wantsLayer = false
-        view.layer?.backgroundColor = nil
-        controls.applyChromeButtonStyle(style)
-    }
-
-    private func renderChrome() {
         controls.updateButtonLabel()
-        badgeView.image = controls.currentBadgeImage()
     }
 
-    func detach() {
-        labelSubscription = nil
-        chromeThemeSubscription = nil
-    }
+    func detach() { labelSubscription = nil }
 }
 
 /// One native rename interaction and validation rule for controls and Settings.

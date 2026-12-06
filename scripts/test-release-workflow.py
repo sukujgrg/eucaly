@@ -12,24 +12,9 @@ import subprocess
 import tempfile
 import unittest
 import uuid
-from contextlib import contextmanager, redirect_stdout
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
-
-
-@contextmanager
-def silenced_subprocess_stderr():
-    """Hide child-process stderr. redirect_stderr only replaces sys.stderr."""
-    saved = os.dup(2)
-    null = os.open(os.devnull, os.O_WRONLY)
-    os.dup2(null, 2)
-    os.close(null)
-    try:
-        yield
-    finally:
-        os.dup2(saved, 2)
-        os.close(saved)
-
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("release", ROOT / "scripts/release.py")
@@ -741,7 +726,7 @@ class ReleaseFlowTests(unittest.TestCase):
         self.git("config", "gpg.program", "/usr/bin/false")
         self.git("config", "user.signingkey", "fixture-unavailable-key")
         for options in ({}, {"publish_only": True}):
-            with self.assertRaises(subprocess.CalledProcessError), silenced_subprocess_stderr():
+            with self.assertRaises(subprocess.CalledProcessError):
                 self.invoke(**options)
             release.verify_artifacts(self.directory, self.state)
             self.assertEqual(self.git("config", "--bool", "tag.gpgsign"), "true")

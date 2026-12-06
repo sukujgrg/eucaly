@@ -438,6 +438,14 @@ final class SidebarOutlineController {
         coordinator.focusBoundaryRow(for: direction)
     }
 
+    func refreshAccentColors() {
+        outlineView.enumerateAvailableRowViews { rowView, _ in
+            if let cell = rowView.view(atColumn: 0) as? SidebarOutlineRowCellView {
+                cell.refreshAccentColors()
+            }
+        }
+    }
+
     func detach() {
         coordinator.outlineView?.retirePointerObservation()
         coordinator.outlineView?.delegate = nil
@@ -1640,6 +1648,15 @@ private final class SidebarOutlineRowCellView: NSTableCellView {
         if rowIsMissing { valueParts.append("Unavailable") }
         if let status { valueParts.append(status.accessibilityLabel) }
         setAccessibilityValue(valueParts.isEmpty ? nil : valueParts.joined(separator: ", "))
+    }
+
+    func refreshAccentColors() {
+        accessoryButton.contentTintColor = accessoryAction == .addToPlaylist
+            ? AccentColorProvider.nsColor
+            : .secondaryLabelColor
+        statusImageView.contentTintColor = rowStatus == .playingAudio
+            ? AccentColorProvider.nsColor
+            : .secondaryLabelColor
     }
 
     func focusAccessory(in window: NSWindow, nextKeyView: NSView?, onBackTab: @escaping () -> Void) -> Bool {

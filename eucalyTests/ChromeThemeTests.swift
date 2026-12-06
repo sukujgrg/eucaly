@@ -73,33 +73,55 @@ final class ChromeThemeTests: XCTestCase {
         XCTAssertEqual(restored.themeID, .eucaly)
     }
 
-    func testSchemeResolutionFollowsAquaAndDarkAqua() throws {
+    func testDynamicColorsAdaptAcrossLightAndDarkAppearances() throws {
         let light = try XCTUnwrap(NSAppearance(named: .aqua))
         let dark = try XCTUnwrap(NSAppearance(named: .darkAqua))
         XCTAssertEqual(ChromeColorScheme.resolving(from: light), .light)
         XCTAssertEqual(ChromeColorScheme.resolving(from: dark), .dark)
 
         provider.select(.eucaly)
-        let lightAccent = provider.color(.accent, scheme: .light)
-        let darkAccent = provider.color(.accent, scheme: .dark)
-        XCTAssertNotEqual(
-            lightAccent.usingColorSpace(.deviceRGB)?.redComponent,
-            darkAccent.usingColorSpace(.deviceRGB)?.redComponent
+        let dynamicAccent = provider.color(.accent)
+        let dynamicSurface = provider.color(.surface)
+
+        func resolvedRGB(_ color: NSColor, under appearance: NSAppearance) -> NSColor? {
+            var resolved: NSColor?
+            appearance.performAsCurrentDrawingAppearance {
+                resolved = color.usingColorSpace(.deviceRGB)
+            }
+            return resolved
+        }
+
+        let lightAccent = try XCTUnwrap(resolvedRGB(dynamicAccent, under: light))
+        let darkAccent = try XCTUnwrap(resolvedRGB(dynamicAccent, under: dark))
+        XCTAssertNotEqual(lightAccent.redComponent, darkAccent.redComponent)
+        XCTAssertEqual(
+            lightAccent.greenComponent,
+            try XCTUnwrap(ChromeTheme.eucaly.tokens.light.accent.usingColorSpace(.deviceRGB)).greenComponent,
+            accuracy: 0.001
         )
+        XCTAssertEqual(
+            darkAccent.greenComponent,
+            try XCTUnwrap(ChromeTheme.eucaly.tokens.dark.accent.usingColorSpace(.deviceRGB)).greenComponent,
+            accuracy: 0.001
+        )
+
+        let lightSurface = try XCTUnwrap(resolvedRGB(dynamicSurface, under: light))
+        let darkSurface = try XCTUnwrap(resolvedRGB(dynamicSurface, under: dark))
+        XCTAssertGreaterThan(lightSurface.brightnessComponent, darkSurface.brightnessComponent)
     }
 
-    func testAccentColorProviderMatchesAccentAndOnAccentTokens() {
+    func testAccentColorProviderMatchesAccentToken() throws {
+        let light = try XCTUnwrap(NSAppearance(named: .aqua))
         provider.select(.system)
-        XCTAssertEqual(AccentColorProvider.nsColor, provider.color(.accent))
-        XCTAssertEqual(AccentColorProvider.onAccentNSColor, provider.color(.onAccent))
+        XCTAssertEqual(AccentColorProvider.nsColor, .controlAccentColor)
 
         provider.select(.eucaly)
-        XCTAssertEqual(AccentColorProvider.nsColor, provider.color(.accent))
-        XCTAssertEqual(AccentColorProvider.onAccentNSColor, provider.color(.onAccent))
-        XCTAssertEqual(
-            AccentColorProvider.nsColor.usingColorSpace(.deviceRGB)?.greenComponent,
-            ChromeTheme.eucaly.tokens.colors(for: .resolving(from: nil)).accent.usingColorSpace(.deviceRGB)?.greenComponent
-        )
+        var actual: NSColor?
+        light.performAsCurrentDrawingAppearance {
+            actual = AccentColorProvider.nsColor.usingColorSpace(.deviceRGB)
+        }
+        let expected = try XCTUnwrap(ChromeTheme.eucaly.tokens.light.accent.usingColorSpace(.deviceRGB))
+        XCTAssertEqual(try XCTUnwrap(actual).greenComponent, expected.greenComponent, accuracy: 0.001)
     }
 
     func testChromeThemeChangeNotificationPostsOnSelect() {

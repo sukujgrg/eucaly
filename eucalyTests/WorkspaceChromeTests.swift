@@ -239,7 +239,7 @@ final class WorkspaceChromeTests: XCTestCase {
         XCTAssertTrue(returnedToSidebar, "Tab must return from detail into the sidebar")
     }
 
-    func testSidebarColumnHostsWorkspaceRowAboveScrollingSections() async throws {
+    func testSidebarScrollSurfaceFillsSectionAndAccessoryStaysPinnedAtNaturalWidth() async throws {
         let f = try Fixture(); defer { f.close() }
         let window = try XCTUnwrap(f.windows.open(f.a)?.window)
         f.focus.window = window
@@ -247,41 +247,33 @@ final class WorkspaceChromeTests: XCTestCase {
         let split = try await mountedSplit(in: window)
         let scroll = split.sidebarController.scrollView
         let button = split.workspacesAccessory.controls.button
-        let workspaceRow = split.workspacesAccessory.view
         let nativeContent = try XCTUnwrap(window.contentView)
         XCTAssertEqual(nativeContent.convert(split.view.bounds, from: split.view).maxY,
                        nativeContent.bounds.maxY, accuracy: 1,
                        "AppKit must own titlebar avoidance once, with a full-height native split")
-        XCTAssertTrue(workspaceRow.isDescendant(of: split.sidebarController.view))
-        XCTAssertFalse(button.isDescendant(of: scroll), "Workspace row sits above the scrolling sections")
-        XCTAssertTrue(split.sidebarItem.topAlignedAccessoryViewControllers.isEmpty,
-                      "Workspace switcher is column chrome, not a split accessory overlay")
+        XCTAssertTrue(split.sidebarController.view === scroll)
+        XCTAssertFalse(button.isDescendant(of: scroll), "The pinned accessory must not replace the top of the scroll surface")
+        XCTAssertTrue(split.sidebarItem.topAlignedAccessoryViewControllers.contains { $0 === split.workspacesAccessory })
 
-        window.layoutIfNeeded(); window.contentView?.layoutSubtreeIfNeeded()
-        workspaceRow.needsLayout = true
-        workspaceRow.layoutSubtreeIfNeeded()
-        let columnFrame = split.splitView.convert(split.sidebarController.view.bounds, from: split.sidebarController.view)
-        let rowFrame = split.splitView.convert(workspaceRow.bounds, from: workspaceRow)
-        let scrollFrame = split.splitView.convert(scroll.bounds, from: scroll)
-        XCTAssertEqual(rowFrame.width, columnFrame.width, accuracy: 2)
-        XCTAssertEqual(scrollFrame.width, columnFrame.width, accuracy: 2)
-        XCTAssertEqual(rowFrame.maxY, scrollFrame.minY, accuracy: 2,
-                       "Workspace row and Library scroll stack without a gap or overlap")
-        // Badge sits in its own image view beside the title popup (not stacked
-        // inside the cell, which painted the symbol over the workspace name).
-        let row = try XCTUnwrap(button.superview as? NSStackView)
-        let badge = try XCTUnwrap(row.arrangedSubviews.first as? NSImageView)
-        XCTAssertIdentical(row.arrangedSubviews.last, button)
-        XCTAssertNotNil(badge.image)
-        XCTAssertEqual(badge.bounds.width, 16, accuracy: 1)
-        XCTAssertNil(button.image)
-        XCTAssertNil(button.menu?.items.first?.image)
-        XCTAssertFalse(button.isBordered, "Workspace switcher must read as a sidebar row, not a bordered chip")
-        XCTAssertLessThanOrEqual(
-            button.convert(CGPoint(x: 0, y: button.bounds.maxY), to: nil).y,
-            window.contentLayoutRect.maxY + 1,
-            "Workspace switcher must sit below the Close button"
-        )
+        var buttonWidths: [CGFloat] = []
+        for width in [CGFloat(300), CGFloat(460)] {
+            split.splitView.setPosition(width, ofDividerAt: 0)
+            await mainQueueBoundary()
+            window.layoutIfNeeded(); window.contentView?.layoutSubtreeIfNeeded()
+            let scrollFrame = split.splitView.convert(scroll.bounds, from: scroll)
+            XCTAssertEqual(scrollFrame.minY, split.splitView.bounds.minY, accuracy: 1)
+            XCTAssertEqual(scrollFrame.maxY, split.splitView.bounds.maxY, accuracy: 1,
+                           "The scrolling surface must extend behind the native accessory and toolbar")
+            XCTAssertLessThan(button.frame.width, scroll.bounds.width - 24)
+            XCTAssertGreaterThan(button.frame.width, 0)
+            XCTAssertLessThanOrEqual(
+                button.convert(button.bounds, to: nil).maxY,
+                window.contentLayoutRect.maxY + 1,
+                "Workspace switcher must sit below the titlebar controls"
+            )
+            buttonWidths.append(button.frame.width)
+        }
+        XCTAssertEqual(buttonWidths[0], buttonWidths[1], accuracy: 1)
         XCTAssertEqual(button.accessibilityLabel(), "Workspaces")
         XCTAssertEqual(button.accessibilityValue() as? String, "Home")
         XCTAssertNotNil(button.menu?.item(withTitle: "Open in New Window"))
@@ -289,14 +281,16 @@ final class WorkspaceChromeTests: XCTestCase {
         let content = try XCTUnwrap(window.contentView)
         let pinnedFrame = content.convert(button.bounds, from: button)
         let before = scroll.contentView.bounds.origin
+        // Native titlebar/accessory insets permit a negative starting origin.
+        // Ask the clip view for a valid target instead of treating raw document
+        // height minus viewport height as the available scrolling distance.
         let target = scroll.contentView.constrainBoundsRect(scroll.contentView.bounds.offsetBy(dx: 0, dy: 80)).origin
         XCTAssertGreaterThan(target.y, before.y, "The fixture must actually exercise scrolling")
         scroll.contentView.scroll(to: target)
         scroll.reflectScrolledClipView(scroll.contentView)
         window.layoutIfNeeded(); content.layoutSubtreeIfNeeded()
         XCTAssertNotEqual(scroll.contentView.bounds.origin, before)
-        XCTAssertEqual(content.convert(button.bounds, from: button), pinnedFrame,
-                       "Scrolling sections must not move the workspace row")
+        XCTAssertEqual(content.convert(button.bounds, from: button), pinnedFrame)
     }
 
     func testDetailUpdatesCollapseAndWorkspaceSwitchRetainStateFocusUndoAndInheritedEnvironment() async throws {
