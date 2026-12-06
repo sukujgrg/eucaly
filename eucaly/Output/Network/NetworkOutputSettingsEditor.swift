@@ -154,7 +154,7 @@ final class NetworkOutputSettingsEditor: NSViewController, NSTextFieldDelegate {
         audioRoute.isEnabled = controlPlane.preflight(.setGlobalBackgroundAudioDestination(destinationID: nil)) == nil
     }
     private func renderStatus() {
-        guard isViewLoaded, let destination else { return }
+        guard isViewLoaded, destination != nil else { return }
         let state = coordinator.network.state(destinationID)
         switch state {
         case .stopping: startButton.title = "Stopping…"
