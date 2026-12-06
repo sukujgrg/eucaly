@@ -24,7 +24,10 @@ final class SidebarViewController: NSViewController {
     private var lastScrollRequestID: UUID?
     private var subscriptions: Set<AnyCancellable> = []
     private var preferenceSubscription: AnyCancellable?
+    private var chromeThemeSubscription: AnyCancellable?
     private var isApplyingSnapshot = false
+    /// Explicit fill ownership for the sidebar column (material vs token surface).
+    private var appliedSurfaceStyle: ChromeSurfaceStyle?
     private var isDetached: Bool {
         if case .detached = lifecycle { return true }
         return false
@@ -34,6 +37,13 @@ final class SidebarViewController: NSViewController {
     private var grouping: LibraryGrouping
 
     let scrollView = NSScrollView()
+    /// Column host: workspace switcher row above the scrolling sections.
+    private let column = NSStackView()
+    /// Keeps the workspace row below the Close button. The column still fills
+    /// under the titlebar; only interactive chrome is inset.
+    private let titlebarSpacer = NSView()
+    private var titlebarSpacerHeight: NSLayoutConstraint?
+    private var workspaceChrome: WorkspaceSidebarAccessoryController?
     /// Pinned Workspaces control ahead of section chrome in the Tab chain.
     weak var keyViewPredecessor: NSView?
     /// Workspace detail host that receives Tab after the last sidebar control.
@@ -88,20 +98,39 @@ final class SidebarViewController: NSViewController {
         preferenceSubscription = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification, object: defaults)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.restorePreferences() }
+        chromeThemeSubscription = NotificationCenter.default.publisher(for: .chromeThemeDidChange)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.applyChromeSurfaceStyle() }
         update(configuration)
+        applyChromeSurfaceStyle()
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override func loadView() {
-        // The native sidebar split item owns its material. Its scroll surface
-        // fills the section, including the area behind the pinned accessory.
-        view = scrollView
+        // Workspace row + scrolling sections share one sidebar column so the
+        // switcher is not a stitched split accessory over the scroll surface.
+        column.orientation = .vertical
+        column.alignment = .width
+        column.distribution = .fill
+        column.spacing = 0
+        column.translatesAutoresizingMaskIntoConstraints = false
+        view = column
+
+        titlebarSpacer.translatesAutoresizingMaskIntoConstraints = false
+        titlebarSpacer.setAccessibilityElement(false)
+        titlebarSpacerHeight = titlebarSpacer.heightAnchor.constraint(equalToConstant: 0)
+        titlebarSpacerHeight?.isActive = true
+        column.addArrangedSubview(titlebarSpacer)
+
         scrollView.drawsBackground = false
         scrollView.borderType = .noBorder
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = false
         scrollView.autohidesScrollers = true
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.setContentHuggingPriority(.defaultLow, for: .vertical)
+        scrollView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         document.orientation = .vertical
         document.alignment = .leading
         document.spacing = 12
@@ -110,6 +139,7 @@ final class SidebarViewController: NSViewController {
         document.translatesAutoresizingMaskIntoConstraints = false
         scrollView.documentView = document
         document.widthAnchor.constraint(equalTo: scrollView.contentView.widthAnchor).isActive = true
+        column.addArrangedSubview(scrollView)
 
         buildFailureNotice()
         appendDocument(failureNotice)
@@ -119,6 +149,7 @@ final class SidebarViewController: NSViewController {
             appendDocument(sectionView)
             sectionView.setExpanded(expandedPreference(section))
         }
+        applyChromeSurfaceStyle()
         buildLibrary()
         buildPlaylist()
         buildAudio()
@@ -127,11 +158,31 @@ final class SidebarViewController: NSViewController {
         repairKeyViewLoop()
     }
 
+    /// Installs the workspace switcher as the first row of the sidebar column.
+    func attachWorkspaceChrome(_ chrome: WorkspaceSidebarAccessoryController) {
+        if let workspaceChrome {
+            workspaceChrome.view.removeFromSuperview()
+            if workspaceChrome !== chrome { workspaceChrome.detach() }
+        }
+        workspaceChrome = chrome
+        _ = chrome.view
+        chrome.view.translatesAutoresizingMaskIntoConstraints = false
+        if let scrollIndex = column.arrangedSubviews.firstIndex(of: scrollView) {
+            column.insertArrangedSubview(chrome.view, at: scrollIndex)
+        } else {
+            column.addArrangedSubview(chrome.view)
+        }
+        chrome.applyChromeSurfaceStyle()
+        applyChromeSurfaceStyle()
+        repairKeyViewLoop()
+    }
+
     private var outlineMaximumHeightPassScheduled = false
 
     override func viewDidLayout() {
         super.viewDidLayout()
         guard !isDetached else { return }
+        applyTitlebarClearance()
         // Defer constraint writes off the layout pass. Measuring fittingSize or
         // mutating height anchors here re-enters Auto Layout for every section.
         guard !outlineMaximumHeightPassScheduled else { return }
@@ -272,9 +323,61 @@ final class SidebarViewController: NSViewController {
         libraryTask = nil
         subscriptions.removeAll()
         preferenceSubscription = nil
+        chromeThemeSubscription = nil
+        workspaceChrome?.detach()
+        workspaceChrome = nil
         navigation.removeAllRegistrations()
         sections.values.forEach { $0.header.navigationHandler = nil }
         [libraryOutline, playlistOutline, audioOutline, windowOutline].forEach { $0.detach() }
+    }
+
+    /// Push the workspace row below the unified titlebar. Full-size content
+    /// draws under the Close button; this spacer is that overlap only.
+    private func applyTitlebarClearance() {
+        guard let window = view.window, let titlebarSpacerHeight else { return }
+        let topInWindow = view.convert(CGPoint(x: 0, y: view.bounds.maxY), to: nil).y
+        let clearance = max(0, topInWindow - window.contentLayoutRect.maxY)
+        guard abs(titlebarSpacerHeight.constant - clearance) > 0.5 else { return }
+        titlebarSpacerHeight.constant = clearance
+    }
+
+    func applyChromeSurfaceStyle() {
+        let style = ChromeThemeProvider.shared.surfaceStyle
+        appliedSurfaceStyle = style
+        workspaceChrome?.applyChromeSurfaceStyle()
+        switch style {
+        case .systemMaterial:
+            scrollView.drawsBackground = false
+            scrollView.backgroundColor = .clear
+            document.wantsLayer = false
+            document.layer?.backgroundColor = nil
+            column.wantsLayer = false
+            column.layer?.backgroundColor = nil
+            enclosingSidebarEffectView()?.state = .followsWindowActiveState
+        case .tokenSurface:
+            let surface = ChromeThemeProvider.shared.color(.surface)
+            scrollView.drawsBackground = true
+            scrollView.backgroundColor = surface
+            document.wantsLayer = true
+            document.layer?.backgroundColor = surface.cgColor
+            column.wantsLayer = true
+            column.layer?.backgroundColor = surface.cgColor
+            // Inactive effect view drops vibrancy so the opaque surface owns the column.
+            if let effect = enclosingSidebarEffectView() {
+                effect.state = .inactive
+                effect.wantsLayer = true
+                effect.layer?.backgroundColor = surface.cgColor
+            }
+        }
+    }
+
+    private func enclosingSidebarEffectView() -> NSVisualEffectView? {
+        var node: NSView? = view
+        while let current = node {
+            if let effect = current as? NSVisualEffectView { return effect }
+            node = current.superview
+        }
+        return nil
     }
 
     private func observeSession() {

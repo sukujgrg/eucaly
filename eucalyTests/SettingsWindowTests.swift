@@ -45,7 +45,7 @@ final class SettingsWindowTests: XCTestCase {
         controller.show(pane: .outputs)
         XCTAssertTrue(window.contentViewController === controller.settings)
         XCTAssertEqual(controller.settings.tabStyle, .toolbar)
-        XCTAssertEqual(controller.settings.tabViewItems.map(\.label), ["General", "Outputs", "Profiles", "Workspaces"])
+        XCTAssertEqual(controller.settings.tabViewItems.map(\.label), ["General", "Themes", "Outputs", "Profiles", "Workspaces"])
         XCTAssertTrue(window.styleMask.contains(.resizable))
         XCTAssertEqual(window.contentMinSize, NSSize(width: 780, height: 580))
         XCTAssertTrue(controller.settings.outputs.isPresented)
@@ -80,16 +80,40 @@ final class SettingsWindowTests: XCTestCase {
         XCTAssertFalse(descendants(NSButton.self, in: controller.settings.view).contains { $0.title == "Save" })
     }
 
+    func testThemesPaneSelectsEucalyAndPersistsThemeID() throws {
+        let fixture = NativeSettingsFixture()
+        defer { fixture.close() }
+        let previousShared = ChromeThemeProvider.shared
+        ChromeThemeProvider.replaceSharedForTesting(fixture.themes)
+        defer { ChromeThemeProvider.replaceSharedForTesting(previousShared) }
+
+        fixture.controller.show(pane: .themes)
+        let themesPane = fixture.controller.settings.themes
+        XCTAssertEqual(themesPane.presentationMode, .presented)
+        XCTAssertEqual(fixture.themes.themeID, .system)
+
+        let eucalyCard = try XCTUnwrap(
+            descendants(ChromeThemeCardView.self, in: themesPane.view).first { $0.themeID == .eucaly }
+        )
+        XCTAssertTrue(eucalyCard.accessibilityPerformPress())
+        XCTAssertEqual(fixture.themes.themeID, .eucaly)
+        XCTAssertEqual(fixture.defaults.string(forKey: ChromeThemeProvider.defaultsKey), "eucaly")
+        XCTAssertEqual(fixture.themes.surfaceStyle, .tokenSurface)
+        XCTAssertEqual(AccentColorProvider.nsColor, fixture.themes.color(.accent))
+    }
+
     func testSettingsTabsUseUnifiedPresentationModeAndMountedDetailLifecycle() throws {
         let fixture = NativeSettingsFixture(savedPane: "projection")
         defer { fixture.close() }
         let settings = fixture.controller.settings
 
+        XCTAssertEqual(settings.themes.presentationMode, .hidden)
         XCTAssertEqual(settings.outputs.presentationMode, .hidden)
         XCTAssertEqual(settings.profiles.presentationMode, .hidden)
         XCTAssertEqual(settings.workspaces.presentationMode, .hidden)
 
         fixture.controller.show(pane: .outputs)
+        XCTAssertEqual(settings.themes.presentationMode, .hidden)
         XCTAssertEqual(settings.outputs.presentationMode, .presented)
         XCTAssertEqual(settings.profiles.presentationMode, .hidden)
         XCTAssertEqual(settings.workspaces.presentationMode, .hidden)
@@ -109,11 +133,18 @@ final class SettingsWindowTests: XCTestCase {
         XCTAssertEqual(settings.profiles.presentationMode, .presented)
         XCTAssertNotNil(settings.profiles.profileEditor)
 
+        settings.select(.themes)
+        XCTAssertEqual(settings.outputs.presentationMode, .hidden)
+        XCTAssertEqual(settings.profiles.presentationMode, .hidden)
+        XCTAssertEqual(settings.themes.presentationMode, .presented)
+
         settings.select(.workspaces)
+        XCTAssertEqual(settings.themes.presentationMode, .hidden)
         XCTAssertEqual(settings.profiles.presentationMode, .hidden)
         XCTAssertEqual(settings.workspaces.presentationMode, .presented)
 
         fixture.controller.close()
+        XCTAssertEqual(settings.themes.presentationMode, .hidden)
         XCTAssertEqual(settings.outputs.presentationMode, .hidden)
         XCTAssertEqual(settings.profiles.presentationMode, .hidden)
         XCTAssertEqual(settings.workspaces.presentationMode, .hidden)
@@ -391,6 +422,7 @@ final class SettingsWindowTests: XCTestCase {
 private final class NativeSettingsFixture {
     let suite = "NativeSettingsWindow.\(UUID())"
     let defaults: UserDefaults
+    let themes: ChromeThemeProvider
     let store: OutputProfileStore
     let outputs: OutputCoordinator
     let workspaces: OutputWorkspaceWindows
@@ -400,13 +432,21 @@ private final class NativeSettingsFixture {
     init(savedPane: String = "general") {
         defaults = UserDefaults(suiteName: suite)!
         defaults.set(savedPane, forKey: "settingsTab")
+        themes = ChromeThemeProvider(defaults: defaults)
         store = OutputProfileStore(defaults: defaults)
         outputs = OutputCoordinator(profiles: store, displays: ProjectionDisplayManager(displays: { [] }), driverFactory: { FakeOutputDriver() })
         workspaces = makeWorkspaceWindows(outputs: outputs, defaults: defaults)
         let updates = AppUpdateViewModel(driver: driver), cache = self.cache
         let general = GeneralSettingsController(updates: updates, defaults: defaults,
             readCacheStats: { cache.stats }, clearCache: { cache.clears += 1 })
-        controller = SettingsWindowController(outputs: outputs, workspaces: workspaces, updates: updates, defaults: defaults, general: general)
+        controller = SettingsWindowController(
+            outputs: outputs,
+            workspaces: workspaces,
+            updates: updates,
+            defaults: defaults,
+            general: general,
+            themes: themes
+        )
         // Keep native lifecycle/editing behavior without offscreen transforms.
         controller.window?.animationBehavior = .none
         controller.window?.setFrameOrigin(.init(x: -10000, y: -10000))

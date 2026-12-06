@@ -215,8 +215,7 @@ struct CurrentPaneContainerView: View {
             alignment: .top
         )
         .background(
-            VisualEffectView(material: .contentBackground, blendingMode: .withinWindow)
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            ChromePaneBackground(cornerRadius: 14)
         )
         .paneAccentRing(.current, isEmphasized: !session.isEmpty && !isCollapsed)
         .onChange(of: playbackProgress.videoCurrentTime, initial: true) { _, newValue in

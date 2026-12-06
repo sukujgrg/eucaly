@@ -37,8 +37,7 @@ struct EditorPaneContainerView: View {
                 .id(editor.documentID)
                 .frame(minHeight: 220)
                 .background(
-                    VisualEffectView(material: .contentBackground, blendingMode: .withinWindow)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    ChromePaneBackground(cornerRadius: 12)
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -51,8 +50,7 @@ struct EditorPaneContainerView: View {
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            VisualEffectView(material: .contentBackground, blendingMode: .withinWindow)
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            ChromePaneBackground(cornerRadius: 14)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)

@@ -1603,7 +1603,7 @@ private final class SidebarOutlineRowCellView: NSTableCellView {
         }
         accessoryButton.toolTip = accessoryAction?.title
         accessoryButton.contentTintColor = accessoryAction == .addToPlaylist
-            ? .controlAccentColor
+            ? AccentColorProvider.nsColor
             : .secondaryLabelColor
         if let accessoryAction {
             accessoryButton.setControlAccessibility(label: "\(accessoryAction.title) \(title)")
@@ -1634,7 +1634,7 @@ private final class SidebarOutlineRowCellView: NSTableCellView {
             NSImage(systemSymbolName: $0.systemImage, accessibilityDescription: nil)
         }
         statusImageView.contentTintColor = status == .playingAudio
-            ? .controlAccentColor
+            ? AccentColorProvider.nsColor
             : .secondaryLabelColor
         var valueParts: [String] = []
         if rowIsMissing { valueParts.append("Unavailable") }

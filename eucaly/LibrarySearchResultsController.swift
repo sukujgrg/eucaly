@@ -880,7 +880,7 @@ private final class LibrarySearchItemCellView: NSTableCellView {
 
         symbolView.translatesAutoresizingMaskIntoConstraints = false
         symbolView.imageScaling = .scaleProportionallyDown
-        symbolView.contentTintColor = .controlAccentColor
+        symbolView.contentTintColor = AccentColorProvider.nsColor
         symbolView.setAccessibilityHidden(true)
         addSubview(symbolView)
 
@@ -943,7 +943,7 @@ private final class LibrarySearchItemCellView: NSTableCellView {
         playlistButton.ignoresMultiClick = true
         playlistButton.refusesFirstResponder = false
         playlistButton.focusRingType = .default
-        playlistButton.contentTintColor = .controlAccentColor
+        playlistButton.contentTintColor = AccentColorProvider.nsColor
         playlistButton.toolTip = "Add to Playlist"
         playlistButton.target = self
         playlistButton.action = #selector(performAddToPlaylist)
@@ -1084,8 +1084,8 @@ private final class LibrarySearchItemCellView: NSTableCellView {
             subtitleField.textColor = .secondaryLabelColor
             symbolView.contentTintColor = showsPlaylistButton
                 ? .secondaryLabelColor
-                : .controlAccentColor
-            playlistButton.contentTintColor = .controlAccentColor
+                : AccentColorProvider.nsColor
+            playlistButton.contentTintColor = AccentColorProvider.nsColor
         }
     }
 }

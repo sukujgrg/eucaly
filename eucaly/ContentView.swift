@@ -91,6 +91,7 @@ public struct ContentView: View {
     @ObservedObject private var outputProfiles: OutputProfileStore
     @ObservedObject private var backgroundSettings: WorkspaceBackgroundSettings
     @ObservedObject private var projectionDisplays: ProjectionDisplayManager
+    @ObservedObject private var chromeThemes: ChromeThemeProvider
     @StateObject private var flow: PresentationFlowController
     @State private var libraryProjection = LibraryProjectionState()
     @State private var workspaceSelection: WorkspaceSidebarSelection = .none
@@ -142,6 +143,7 @@ public struct ContentView: View {
         _flow = StateObject(wrappedValue: session.outputCoordinator.program(session.outputSourceID).flow)
         _outputProfiles = ObservedObject(wrappedValue: session.outputCoordinator.profiles)
         _backgroundSettings = ObservedObject(wrappedValue: session.backgroundSettings)
+        _chromeThemes = ObservedObject(wrappedValue: ChromeThemeProvider.shared)
     }
 
     private var backgroundAudioVolume: Double { backgroundSettings.values.audioVolume }
@@ -214,6 +216,7 @@ public struct ContentView: View {
     }
 
     public var body: some View {
+        let _ = chromeThemes.themeID
         rootSplitView
             .onChange(of: lyricsEditor.documentID) { _, _ in lyricsCleanupController.cancel() }
             .onChange(of: lyricsEditor.isEditing) { _, isEditing in

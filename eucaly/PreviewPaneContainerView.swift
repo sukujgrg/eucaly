@@ -253,8 +253,7 @@ struct PreviewPaneContainerView: View {
             alignment: .top
         )
         .background(
-            VisualEffectView(material: .contentBackground, blendingMode: .withinWindow)
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            ChromePaneBackground(cornerRadius: 14)
         )
         .paneAccentRing(
             .preview,

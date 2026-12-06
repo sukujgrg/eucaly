@@ -76,7 +76,7 @@ struct PlainTextEditor: NSViewRepresentable {
         textView.isAutomaticDataDetectionEnabled = false
         textView.smartInsertDeleteEnabled = false
         textView.textColor = NSColor.labelColor
-        textView.insertionPointColor = NSColor.controlAccentColor
+        textView.insertionPointColor = AccentColorProvider.nsColor
         textView.backgroundColor = NSColor.clear
         textView.textContainerInset = NSSize(width: 12, height: 12)
         textView.font = NSFont.monospacedSystemFont(ofSize: 14, weight: .regular)
@@ -121,6 +121,7 @@ struct PlainTextEditor: NSViewRepresentable {
                 scrollView: nsView
             )
         }
+        context.coordinator.applyChromeAccent(to: textView)
         textView.textContainer?.containerSize = NSSize(width: nsView.contentSize.width, height: .greatestFiniteMagnitude)
     }
 
@@ -149,6 +150,7 @@ struct PlainTextEditor: NSViewRepresentable {
             super.init()
             NotificationCenter.default.addObserver(self, selector: #selector(undoOrRedoDidComplete(_:)), name: .NSUndoManagerDidUndoChange, object: nil)
             NotificationCenter.default.addObserver(self, selector: #selector(undoOrRedoDidComplete(_:)), name: .NSUndoManagerDidRedoChange, object: nil)
+            NotificationCenter.default.addObserver(self, selector: #selector(chromeThemeDidChange(_:)), name: .chromeThemeDidChange, object: nil)
         }
 
         deinit {
@@ -158,6 +160,16 @@ struct PlainTextEditor: NSViewRepresentable {
         func attach(_ textView: NSTextView) {
             self.textView = textView
             focusController.attach(textView)
+        }
+
+        func applyChromeAccent(to textView: NSTextView) {
+            textView.insertionPointColor = AccentColorProvider.nsColor
+            applySectionStyling(to: textView)
+        }
+
+        @objc private func chromeThemeDidChange(_ notification: Notification) {
+            guard let textView else { return }
+            applyChromeAccent(to: textView)
         }
 
         func detach(_ textView: NSTextView) {
@@ -280,7 +292,7 @@ struct PlainTextEditor: NSViewRepresentable {
 
                 guard let match = LyricsSectionCatalog.parseHeader(line), !match.isMeaning else { return }
                 self.applyMarkerStyle(
-                    color: .controlAccentColor,
+                    color: AccentColorProvider.nsColor,
                     lineRange: lineRange,
                     in: string,
                     textView: textView,
