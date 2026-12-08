@@ -38,8 +38,12 @@ final class OutputWorkspaceMenuController: NSObject, ObservableObject, NSMenuDel
         menu.autoenablesItems = workspaceID == nil
         button.imagePosition = .imageLeading
         button.alignment = .left
+        (button.cell as? NSPopUpButtonCell)?.lineBreakMode = .byTruncatingTail
         button.setContentHuggingPriority(.required, for: .horizontal)
-        button.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        // Stay below the sidebar split item's holding priority (260) so long
+        // workspace names truncate inside the operator's chosen sidebar width
+        // instead of forcing the sidebar open to its 520 pt maximum.
+        button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         rebuild()
         if workspaceID != nil { button.menu = menu }
     }

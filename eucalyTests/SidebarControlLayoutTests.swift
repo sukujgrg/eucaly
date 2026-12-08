@@ -7,69 +7,79 @@ final class SidebarControlLayoutTests: XCTestCase {
     func testProductionSidebarActionsAlignAndFitAtMinimumAndLargerWidths() async throws {
         let fixture = try SidebarControlsFixture()
         defer { fixture.close() }
-        for width: CGFloat in [260, 520, 260] {
-            fixture.resizeSidebar(to: width)
-            try await settle(fixture.window)
-            XCTAssertEqual(fixture.controller.view.bounds.width, width, accuracy: 1, "Controls must fit without widening the sidebar")
-            try fixture.saveSnapshot(width: width)
-            let elements = accessibilityElements(in: fixture.window)
-            let libraryImport = try element("sidebar.library.import", in: elements)
-            let audioImport = try element("sidebar.audio.import", in: elements)
-            let pickWindow = try element("sidebar.window.pick", in: elements)
-            let windowSettings = try element("sidebar.window.settings", in: elements)
-            let libraryHeader = try element("sidebar.library.header", in: elements)
-            let headerFrame = libraryHeader.accessibilityFrame()
-            let viewport = fixture.controller.scrollView.contentView
-            let viewportFrame = fixture.window.convertToScreen(viewport.convert(viewport.bounds, to: nil))
-            for control in [libraryImport, audioImport, pickWindow] {
-                XCTAssertEqual(control.accessibilityFrame().minX, libraryImport.accessibilityFrame().minX, accuracy: 1)
-                XCTAssertEqual(control.accessibilityFrame().height, libraryImport.accessibilityFrame().height, accuracy: 1)
-            }
-            XCTAssertEqual(headerFrame.minX - viewportFrame.minX, SidebarSectionMetrics.outerInset, accuracy: 1)
-            XCTAssertEqual(viewportFrame.maxX - headerFrame.maxX, SidebarSectionMetrics.outerInset, accuracy: 1)
-            // Native control alignment rectangles include their platform bezel
-            // outsets; measure the content gutters using those rectangles.
-            let importButton = try XCTUnwrap(nativeViews(NSButton.self, in: fixture.controller.view).first { $0.identifier?.rawValue == "sidebar.library.import" })
-            let importRect = fixture.window.convertToScreen(importButton.superview!.convert(importButton.alignmentRect(forFrame: importButton.frame), to: nil))
-            XCTAssertEqual(importRect.minX - headerFrame.minX, SidebarSectionMetrics.contentInset, accuracy: 1)
-            let sectionActions = [
-                ["sidebar.library.import", "sidebar.library.grouping", "sidebar.library.toggleGroups"],
-                ["sidebar.playlist.remove", "sidebar.playlist.up", "sidebar.playlist.down"],
-                ["sidebar.audio.import", "sidebar.audio.play", "sidebar.audio.stop", "sidebar.audio.clear", "sidebar.audio.loop"],
-                ["sidebar.window.pick", "sidebar.window.clear", "sidebar.window.settings"]
-            ]
-            for identifiers in sectionActions {
-                let frames = try identifiers.map { try element($0, in: elements).accessibilityFrame() }
-                for frame in frames {
-                    XCTAssertEqual(frame.midY, frames[0].midY, accuracy: 1, "Section actions must share one row: \(identifiers)")
+        for scrollerStyle: NSScroller.Style in [.overlay, .legacy] {
+            fixture.controller.scrollView.scrollerStyle = scrollerStyle
+            for width: CGFloat in [
+                WorkspaceSplitViewController.minimumSidebarWidth,
+                WorkspaceSplitViewController.initialSidebarWidth,
+                WorkspaceSplitViewController.maximumSidebarWidth,
+                WorkspaceSplitViewController.minimumSidebarWidth
+            ] {
+                fixture.resizeSidebar(to: width)
+                try await settle(fixture.window)
+                XCTAssertEqual(fixture.controller.view.bounds.width, width, accuracy: 1, "Controls must fit without widening the sidebar")
+                if scrollerStyle == .overlay {
+                    try fixture.saveSnapshot(width: width)
                 }
-                for (left, right) in zip(frames, frames.dropFirst()) {
-                    XCTAssertLessThanOrEqual(left.maxX, right.minX, "Adjacent controls must not overlap")
-                    XCTAssertLessThanOrEqual(right.minX - left.maxX, 16, "Section actions must remain grouped at wider sidebar sizes")
+                let elements = accessibilityElements(in: fixture.window)
+                let libraryImport = try element("sidebar.library.import", in: elements)
+                let audioImport = try element("sidebar.audio.import", in: elements)
+                let pickWindow = try element("sidebar.window.pick", in: elements)
+                let windowSettings = try element("sidebar.window.settings", in: elements)
+                let libraryHeader = try element("sidebar.library.header", in: elements)
+                let headerFrame = libraryHeader.accessibilityFrame()
+                let viewport = fixture.controller.scrollView.contentView
+                let viewportFrame = fixture.window.convertToScreen(viewport.convert(viewport.bounds, to: nil))
+                for control in [libraryImport, audioImport, pickWindow] {
+                    XCTAssertEqual(control.accessibilityFrame().minX, libraryImport.accessibilityFrame().minX, accuracy: 1)
+                    XCTAssertEqual(control.accessibilityFrame().height, libraryImport.accessibilityFrame().height, accuracy: 1)
                 }
+                XCTAssertEqual(headerFrame.minX - viewportFrame.minX, SidebarSectionMetrics.outerInset, accuracy: 1)
+                XCTAssertEqual(viewportFrame.maxX - headerFrame.maxX, SidebarSectionMetrics.outerInset, accuracy: 1)
+                // Native control alignment rectangles include their platform bezel
+                // outsets; measure the content gutters using those rectangles.
+                let importButton = try XCTUnwrap(nativeViews(NSButton.self, in: fixture.controller.view).first { $0.identifier?.rawValue == "sidebar.library.import" })
+                let importRect = fixture.window.convertToScreen(importButton.superview!.convert(importButton.alignmentRect(forFrame: importButton.frame), to: nil))
+                XCTAssertEqual(importRect.minX - headerFrame.minX, SidebarSectionMetrics.contentInset, accuracy: 1)
+                let sectionActions = [
+                    ["sidebar.library.import", "sidebar.library.grouping", "sidebar.library.toggleGroups"],
+                    ["sidebar.playlist.remove", "sidebar.playlist.up", "sidebar.playlist.down"],
+                    ["sidebar.audio.import", "sidebar.audio.play", "sidebar.audio.stop", "sidebar.audio.clear", "sidebar.audio.loop"],
+                    ["sidebar.window.pick", "sidebar.window.clear", "sidebar.window.settings"]
+                ]
+                for identifiers in sectionActions {
+                    let frames = try identifiers.map { try element($0, in: elements).accessibilityFrame() }
+                    for frame in frames {
+                        XCTAssertEqual(frame.midY, frames[0].midY, accuracy: 1, "Section actions must share one row: \(identifiers)")
+                    }
+                    for (left, right) in zip(frames, frames.dropFirst()) {
+                        XCTAssertLessThanOrEqual(left.maxX, right.minX, "Adjacent controls must not overlap")
+                        XCTAssertLessThanOrEqual(right.minX - left.maxX, 16, "Section actions must remain grouped at wider sidebar sizes")
+                    }
+                }
+                for control in try sectionActions.flatMap({ $0 }).map({ try element($0, in: elements) }) {
+                    let frame = control.accessibilityFrame()
+                    XCTAssertGreaterThan(frame.width, 0)
+                    XCTAssertGreaterThan(frame.height, 0)
+                    XCTAssertGreaterThanOrEqual(frame.minX, viewportFrame.minX)
+                    XCTAssertLessThanOrEqual(frame.maxX, viewportFrame.maxX)
+                }
+                for outline in nativeViews(NSOutlineView.self, in: fixture.controller.view) where !outline.isHiddenOrHasHiddenAncestor && outline.numberOfRows == 1 {
+                    let clip = try XCTUnwrap(outline.enclosingScrollView?.contentView)
+                    let row = outline.convert(outline.rect(ofRow: 0), to: clip)
+                    XCTAssertGreaterThanOrEqual(row.minY, clip.bounds.minY)
+                    XCTAssertLessThanOrEqual(row.maxY, clip.bounds.maxY)
+                }
+                XCTAssertEqual(windowSettings.accessibilityRole(), .menuButton)
+                XCTAssertEqual(windowSettings.accessibilityLabel(), "Window Capture Settings")
+                XCTAssertEqual(windowSettings.accessibilityValueDescription(), "30 frames per second")
+                XCTAssertEqual(libraryImport.accessibilityLabel(), "Import files into Library")
+                XCTAssertEqual(audioImport.accessibilityLabel(), "Import audio or video files for background audio")
+                XCTAssertEqual(fixture.calls.count, 0)
+                XCTAssertTrue(fixture.calls.selections.isEmpty)
+                XCTAssertTrue(fixture.session.slides.isEmpty)
+                XCTAssertFalse(fixture.session.isPresenting)
             }
-            for control in try sectionActions.flatMap({ $0 }).map({ try element($0, in: elements) }) {
-                let frame = control.accessibilityFrame()
-                XCTAssertGreaterThan(frame.width, 0)
-                XCTAssertGreaterThan(frame.height, 0)
-                XCTAssertGreaterThanOrEqual(frame.minX, viewportFrame.minX)
-                XCTAssertLessThanOrEqual(frame.maxX, viewportFrame.maxX)
-            }
-            for outline in nativeViews(NSOutlineView.self, in: fixture.controller.view) where !outline.isHiddenOrHasHiddenAncestor && outline.numberOfRows == 1 {
-                let clip = try XCTUnwrap(outline.enclosingScrollView?.contentView)
-                let row = outline.convert(outline.rect(ofRow: 0), to: clip)
-                XCTAssertGreaterThanOrEqual(row.minY, clip.bounds.minY)
-                XCTAssertLessThanOrEqual(row.maxY, clip.bounds.maxY)
-            }
-            XCTAssertEqual(windowSettings.accessibilityRole(), .menuButton)
-            XCTAssertEqual(windowSettings.accessibilityLabel(), "Window Capture Settings")
-            XCTAssertEqual(windowSettings.accessibilityValueDescription(), "30 frames per second")
-            XCTAssertEqual(libraryImport.accessibilityLabel(), "Import files into Library")
-            XCTAssertEqual(audioImport.accessibilityLabel(), "Import audio or video files for background audio")
-            XCTAssertEqual(fixture.calls.count, 0)
-            XCTAssertTrue(fixture.calls.selections.isEmpty)
-            XCTAssertTrue(fixture.session.slides.isEmpty)
-            XCTAssertFalse(fixture.session.isPresenting)
         }
     }
 
@@ -871,7 +881,7 @@ private final class SidebarControlsFixture {
         host.addChild(controller)
         controller.view.translatesAutoresizingMaskIntoConstraints = false
         host.view.addSubview(controller.view)
-        let sidebarWidth = controller.view.widthAnchor.constraint(equalToConstant: 260)
+        let sidebarWidth = controller.view.widthAnchor.constraint(equalToConstant: WorkspaceSplitViewController.minimumSidebarWidth)
         self.sidebarWidth = sidebarWidth
         NSLayoutConstraint.activate([
             controller.view.leadingAnchor.constraint(equalTo: host.view.leadingAnchor),

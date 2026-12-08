@@ -341,6 +341,16 @@ final class OutputWorkspaceWindow: NSWindow {
     @objc func toggleSidebar(_ sender: Any?) {
         (toolbar?.delegate as? PresentationToolbarController)?.toggleSidebar(sender)
     }
+
+    override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+        if item.action == #selector(NSSplitViewController.toggleSidebar(_:)) {
+            guard let split = (toolbar?.delegate as? PresentationToolbarController)?.splitController else {
+                return false
+            }
+            return split.validateUserInterfaceItem(item)
+        }
+        return super.validateUserInterfaceItem(item)
+    }
 }
 
 @MainActor

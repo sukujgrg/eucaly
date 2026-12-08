@@ -51,7 +51,7 @@ final class SidebarOutlineLayoutTests: XCTestCase {
         let controller = SidebarOutlineController(configuration: SidebarOutlineConfiguration(
             contentRevision: 1, modelBuilder: { model }, selectedItemIDs: [], primarySelectedItemID: nil,
             expansionStore: SidebarOutlineExpansionStore(), onSelectionChange: { _, _ in true }))
-        let window = makeWindow(controller: controller, width: 260)
+        let window = makeWindow(controller: controller, width: WorkspaceSplitViewController.minimumSidebarWidth)
         defer { controller.detach(); window.close() }
         try await settle(window)
         let scroll = controller.scrollView
@@ -84,7 +84,7 @@ final class SidebarOutlineLayoutTests: XCTestCase {
                 allowsEmptySelection: true, onSelectionChange: { _, _ in XCTFail("Measuring must remain passive"); return false })
         }
         let controller = SidebarOutlineController(configuration: configuration())
-        let window = makeWindow(controller: controller, width: 260)
+        let window = makeWindow(controller: controller, width: WorkspaceSplitViewController.minimumSidebarWidth)
         defer { controller.detach(); window.close() }
         try await settle(window)
         let outline = controller.outlineView
