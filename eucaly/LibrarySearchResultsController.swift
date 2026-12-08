@@ -111,20 +111,45 @@ final class LibrarySearchResultsController: NSViewController {
     let scrollView = NSScrollView()
     let coordinator: Coordinator
     private let commandRouter: LibrarySearchCommandRouter
+    private var chromeThemeObserver: NSObjectProtocol?
 
     init(commandRouter: LibrarySearchCommandRouter) {
         self.commandRouter = commandRouter
         coordinator = Coordinator(commandRouter: commandRouter)
         super.init(nibName: nil, bundle: nil)
         configureNativeView()
+        chromeThemeObserver = NotificationCenter.default.addObserver(
+            forName: .chromeThemeDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshAccentColors() }
+        }
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    deinit {
+        if let chromeThemeObserver {
+            NotificationCenter.default.removeObserver(chromeThemeObserver)
+        }
+    }
 
     func update(_ configuration: Configuration) { coordinator.update(from: configuration) }
 
     func retire() {
+        if let chromeThemeObserver {
+            NotificationCenter.default.removeObserver(chromeThemeObserver)
+            self.chromeThemeObserver = nil
+        }
         coordinator.prepareForRemoval(table)
         coordinator.retire()
+    }
+
+    private func refreshAccentColors() {
+        table.enumerateAvailableRowViews { rowView, _ in
+            if let cell = rowView.view(atColumn: 0) as? LibrarySearchItemCellView {
+                cell.updateColors()
+            }
+        }
     }
 
     private func configureNativeView() {
@@ -880,7 +905,7 @@ private final class LibrarySearchItemCellView: NSTableCellView {
 
         symbolView.translatesAutoresizingMaskIntoConstraints = false
         symbolView.imageScaling = .scaleProportionallyDown
-        symbolView.contentTintColor = .controlAccentColor
+        symbolView.contentTintColor = AccentColorProvider.nsColor
         symbolView.setAccessibilityHidden(true)
         addSubview(symbolView)
 
@@ -943,7 +968,7 @@ private final class LibrarySearchItemCellView: NSTableCellView {
         playlistButton.ignoresMultiClick = true
         playlistButton.refusesFirstResponder = false
         playlistButton.focusRingType = .default
-        playlistButton.contentTintColor = .controlAccentColor
+        playlistButton.contentTintColor = AccentColorProvider.nsColor
         playlistButton.toolTip = "Add to Playlist"
         playlistButton.target = self
         playlistButton.action = #selector(performAddToPlaylist)
@@ -1070,7 +1095,7 @@ private final class LibrarySearchItemCellView: NSTableCellView {
         _ = onAddToPlaylist?()
     }
 
-    private func updateColors() {
+    func updateColors() {
         if backgroundStyle == .emphasized {
             let selectedColor = NSColor.alternateSelectedControlTextColor
             titleField.textColor = selectedColor
@@ -1084,8 +1109,8 @@ private final class LibrarySearchItemCellView: NSTableCellView {
             subtitleField.textColor = .secondaryLabelColor
             symbolView.contentTintColor = showsPlaylistButton
                 ? .secondaryLabelColor
-                : .controlAccentColor
-            playlistButton.contentTintColor = .controlAccentColor
+                : AccentColorProvider.nsColor
+            playlistButton.contentTintColor = AccentColorProvider.nsColor
         }
     }
 }

@@ -3,6 +3,7 @@ import CoreGraphics
 
 struct SlideGridCellView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject private var chromeThemes = ChromeThemeProvider.shared
     @State private var readability = LyricsReadabilityReport()
     let slide: Slide
     let itemWidth: CGFloat
@@ -33,7 +34,7 @@ struct SlideGridCellView: View {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .stroke(
                         isSelected
-                            ? AnyShapeStyle(AccentColorProvider.color)
+                            ? AnyShapeStyle(chromeThemes.swiftUIColor(.accent))
                             : AnyShapeStyle(.separator),
                         lineWidth: 1
                     )

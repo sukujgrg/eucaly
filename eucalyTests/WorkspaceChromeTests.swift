@@ -22,13 +22,6 @@ final class WorkspaceChromeTests: XCTestCase {
                 toolbarWindow.layoutIfNeeded()
                 viewer.superview?.layoutSubtreeIfNeeded()
                 let oldScreenX = toolbarWindow.convertToScreen(viewer.convert(viewer.bounds, to: nil)).minX
-                if width > split.sidebarItem.minimumThickness {
-                    split.sidebarItem.maximumThickness = width
-                    split.sidebarItem.minimumThickness = width
-                } else {
-                    split.sidebarItem.minimumThickness = width
-                    split.sidebarItem.maximumThickness = width
-                }
                 split.splitView.setPosition(width, ofDividerAt: 0)
                 window.layoutIfNeeded(); window.contentView?.layoutSubtreeIfNeeded()
                 // AppKit's fullscreen toolbar has a separate native window.
@@ -61,8 +54,6 @@ final class WorkspaceChromeTests: XCTestCase {
         await fulfillment(of: [entered], timeout: 5)
         guard window.styleMask.contains(.fullScreen) else { throw ChromeFailure.timeout }
         try await assertTrailingAlignment()
-        split.sidebarItem.minimumThickness = 260
-        split.sidebarItem.maximumThickness = 520
         try await pressSidebarControl(in: window)
         XCTAssertTrue(split.sidebarItem.isCollapsed)
         try await pressSidebarControl(in: window)
@@ -254,6 +245,12 @@ final class WorkspaceChromeTests: XCTestCase {
         XCTAssertTrue(split.sidebarController.view === scroll)
         XCTAssertFalse(button.isDescendant(of: scroll), "The pinned accessory must not replace the top of the scroll surface")
         XCTAssertTrue(split.sidebarItem.topAlignedAccessoryViewControllers.contains { $0 === split.workspacesAccessory })
+        XCTAssertTrue(split.detailItem.allowsFullHeightLayout,
+                      "Detail background must extend behind the unified titlebar without a separate header band")
+        XCTAssertEqual(split.detailItem.titlebarSeparatorStyle, .none)
+        XCTAssertTrue(window.titlebarAppearsTransparent,
+                      "Unified titlebar must not paint a separate colored band over the detail canvas")
+        XCTAssertEqual(window.titlebarSeparatorStyle, .none)
 
         var buttonWidths: [CGFloat] = []
         for width in [CGFloat(300), CGFloat(460)] {
@@ -261,11 +258,17 @@ final class WorkspaceChromeTests: XCTestCase {
             await mainQueueBoundary()
             window.layoutIfNeeded(); window.contentView?.layoutSubtreeIfNeeded()
             let scrollFrame = split.splitView.convert(scroll.bounds, from: scroll)
+            XCTAssertEqual(scroll.bounds.width, width, accuracy: 1)
             XCTAssertEqual(scrollFrame.minY, split.splitView.bounds.minY, accuracy: 1)
             XCTAssertEqual(scrollFrame.maxY, split.splitView.bounds.maxY, accuracy: 1,
                            "The scrolling surface must extend behind the native accessory and toolbar")
             XCTAssertLessThan(button.frame.width, scroll.bounds.width - 24)
             XCTAssertGreaterThan(button.frame.width, 0)
+            XCTAssertLessThanOrEqual(
+                button.convert(button.bounds, to: nil).maxY,
+                window.contentLayoutRect.maxY + 1,
+                "Workspace switcher must sit below the titlebar controls"
+            )
             buttonWidths.append(button.frame.width)
         }
         XCTAssertEqual(buttonWidths[0], buttonWidths[1], accuracy: 1)
@@ -394,6 +397,95 @@ final class WorkspaceChromeTests: XCTestCase {
         try await until("closed controls release their complete native UI graph") { lifetime.isReleased }
         XCTAssertNil(f.windows.controllers[f.a])
         XCTAssertNotNil(f.outputs.preparedSession(workspace: f.a), "Closing UI must retain the app-owned workspace session")
+    }
+
+    func testSidebarDefaultsTo320ResizesWithin280To520PersistsWidthAndValidatesChrome() async throws {
+        let f = try Fixture(); defer { f.close() }
+        var window = try XCTUnwrap(f.windows.open(f.a)?.window)
+        f.focus.window = window
+        window.setContentSize(.init(width: 1280, height: 800))
+        var split = try await mountedSplit(in: window)
+
+        XCTAssertEqual(split.sidebarItem.minimumThickness, 280)
+        XCTAssertEqual(split.sidebarItem.maximumThickness, 520)
+        XCTAssertEqual(split.detailItem.minimumThickness, 520)
+        XCTAssertGreaterThan(split.sidebarItem.holdingPriority.rawValue, split.detailItem.holdingPriority.rawValue)
+        XCTAssertLessThan(split.sidebarItem.holdingPriority.rawValue,
+                          NSLayoutConstraint.Priority.dragThatCannotResizeWindow.rawValue,
+                          "Sidebar holding priority must stay below divider drag priority so the operator can resize")
+        XCTAssertEqual(split.sidebarController.view.frame.width, 320, accuracy: 1)
+        XCTAssertNil(f.defaults.object(forKey: WorkspaceSplitViewController.sidebarWidthPreferenceKey),
+                     "Initial default placement must not write UserDefaults before operator customization")
+
+        let toolbar = try XCTUnwrap(window.toolbar)
+        for identifier in [PresentationToolbarController.sidebarID,
+                           PresentationToolbarController.searchID,
+                           PresentationToolbarController.slidesID] {
+            let item = try XCTUnwrap(toolbar.items.first { $0.itemIdentifier == identifier })
+            XCTAssertTrue(item.isBordered, "\(identifier.rawValue) must use native bordered Liquid Glass chrome")
+        }
+        let sidebarToolbarItem = try XCTUnwrap(toolbar.items.first { $0.itemIdentifier == PresentationToolbarController.sidebarID })
+        XCTAssertEqual(sidebarToolbarItem.label, "Hide Sidebar")
+        XCTAssertEqual(sidebarToolbarItem.toolTip, "Hide Sidebar (⌃⌘S)")
+
+        let workspaceWindow = try XCTUnwrap(window as? OutputWorkspaceWindow)
+        let viewMenuItem = NSMenuItem(title: "Show/Hide Sidebar",
+                                      action: #selector(NSSplitViewController.toggleSidebar(_:)),
+                                      keyEquivalent: "s")
+        XCTAssertTrue(workspaceWindow.validateUserInterfaceItem(viewMenuItem))
+        XCTAssertEqual(viewMenuItem.title, "Hide Sidebar")
+
+        for (requested, expected) in [(CGFloat(280), CGFloat(280)),
+                                      (CGFloat(520), CGFloat(520)),
+                                      (CGFloat(220), CGFloat(280)),
+                                      (CGFloat(620), CGFloat(520)),
+                                      (CGFloat(430), CGFloat(430))] {
+            split.splitView.setPosition(requested, ofDividerAt: 0)
+            window.layoutIfNeeded(); window.contentView?.layoutSubtreeIfNeeded()
+            XCTAssertEqual(split.sidebarController.view.frame.width, expected, accuracy: 1)
+        }
+        let longWorkspaceName = String(repeating: "Long workspace name ", count: 6).trimmingCharacters(in: .whitespaces)
+        XCTAssertTrue(f.profiles.renameWorkspace(f.a, name: longWorkspaceName))
+        await mainQueueBoundary()
+        window.layoutIfNeeded(); window.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertEqual(split.sidebarController.view.frame.width, 430, accuracy: 1,
+                       "A long workspace name must truncate inside the sidebar instead of widening it")
+        split.splitView.setPosition(280, ofDividerAt: 0)
+        window.layoutIfNeeded(); window.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertEqual(split.sidebarController.view.frame.width, 280, accuracy: 1,
+                       "A long workspace name must not block narrowing the sidebar to 280 pt")
+        split.splitView.setPosition(430, ofDividerAt: 0)
+        window.layoutIfNeeded(); window.contentView?.layoutSubtreeIfNeeded()
+        await mainQueueBoundary()
+        XCTAssertEqual(f.defaults.double(forKey: WorkspaceSplitViewController.sidebarWidthPreferenceKey), 430, accuracy: 1)
+
+        try await toggleSidebar(toolbar)
+        XCTAssertTrue(split.sidebarItem.isCollapsed)
+        XCTAssertEqual(sidebarToolbarItem.label, "Show Sidebar")
+        XCTAssertEqual(sidebarToolbarItem.toolTip, "Show Sidebar (⌃⌘S)")
+        XCTAssertTrue(workspaceWindow.validateUserInterfaceItem(viewMenuItem))
+        XCTAssertEqual(viewMenuItem.title, "Show Sidebar")
+
+        window.close()
+        XCTAssertNil(f.windows.controllers[f.a])
+
+        window = try XCTUnwrap(f.windows.open(f.a)?.window)
+        f.focus.window = window
+        window.setContentSize(.init(width: 1280, height: 800))
+        split = try await mountedSplit(in: window)
+        XCTAssertEqual(split.sidebarController.view.frame.width, 430, accuracy: 1,
+                       "Collapsing and closing controls must preserve the operator's last expanded sidebar width")
+        window.close()
+
+        f.defaults.set(260.0, forKey: WorkspaceSplitViewController.sidebarWidthPreferenceKey)
+        window = try XCTUnwrap(f.windows.open(f.a)?.window)
+        f.focus.window = window
+        window.setContentSize(.init(width: 1280, height: 800))
+        split = try await mountedSplit(in: window)
+        XCTAssertEqual(split.sidebarController.view.frame.width, 280, accuracy: 1,
+                       "Legacy out-of-range widths must clamp to the 280 pt minimum")
+        await mainQueueBoundary()
+        XCTAssertEqual(f.defaults.double(forKey: WorkspaceSplitViewController.sidebarWidthPreferenceKey), 280, accuracy: 1)
     }
 
     private func sidebarHeaders(in root: NSView) -> [SidebarSectionHeaderButton] {

@@ -6,10 +6,12 @@ import Combine
 final class GeneralSettingsController: NSViewController {
     let updates: AppUpdateViewModel
     let defaults: UserDefaults
+    let themes: ChromeThemeProvider
     let libraryName = outputSettingsLabel(heading: true)
     let libraryPath = outputSettingsLabel(secondary: true)
     let libraryNotice = outputSettingsLabel(secondary: true)
     let chooseLibraryButton = NSButton(title: "Choose…", target: nil, action: nil)
+    let themePopup = NSPopUpButton(frame: .zero, pullsDown: false)
     let automaticUpdates = NSButton(checkboxWithTitle: "Automatically Check for Updates", target: nil, action: nil)
     let checkUpdatesButton = NSButton(title: "Check for Updates…", target: nil, action: nil)
     let cacheLabel = outputSettingsLabel(secondary: true)
@@ -42,14 +44,21 @@ final class GeneralSettingsController: NSViewController {
     private var isPresented = false
 
     init(updates: AppUpdateViewModel, defaults: UserDefaults = .standard,
+         themes: ChromeThemeProvider? = nil,
          readCacheStats: @escaping @MainActor () async -> CacheManager.CacheStats = {
              await CacheManager.shared.cacheStats()
          },
          clearCache: @escaping @MainActor () -> Void = { CacheManager.shared.clearAllCaches() }) {
         self.updates = updates; self.defaults = defaults
+        let resolvedThemes = themes ?? ChromeThemeProvider.shared
+        self.themes = resolvedThemes
         self.readCacheStats = readCacheStats; self.clearCache = clearCache
         super.init(nibName: nil, bundle: nil)
         updates.$state.sink { [weak self] state in self?.renderUpdates(state) }.store(in: &subscriptions)
+        resolvedThemes.$themeID
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.renderThemeSelection() }
+            .store(in: &subscriptions)
         NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.scheduleRender() }.store(in: &subscriptions)
@@ -72,6 +81,10 @@ final class GeneralSettingsController: NSViewController {
         form.add(outputSettingsFieldGroup("Folder", libraryDetails, actions: [chooseLibraryButton]))
         libraryNotice.textColor = .systemOrange; libraryNotice.isHidden = true
         form.add(libraryNotice)
+        form.section("Appearance")
+        configureThemePopup()
+        form.add(outputSettingsRow("Theme", outputSettingsHorizontal([themePopup, NSView()])))
+        form.add(outputSettingsLabel("Follows macOS Light and Dark appearance.", secondary: true))
         form.section("Updates")
         automaticUpdates.target = self; automaticUpdates.action = #selector(automaticUpdatesChanged(_:))
         checkUpdatesButton.target = self; checkUpdatesButton.action = #selector(checkUpdates(_:))
@@ -83,13 +96,13 @@ final class GeneralSettingsController: NSViewController {
         clearCacheButton.setAccessibilityLabel("Clear thumbnail cache")
         form.add(outputSettingsFieldGroup("Storage", cacheLabel, actions: [clearCacheButton]))
         form.add(outputSettingsLabel("Thumbnails are recreated as needed.", secondary: true))
-        renderPreferences(); renderUpdates(updates.state); refreshCacheStats()
+        renderPreferences(); renderThemeSelection(); renderUpdates(updates.state); refreshCacheStats()
     }
     func setPresented(_ value: Bool) {
         isPresented = value
         if value {
             _ = view
-            renderPreferences(); refreshCacheStats()
+            renderPreferences(); renderThemeSelection(); refreshCacheStats()
         } else {
             renderTask?.cancel(); renderTask = nil
             cacheStatsTask?.cancel(); cacheStatsTask = nil
@@ -161,6 +174,52 @@ final class GeneralSettingsController: NSViewController {
     private func applyCacheStats(_ stats: CacheManager.CacheStats) {
         cacheLabel.stringValue = "\(String(format: "%.1f", stats.diskSizeMB)) MB on disk · \(stats.diskThumbnails) thumbnails\n\(stats.memoryThumbnails) thumbnails in memory"
         cacheLabel.setAccessibilityValue(cacheLabel.stringValue)
+    }
+
+    private func configureThemePopup() {
+        themePopup.removeAllItems()
+        for theme in ChromeTheme.catalog {
+            let item = NSMenuItem(title: theme.displayName, action: nil, keyEquivalent: "")
+            item.representedObject = theme.id.rawValue
+            item.image = Self.themeSwatchImage(for: theme)
+            themePopup.menu?.addItem(item)
+        }
+        themePopup.target = self
+        themePopup.action = #selector(themeChanged(_:))
+        themePopup.setContentHuggingPriority(.required, for: .horizontal)
+        themePopup.setContentCompressionResistancePriority(.required, for: .horizontal)
+        themePopup.setAccessibilityLabel("Theme")
+        themePopup.setAccessibilityIdentifier("settings.general.theme")
+    }
+
+    private func renderThemeSelection() {
+        guard isViewLoaded else { return }
+        if let index = ChromeTheme.catalog.firstIndex(where: { $0.id == themes.themeID }) {
+            themePopup.selectItem(at: index)
+        }
+    }
+
+    private static func themeSwatchImage(for theme: ChromeTheme) -> NSImage {
+        let size = NSSize(width: 12, height: 12)
+        let color = theme.dynamicColor(.accent)
+        let image = NSImage(size: size, flipped: false) { rect in
+            let insetRect = rect.insetBy(dx: 1, dy: 1)
+            let path = NSBezierPath(ovalIn: insetRect)
+            color.setFill()
+            path.fill()
+            NSColor.separatorColor.setStroke()
+            path.lineWidth = 0.75
+            path.stroke()
+            return true
+        }
+        image.isTemplate = false
+        return image
+    }
+
+    @objc private func themeChanged(_ sender: NSPopUpButton) {
+        guard let raw = sender.selectedItem?.representedObject as? String,
+              let id = ChromeThemeID(rawValue: raw) else { return }
+        themes.select(id)
     }
 
     @objc private func automaticUpdatesChanged(_ sender: NSButton) { updates.setAutomaticChecks(sender.state == .on) }

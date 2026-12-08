@@ -156,11 +156,11 @@ final class WindowCaptureSlideController: ObservableObject {
 
     init(
         outputHandler: SCStreamOutput,
-        backend: WindowCaptureSlideBackend = .live,
+        backend: WindowCaptureSlideBackend? = nil,
         onClearFrame: @escaping @MainActor () -> Void = {}
     ) {
         self.outputHandler = outputHandler
-        self.backend = backend
+        self.backend = backend ?? .live
         self.onClearFrame = onClearFrame
     }
 

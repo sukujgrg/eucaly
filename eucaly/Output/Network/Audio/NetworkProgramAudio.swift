@@ -207,12 +207,23 @@ final class NetworkProgramAudio {
             ProcessInfo.processInfo.endActivity(timingActivity)
         }
     }
+    private nonisolated struct MainTeardown: @unchecked Sendable {
+        let timer: Timer?
+        let video: PlayerProgramAudioSource?
+        let music: PlayerProgramAudioSource?
+        @MainActor func finish() {
+            timer?.invalidate()
+            video?.stop()
+            music?.stop()
+        }
+    }
+
     deinit {
         guard case .running(let running) = state else { return }
         running.distribution.stop()
         running.bus.stop()
         if let timingActivity = running.timingActivity { ProcessInfo.processInfo.endActivity(timingActivity) }
-        let timer = running.timer, video = running.videoSource, music = running.musicSource
-        DispatchQueue.main.async { timer?.invalidate(); video?.stop(); music?.stop() }
+        let teardown = MainTeardown(timer: running.timer, video: running.videoSource, music: running.musicSource)
+        DispatchQueue.main.async { MainActor.assumeIsolated { teardown.finish() } }
     }
 }

@@ -9,6 +9,10 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
     static let searchID = NSToolbarItem.Identifier("library.search")
     static let updateID = NSToolbarItem.Identifier("app.update")
     static let sidebarSeparatorID = NSToolbarItem.Identifier("workspace.sidebar-divider")
+    static let networkID = NSToolbarItem.Identifier("output.network")
+    static let appearanceID = NSToolbarItem.Identifier("output.appearance")
+    static let backgroundID = NSToolbarItem.Identifier("output.background")
+    static let thumbnailsID = NSToolbarItem.Identifier("workspace.thumbnails")
     let toolbar: NSToolbar
     let quickControls: OutputQuickControlsController
     let thumbnailControls: ThumbnailSettingsMenuController
@@ -33,7 +37,11 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
         let isEmpty: Bool
         let showing: Bool
     }
+    private struct SidebarChrome: Equatable {
+        let isCollapsed: Bool
+    }
     private var slidesChrome: SlidesChrome?
+    private var sidebarChrome: SidebarChrome?
 
     init(session: PresentationSession, updates: AppUpdateViewModel,
          thumbnailDefaults: UserDefaults, toggleSlides: @escaping () -> Void,
@@ -80,7 +88,7 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
             .sink { [weak self] _ in
                 guard let self, self.lifecycle.isActive else { return }
                 self.thumbnailControls.refresh()
-                if let item = self.items[.init("workspace.thumbnails")] as? NSMenuToolbarItem {
+                if let item = self.items[Self.thumbnailsID] as? NSMenuToolbarItem {
                     self.thumbnailControls.apply(to: item)
                 }
             }.store(in: &observations)
@@ -150,8 +158,8 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
         // Spacers separate titled Network/Background from icon-only Appearance/
         // Thumbnails so Liquid Glass does not merge text and symbol actions.
         var result: [NSToolbarItem.Identifier] = [.flexibleSpace, Self.sidebarID, Self.sidebarSeparatorID,
-            .init("output.network"), .space,
-            .init("output.appearance"), .space, .init("output.background"), .space, .init("workspace.thumbnails"),
+            Self.networkID, .space,
+            Self.appearanceID, .space, Self.backgroundID, .space, Self.thumbnailsID,
             .flexibleSpace, Self.searchID, .space, Self.slidesID]
         if updates.state.availableVersion != nil { result += [.space, Self.updateID] }
         return result
@@ -172,26 +180,37 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
         // App-owned identifiers are required for explicit command targets.
         // AppKit owns reserved identifiers such as .toggleSidebar and bypasses
         // this factory, routing those actions through the first responder.
-        // Normal NSToolbarItem buttons still receive native glass and layout.
+        // Setting isBordered gives standard NSToolbarItems their Liquid Glass
+        // button platter and native spacing beside tracking separators.
         if identifier == Self.sidebarID || identifier == Self.slidesID || identifier == Self.searchID || identifier == Self.updateID {
             let item = NSToolbarItem(itemIdentifier: identifier)
+            item.isBordered = true
             item.target = self
             switch identifier {
             case Self.sidebarID:
-                item.label = "Hide Sidebar"; item.image = NSImage(systemSymbolName: "sidebar.left", accessibilityDescription: nil)
+                item.image = NSImage(systemSymbolName: "sidebar.left", accessibilityDescription: nil)
                 item.action = #selector(toggleSidebar(_:))
+                let chrome = sidebarChromeState()
+                sidebarChrome = chrome
+                applySidebarChrome(chrome, to: item)
             case Self.slidesID:
-                item.label = "Show Slides"; item.image = NSImage(systemSymbolName: "rectangle", accessibilityDescription: nil)
-                item.action = #selector(toggleSlides(_:)); item.style = .prominent
+                item.action = #selector(toggleSlides(_:))
+                item.style = .prominent
+                let chrome = slidesChromeState()
+                slidesChrome = chrome
+                applySlidesChrome(chrome, to: item)
             case Self.updateID:
                 item.label = "Update available: eucaly " + (updates.state.availableVersion ?? "")
+                item.paletteLabel = item.label
                 item.image = NSImage(systemSymbolName: "arrow.down.circle", accessibilityDescription: nil)
                 item.action = #selector(showUpdate(_:))
             default:
-                item.label = "Search Library"; item.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)
-                item.action = #selector(searchLibrary(_:)); item.toolTip = "Search Library (⌘F)"
+                item.label = "Search Library"
+                item.paletteLabel = item.label
+                item.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)
+                item.action = #selector(searchLibrary(_:))
+                item.toolTip = "Search Library (⌘F)"
             }
-            item.paletteLabel = item.label
             if identifier == Self.sidebarID || identifier == Self.searchID || identifier == Self.slidesID {
                 item.visibilityPriority = .high
             }
@@ -200,16 +219,16 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
         }
         let item: NSMenuToolbarItem
         switch identifier {
-        case .init("output.network"):
+        case Self.networkID:
             item = NSMenuToolbarItem(itemIdentifier: identifier)
             quickControls.apply(network: item)
-        case .init("output.appearance"):
+        case Self.appearanceID:
             item = NSMenuToolbarItem(itemIdentifier: identifier)
             quickControls.apply(appearance: item)
-        case .init("output.background"):
+        case Self.backgroundID:
             item = NSMenuToolbarItem(itemIdentifier: identifier)
             quickControls.apply(background: item)
-        case .init("workspace.thumbnails"):
+        case Self.thumbnailsID:
             item = NSMenuToolbarItem(itemIdentifier: identifier)
             thumbnailControls.apply(to: item)
         default: return nil
@@ -230,16 +249,10 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
 
     private func render() {
         guard lifecycle.isActive else { return }
-        let chrome = slidesChromeState()
-        if chrome != slidesChrome {
-            slidesChrome = chrome
-            let label = chrome.showing ? "Hide Slides" : "Show Slides"
-            let slides = items[Self.slidesID]
-            slides?.label = label
-            slides?.image = NSImage(systemSymbolName: chrome.showing ? "rectangle.slash" : "rectangle", accessibilityDescription: nil)
-            slides?.isEnabled = !chrome.isEmpty
-            slides?.toolTip = chrome.isEmpty ? "Load a document into Current to show slides."
-                : "\(label) (\(WorkspacePresentationCommand.toggleSlides.shortcutDescription))"
+        let nextSlidesChrome = slidesChromeState()
+        if let slides = items[Self.slidesID], nextSlidesChrome != slidesChrome {
+            slidesChrome = nextSlidesChrome
+            applySlidesChrome(nextSlidesChrome, to: slides)
         }
         syncBackgroundHostWindow()
         quickControls.render()
@@ -268,23 +281,46 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
             showing: canToggle && session.isPresenting && session.areSlidesVisible)
     }
 
+    private func applySlidesChrome(_ chrome: SlidesChrome, to item: NSToolbarItem) {
+        let label = chrome.showing ? "Hide Slides" : "Show Slides"
+        item.label = label
+        item.paletteLabel = label
+        item.image = NSImage(systemSymbolName: chrome.showing ? "rectangle.slash" : "rectangle", accessibilityDescription: nil)
+        item.isEnabled = !chrome.isEmpty
+        item.toolTip = chrome.isEmpty ? "Load a document into Current to show slides."
+            : "\(label) (\(WorkspacePresentationCommand.toggleSlides.shortcutDescription))"
+    }
+
+    private func sidebarChromeState() -> SidebarChrome {
+        SidebarChrome(isCollapsed: splitController?.splitViewItems.first?.isCollapsed ?? false)
+    }
+
+    private func applySidebarChrome(_ chrome: SidebarChrome, to item: NSToolbarItem) {
+        let label = chrome.isCollapsed ? "Show Sidebar" : "Hide Sidebar"
+        item.label = label
+        item.paletteLabel = label
+        item.toolTip = "\(label) (⌃⌘S)"
+    }
+
     private func renderSidebar() {
-        let collapsed = splitController?.splitViewItems.first?.isCollapsed ?? false
-        let label = collapsed ? "Show Sidebar" : "Hide Sidebar"
-        items[Self.sidebarID]?.label = label; items[Self.sidebarID]?.toolTip = label
+        guard let item = items[Self.sidebarID] else { return }
+        let nextChrome = sidebarChromeState()
+        guard nextChrome != sidebarChrome else { return }
+        sidebarChrome = nextChrome
+        applySidebarChrome(nextChrome, to: item)
     }
 
     private func applyMenuChrome() {
-        if let item = items[.init("output.network")] as? NSMenuToolbarItem {
+        if let item = items[Self.networkID] as? NSMenuToolbarItem {
             quickControls.apply(network: item)
         }
-        if let item = items[.init("output.appearance")] as? NSMenuToolbarItem {
+        if let item = items[Self.appearanceID] as? NSMenuToolbarItem {
             quickControls.apply(appearance: item)
         }
-        if let item = items[.init("output.background")] as? NSMenuToolbarItem {
+        if let item = items[Self.backgroundID] as? NSMenuToolbarItem {
             quickControls.apply(background: item)
         }
-        if let item = items[.init("workspace.thumbnails")] as? NSMenuToolbarItem {
+        if let item = items[Self.thumbnailsID] as? NSMenuToolbarItem {
             thumbnailControls.apply(to: item)
         }
     }
@@ -292,6 +328,7 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
     private func renderUpdate() {
         guard let item = items[Self.updateID] else { return }
         item.label = updates.state.availableVersion.map { "Update available: eucaly " + $0 } ?? "Update"
+        item.paletteLabel = item.label
         item.isEnabled = updates.state.availableVersion != nil && updates.state.canCheckForUpdates
         item.toolTip = item.isEnabled
             ? "Show update details for eucaly " + (updates.state.availableVersion ?? "")
@@ -305,10 +342,10 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
             return resolvedControlPlane.preflight(.toggleSlides(workspaceID: session.outputSourceID)) == nil
         case Self.updateID: return updates.state.availableVersion != nil && updates.state.canCheckForUpdates
         case Self.sidebarID: return splitController != nil
-        case .init("output.network"): return quickControls.network.isEnabled
-        case .init("output.appearance"): return quickControls.appearance.isEnabled
-        case .init("output.background"): return quickControls.background.isEnabled
-        case .init("workspace.thumbnails"): return thumbnailControls.chrome.isEnabled
+        case Self.networkID: return quickControls.network.isEnabled
+        case Self.appearanceID: return quickControls.appearance.isEnabled
+        case Self.backgroundID: return quickControls.background.isEnabled
+        case Self.thumbnailsID: return thumbnailControls.chrome.isEnabled
         default: return true
         }
     }

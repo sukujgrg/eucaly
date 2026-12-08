@@ -24,6 +24,7 @@ final class SidebarViewController: NSViewController {
     private var lastScrollRequestID: UUID?
     private var subscriptions: Set<AnyCancellable> = []
     private var preferenceSubscription: AnyCancellable?
+    private var chromeThemeSubscription: AnyCancellable?
     private var isApplyingSnapshot = false
     private var isDetached: Bool {
         if case .detached = lifecycle { return true }
@@ -88,15 +89,15 @@ final class SidebarViewController: NSViewController {
         preferenceSubscription = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification, object: defaults)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.restorePreferences() }
+        chromeThemeSubscription = NotificationCenter.default.publisher(for: .chromeThemeDidChange)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.refreshChromeAccent() }
         update(configuration)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override func loadView() {
-        // The native sidebar split item owns its material. Its scroll surface
-        // fills the section, including the area behind the pinned accessory.
-        view = scrollView
         scrollView.drawsBackground = false
         scrollView.borderType = .noBorder
         scrollView.hasVerticalScroller = true
@@ -110,6 +111,7 @@ final class SidebarViewController: NSViewController {
         document.translatesAutoresizingMaskIntoConstraints = false
         scrollView.documentView = document
         document.widthAnchor.constraint(equalTo: scrollView.contentView.widthAnchor).isActive = true
+        view = scrollView
 
         buildFailureNotice()
         appendDocument(failureNotice)
@@ -272,9 +274,17 @@ final class SidebarViewController: NSViewController {
         libraryTask = nil
         subscriptions.removeAll()
         preferenceSubscription = nil
+        chromeThemeSubscription = nil
         navigation.removeAllRegistrations()
         sections.values.forEach { $0.header.navigationHandler = nil }
         [libraryOutline, playlistOutline, audioOutline, windowOutline].forEach { $0.detach() }
+    }
+
+    private func refreshChromeAccent() {
+        guard !isDetached else { return }
+        for outline in [libraryOutline, playlistOutline, audioOutline, windowOutline] {
+            outline.refreshAccentColors()
+        }
     }
 
     private func observeSession() {

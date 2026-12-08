@@ -80,6 +80,33 @@ final class SettingsWindowTests: XCTestCase {
         XCTAssertFalse(descendants(NSButton.self, in: controller.settings.view).contains { $0.title == "Save" })
     }
 
+    func testGeneralAppearancePickerSelectsThemeAndPersistsThemeID() throws {
+        let fixture = NativeSettingsFixture(savedPane: "themes")
+        defer { fixture.close() }
+        let previousShared = ChromeThemeProvider.shared
+        ChromeThemeProvider.replaceSharedForTesting(fixture.themes)
+        defer { ChromeThemeProvider.replaceSharedForTesting(previousShared) }
+
+        XCTAssertEqual(fixture.controller.settings.selectedPane, .general)
+        fixture.controller.show(pane: .general)
+        let general = fixture.controller.settings.general
+        XCTAssertEqual(fixture.themes.themeID, .system)
+        XCTAssertEqual(general.themePopup.itemTitles, ["System", "Eucaly", "Ironbark", "Harbor", "Phosphor"])
+        XCTAssertEqual(general.themePopup.titleOfSelectedItem, "System")
+
+        general.themePopup.selectItem(withTitle: "Eucaly")
+        XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(general.themePopup.action), to: general.themePopup.target, from: general.themePopup))
+        XCTAssertEqual(fixture.themes.themeID, .eucaly)
+        XCTAssertEqual(fixture.defaults.string(forKey: ChromeThemeProvider.defaultsKey), "eucaly")
+        XCTAssertEqual(fixture.themes.surfaceStyle, .tokenSurface)
+
+        let light = try XCTUnwrap(NSAppearance(named: .aqua))
+        var accent: NSColor?
+        light.performAsCurrentDrawingAppearance { accent = AccentColorProvider.nsColor.usingColorSpace(.deviceRGB) }
+        let expected = try XCTUnwrap(ChromeTheme.eucaly.tokens.light.accent.usingColorSpace(.deviceRGB))
+        XCTAssertEqual(try XCTUnwrap(accent).greenComponent, expected.greenComponent, accuracy: 0.001)
+    }
+
     func testSettingsTabsUseUnifiedPresentationModeAndMountedDetailLifecycle() throws {
         let fixture = NativeSettingsFixture(savedPane: "projection")
         defer { fixture.close() }
@@ -391,6 +418,7 @@ final class SettingsWindowTests: XCTestCase {
 private final class NativeSettingsFixture {
     let suite = "NativeSettingsWindow.\(UUID())"
     let defaults: UserDefaults
+    let themes: ChromeThemeProvider
     let store: OutputProfileStore
     let outputs: OutputCoordinator
     let workspaces: OutputWorkspaceWindows
@@ -400,13 +428,21 @@ private final class NativeSettingsFixture {
     init(savedPane: String = "general") {
         defaults = UserDefaults(suiteName: suite)!
         defaults.set(savedPane, forKey: "settingsTab")
+        themes = ChromeThemeProvider(defaults: defaults)
         store = OutputProfileStore(defaults: defaults)
         outputs = OutputCoordinator(profiles: store, displays: ProjectionDisplayManager(displays: { [] }), driverFactory: { FakeOutputDriver() })
         workspaces = makeWorkspaceWindows(outputs: outputs, defaults: defaults)
         let updates = AppUpdateViewModel(driver: driver), cache = self.cache
-        let general = GeneralSettingsController(updates: updates, defaults: defaults,
+        let general = GeneralSettingsController(updates: updates, defaults: defaults, themes: themes,
             readCacheStats: { cache.stats }, clearCache: { cache.clears += 1 })
-        controller = SettingsWindowController(outputs: outputs, workspaces: workspaces, updates: updates, defaults: defaults, general: general)
+        controller = SettingsWindowController(
+            outputs: outputs,
+            workspaces: workspaces,
+            updates: updates,
+            defaults: defaults,
+            general: general,
+            themes: themes
+        )
         // Keep native lifecycle/editing behavior without offscreen transforms.
         controller.window?.animationBehavior = .none
         controller.window?.setFrameOrigin(.init(x: -10000, y: -10000))

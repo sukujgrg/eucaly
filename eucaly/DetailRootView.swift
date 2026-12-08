@@ -38,6 +38,6 @@ struct DetailRootView<EditorPane: View, PreviewPane: View, CurrentPane: View>: V
             currentPane
         }
         .padding(20)
-        .frame(minWidth: 520)
+        .frame(minWidth: WorkspaceSplitViewController.minimumDetailWidth)
     }
 }
