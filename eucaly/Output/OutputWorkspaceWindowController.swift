@@ -37,14 +37,32 @@ final class OutputWorkspaceWindows: ObservableObject {
                 editingFileURL: editorURL,
                 previewSource: flow?.previewSource
             )
+            let isSynced = controls.commands.isEditorPreviewSynced
+            let editorState: WorkspaceControlsPreviewState.EditorState
+            if controls.commands.hasUnsavedEditorChanges {
+                editorState = .dirty(
+                    sourceURL: isEditing ? editorURL : nil,
+                    isPreviewSource: isEditorPreview,
+                    isPreviewSynced: isSynced
+                )
+            } else if isEditing || isEditorPreview || !isSynced {
+                editorState = .clean(
+                    sourceURL: isEditing ? editorURL : nil,
+                    isPreviewSource: isEditorPreview,
+                    isPreviewSynced: isSynced
+                )
+            } else {
+                editorState = .inactive
+            }
+            let resourceScope: WorkspaceControlsPreviewState.ResourceScope = controls.commands.hasSecurityScopedAccess
+                ? .active(rootURL: controls.commands.securityScopedRootURL)
+                : .none
             return WorkspaceControlsPreviewState(
-                isControlsOpen: true,
-                isEditorPreviewSource: isEditorPreview,
-                isEditorPreviewSynced: controls.commands.isEditorPreviewSynced,
-                hasSecurityScopedAccess: controls.commands.hasSecurityScopedAccess,
-                securityScopedRootURL: controls.commands.securityScopedRootURL,
-                editorSourceURL: isEditing ? editorURL : nil
+                lifecycle: .open(editor: editorState, resourceScope: resourceScope)
             )
+        },
+        endCleanEditorForPreview: { [weak self] id, hasSlides in
+            self?.controllers[id]?.commands.applyCleanRemotePreviewCompletion(hasSlides: hasSlides)
         }
     )
     var windows: [UUID: NSWindow] { controllers.compactMapValues(\.window) }

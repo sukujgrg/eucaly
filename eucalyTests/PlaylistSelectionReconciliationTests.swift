@@ -87,7 +87,7 @@ final class PlaylistSelectionReconciliationTests: XCTestCase {
                 titleForURL: { $0.lastPathComponent }
             )))
         }
-        let document = root.appendingPathComponent("Playlist/playlist.json")
+        let document = PlaylistStore.playlistDocumentURL(for: store.workspaceID, in: root)
         let originalDocument = try Data(contentsOf: document)
         let staleID = UUID()
         for mask in 0..<(1 << ordered.count) {
@@ -146,7 +146,7 @@ final class PlaylistSelectionReconciliationTests: XCTestCase {
             url: root.appendingPathComponent("Second.txt"), after: nil, titleForURL: { $0.lastPathComponent }))
         let before = PlaylistSelectionReconciliation(
             selectedIDs: [first, primary], primaryID: primary, availableIDs: Set(store.entries.map(\.id)))
-        let document = root.appendingPathComponent("Playlist/playlist.json")
+        let document = PlaylistStore.playlistDocumentURL(for: store.workspaceID, in: root)
         let unreadable = Data("not a readable playlist".utf8)
         try unreadable.write(to: document)
         XCTAssertFalse(store.remove(ids: [primary], titleForURL: { $0.lastPathComponent }))
@@ -155,6 +155,93 @@ final class PlaylistSelectionReconciliationTests: XCTestCase {
         XCTAssertEqual(after, before)
         XCTAssertEqual(try Data(contentsOf: document), unreadable)
         XCTAssertNotNil(store.lastError)
+    }
+
+    @MainActor
+    func testPreviewStatePlaylistCueDispositionExhaustiveMatrix() {
+        let doc = PresentationDocument.slides(LyricsParser.parseDocument("Verse\nHello").slides)
+        let sampleURL = URL(fileURLWithPath: "/tmp/song.txt")
+        let contents: [(String, PresentationFlowController.PreviewContentState, PresentationFlowController.PreviewState.PlaylistCueDisposition)] = [
+            ("empty.none", .empty(source: .none), .clearPlaylistCue),
+            ("empty.files", .empty(source: .files([sampleURL])), .clearPlaylistCue),
+            ("empty.window", .empty(source: .window(1)), .clearPlaylistCue),
+            ("empty.lyrics", .empty(source: .lyrics), .clearPlaylistCue),
+            ("loaded.none", .loaded(document: doc, source: .none), .clearPlaylistCue),
+            ("loaded.files", .loaded(document: doc, source: .files([sampleURL])), .retainPlaylistCue),
+            ("loaded.window", .loaded(document: doc, source: .window(1)), .clearPlaylistCue),
+            ("loaded.lyrics", .loaded(document: doc, source: .lyrics), .clearPlaylistCue),
+            ("unavailable", .unavailable(message: "Missing"), .retainPlaylistCue),
+        ]
+        for (name, content, expected) in contents {
+            let settled = PresentationFlowController.PreviewState(content: content, pendingLoad: nil)
+            XCTAssertEqual(settled.playlistCueDisposition, expected, "settled \(name)")
+
+            let pendingFiles = PresentationFlowController.PreviewState(
+                content: content,
+                pendingLoad: .init(source: .files([sampleURL]))
+            )
+            XCTAssertEqual(pendingFiles.playlistCueDisposition, .retainPlaylistCue, "pending files over \(name)")
+
+            for clearingSource in [
+                PresentationFlowController.PreviewSource.none,
+                .window(9),
+                .lyrics,
+            ] {
+                let pendingOther = PresentationFlowController.PreviewState(
+                    content: content,
+                    pendingLoad: .init(source: clearingSource)
+                )
+                XCTAssertEqual(pendingOther.playlistCueDisposition, .clearPlaylistCue, "pending \(clearingSource) over \(name)")
+            }
+        }
+    }
+
+    @MainActor
+    func testUnifiedSelectionAndUnavailableCueRemovalAndDraftToPreviewClearing() throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let song = root.appendingPathComponent("Song.txt")
+        let missing = root.appendingPathComponent("Missing.txt")
+        try "Verse\nHello".write(to: song, atomically: true, encoding: .utf8)
+
+        let outputs = OutputCoordinator(
+            profiles: OutputProfileStore(defaults: nil),
+            displays: ProjectionDisplayManager(displays: { [] })
+        )
+        outputs.configurePlaylistLibraryRoot(root)
+        let store = outputs.playlistStore(workspace: OutputWorkspaceRecord.primaryID)
+        let flow = outputs.program(OutputWorkspaceRecord.primaryID).flow
+
+        let songID = try XCTUnwrap(store.add(url: song, after: nil, titleForURL: { $0.lastPathComponent }))
+        let missingID = try XCTUnwrap(store.add(url: missing, after: nil, titleForURL: { $0.lastPathComponent }))
+
+        // Cue missing entry and show unavailable preview -> cue retained.
+        store.setSelection(.playlist(primary: missingID, entryIDs: [missingID]))
+        flow.showUnavailablePreview("Missing")
+        XCTAssertEqual(store.cuedEntryID, missingID)
+
+        // Removing missing entry clears cue with no stuck highlight.
+        XCTAssertTrue(store.remove(ids: [missingID], titleForURL: { $0.lastPathComponent }))
+        XCTAssertNil(store.cuedEntryID)
+        XCTAssertEqual(store.selection, .none)
+
+        // Cue song entry -> clearPreviewDocument clears cue.
+        store.setSelection(.playlist(primary: songID, entryIDs: [songID]))
+        XCTAssertEqual(store.cuedEntryID, songID)
+        flow.clearPreviewDocument()
+        XCTAssertNil(store.cuedEntryID)
+        XCTAssertEqual(store.selection, .none)
+
+        // Cue song entry -> setting .lyrics (e.g. Draft -> Preview) clears cue.
+        store.setSelection(.playlist(primary: songID, entryIDs: [songID]))
+        flow.setPreviewSource(.lyrics)
+        XCTAssertNil(store.cuedEntryID)
+        XCTAssertEqual(store.selection, .none)
+
+        // Library selection is untouched when flow clears.
+        store.setSelection(.library(primary: song, urls: [song]))
+        flow.clearPreviewDocument()
+        XCTAssertEqual(store.selection, .library(primary: song.standardizedFileURL, urls: [song.standardizedFileURL]))
     }
 
     private func makeRoot() throws -> URL {

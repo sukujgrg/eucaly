@@ -25,6 +25,10 @@ final class PlainTextEditorFocusController {
         return window.makeFirstResponder(nil)
     }
 
+    var hasMarkedText: Bool {
+        (textView as? LyricsTextView)?.hasMarkedText() == true
+    }
+
     @discardableResult
     func formatLyrics() -> Bool {
         (textView as? LyricsTextView)?.formatLyrics() ?? false

@@ -93,8 +93,11 @@ public struct ContentView: View {
     @ObservedObject private var projectionDisplays: ProjectionDisplayManager
     @StateObject private var flow: PresentationFlowController
     @State private var libraryProjection = LibraryProjectionState()
-    @State private var workspaceSelection: WorkspaceSidebarSelection = .none
-    @StateObject private var playlistStore: PlaylistStore
+    @ObservedObject private var playlistStore: PlaylistStore
+    private var workspaceSelection: WorkspaceSidebarSelection {
+        get { playlistStore.selection }
+        nonmutating set { playlistStore.setSelection(newValue) }
+    }
     @AppStorage("libraryRootPath") private var libraryRootPath: String = ""
     @AppStorage("libraryRootBookmark") private var libraryRootBookmark: String = ""
     @AppStorage("thumbnailScale") private var thumbnailScale: Double = 1.0
@@ -111,7 +114,6 @@ public struct ContentView: View {
     @StateObject private var screenCaptureManager = ScreenCaptureManager.shared
     @EnvironmentObject private var appUpdateViewModel: AppUpdateViewModel
     @State private var isEditorPreviewAreaCollapsed: Bool = false
-    private let playlistDirectoryName = "Playlist"
     private let windowCaptureFrameRateOptions = [24, 30, 60]
     private let libraryFileScanner = LibraryFileScannerService()
 
@@ -137,7 +139,7 @@ public struct ContentView: View {
         self.controlPreferences = controlPreferences
         self.libraryInventory = libraryInventory ?? .shared
         _librarySearch = State(initialValue: librarySearch ?? LibrarySearchModel())
-        _playlistStore = StateObject(wrappedValue: playlistStore ?? .shared)
+        _playlistStore = ObservedObject(wrappedValue: playlistStore ?? session.outputCoordinator.playlistStore(workspace: session.outputSourceID))
         _session = StateObject(wrappedValue: session)
         _flow = StateObject(wrappedValue: session.outputCoordinator.program(session.outputSourceID).flow)
         _outputProfiles = ObservedObject(wrappedValue: session.outputCoordinator.profiles)
@@ -228,8 +230,18 @@ public struct ContentView: View {
                                                  canSaveLyrics: { hasActiveEditorPane && canSaveEditorContent },
                                                  isEditingLyrics: { hasActiveEditorPane },
                                                  isEditorPreviewSynced: { lyricsEditor.isPreviewSynchronized },
+                                                 hasUnsavedEditorChanges: {
+                                                     lyricsEditor.isDirty || (lyricsEditor.isEditing && lyricsEditorFocusController.hasMarkedText)
+                                                 },
                                                  hasSecurityScopedAccess: { libraryProjection.hasActiveSecurityScopedAccess },
                                                  securityScopedRootURL: { securityScopedRoot },
+                                                 didCompleteCleanRemotePreview: { hasSlides in
+                                                     lyricsEditor.endEditing()
+                                                     if hasSlides {
+                                                         isEditorPreviewAreaCollapsed = false
+                                                     }
+                                                     newFileWarning = nil
+                                                 },
                                                  didRemoveFile: handleRemovedLibraryFile)
                     .frame(width: 0, height: 0)
             )
@@ -295,6 +307,9 @@ public struct ContentView: View {
         }
         .onChange(of: playlistStore.entries) { _, _ in
             reconcilePlaylistSelection()
+        }
+        .onChange(of: playlistStore.selection) { _, _ in
+            importState.supersedeIntent()
         }
         .onChange(of: session.backgroundAudioURL) { _, newValue in
             selectedAudioURL = newValue?.standardizedFileURL
@@ -952,6 +967,7 @@ public struct ContentView: View {
         librarySearch.setScopeFiles(state.previewLibraryFiles)
         if !titlesUnchanged {
             libraryProjection.fileDisplayNames.merge(state.displayNames) { _, new in new }
+            session.outputCoordinator.mergePlaylistDisplayNames(state.displayNames)
         }
         if !listsUnchanged || !titlesUnchanged {
             libraryProjection.revision &+= 1
@@ -968,55 +984,22 @@ public struct ContentView: View {
 
     private func loadSelectedFiles(_ urls: [URL], preSkippedTitles: [String] = []) {
         let ordered = urls.map(\.standardizedFileURL)
-        guard !ordered.isEmpty else {
-            lyricsEditor.endEditing()
-            if preSkippedTitles.isEmpty {
-                clearPreviewDocument()
-            } else if preSkippedTitles.count == 1 {
-                flow.showUnavailablePreview("Couldn’t load \(preSkippedTitles[0]).")
-            } else {
-                flow.showUnavailablePreview("Couldn’t load \(preSkippedTitles.count) selected items.")
-            }
-            return
+        if !ordered.isEmpty {
+            guard ordered.allSatisfy({ permitFileUse($0) }) else { return }
+            newFileWarning = nil
         }
-        guard ordered.allSatisfy({ permitFileUse($0) }) else { return }
-        let source = PreviewSource.files(ordered)
-        let token = beginPreviewLoad(to: source)
-        newFileWarning = nil
-        DispatchQueue.global(qos: .userInitiated).async {
-            let composed = PresentationDocumentComposer.compose(urls: ordered)
-            DispatchQueue.main.async {
-                guard completePreviewLoad(token: token, source: source) else { return }
-                var skipped = preSkippedTitles
-                skipped.append(contentsOf: composed.skippedTitles)
-                if composed.document.isEmpty {
-                    lyricsEditor.endEditing()
-                    let message: String
-                    if skipped.count == 1 {
-                        message = "Couldn’t load \(skipped[0])."
-                    } else if skipped.isEmpty {
-                        message = "Couldn’t load the selected items."
-                    } else {
-                        message = "Couldn’t load \(skipped.count) selected items."
-                    }
-                    flow.showUnavailablePreview(message)
-                    return
+        session.outputCoordinator.stagePreviewFiles(
+            ordered,
+            workspace: session.outputSourceID,
+            preSkippedTitles: preSkippedTitles,
+            origin: .localSelection,
+            onCommit: { hasSlides in
+                lyricsEditor.endEditing()
+                if hasSlides {
+                    isEditorPreviewAreaCollapsed = false
                 }
-                let notice: String?
-                if skipped.isEmpty {
-                    notice = nil
-                } else if skipped.count == 1 {
-                    notice = "Couldn’t load \(skipped[0])."
-                } else {
-                    notice = "Couldn’t load \(skipped.count) selected items."
-                }
-                applyPreviewDocumentLoad(
-                    composed.document,
-                    notice: notice,
-                    soleLyricsURL: composed.soleLyricsURL
-                )
             }
-        }
+        )
     }
 
     private func applyPreviewDocumentLoad(
@@ -1128,22 +1111,16 @@ public struct ContentView: View {
         if !fm.fileExists(atPath: root.path) {
             try? fm.createDirectory(at: root, withIntermediateDirectories: true)
         }
-        ensurePlaylistDirectory(in: root)
-        playlistStore.load(fromRoot: root)
+        session.outputCoordinator.configurePlaylistLibraryRoot(root)
+        if playlistStore !== session.outputCoordinator.existingPlaylistStore(workspace: session.outputSourceID) {
+            playlistStore.load(fromRoot: root)
+        }
         libraryProjection.folderURL = root
         libraryInventory.ensureLoaded(root: root)
         if let snapshot = libraryInventory.snapshot(root: root) { applyLibraryInventory(snapshot) }
         // Load does not publish labels; refresh once after inventory titles are warm.
         refreshPlaylistSidebarTitles()
         reconcilePlaylistSelection()
-    }
-
-    private func ensurePlaylistDirectory(in root: URL) {
-        let fm = FileManager.default
-        let url = root.appendingPathComponent(playlistDirectoryName, isDirectory: true)
-        if !fm.fileExists(atPath: url.path) {
-            try? fm.createDirectory(at: url, withIntermediateDirectories: true)
-        }
     }
 
     private func displayName(for url: URL) -> String {
@@ -1225,6 +1202,17 @@ public struct ContentView: View {
     }
 
     private func loadPlaylists() {
+        if playlistStore === session.outputCoordinator.existingPlaylistStore(workspace: session.outputSourceID) {
+            session.outputCoordinator.configurePlaylistLibraryRoot(libraryRootURL)
+            session.outputCoordinator.reloadPlaylists()
+            reconcilePlaylistSelection()
+            if let error = playlistStore.lastError {
+                newFileWarning = error
+                return
+            }
+            refreshPlaylistSidebarTitles()
+            return
+        }
         let loaded = playlistStore.load(fromRoot: libraryRootURL)
         reconcilePlaylistSelection()
         guard loaded else {
@@ -1334,7 +1322,6 @@ public struct ContentView: View {
 
     private func refreshLibrary() {
         if let root = libraryRootURL {
-            ensurePlaylistDirectory(in: root)
             libraryProjection.folderURL = root
             loadMarkdownFiles(
                 from: root
@@ -1386,6 +1373,7 @@ public struct ContentView: View {
         let selection = change.primary
 
         if change.admitsWithoutRecomposingPreview(against: workspaceSelection) {
+            session.outputCoordinator.cancelPendingRemoteCue(workspace: session.outputSourceID)
             return true
         }
 
@@ -1640,6 +1628,9 @@ public struct ContentView: View {
             guard try LyricsEditorDraftActions.updatePreview(
                 editor: lyricsEditor, focus: lyricsEditorFocusController, flow: flow
             ) else { return false }
+            if case .playlist = workspaceSelection {
+                workspaceSelection = .none
+            }
             isEditorPreviewAreaCollapsed = false
             newFileWarning = nil
             return true
@@ -1692,6 +1683,7 @@ public struct ContentView: View {
     }
 
     private func setSidebarSelectionWithoutLoading(_ selection: SidebarSelection?) {
+        session.outputCoordinator.cancelPendingRemoteCue(workspace: session.outputSourceID)
         workspaceSelection = .single(selection)
     }
 

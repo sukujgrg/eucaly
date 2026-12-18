@@ -136,9 +136,9 @@ nonisolated final class LibraryFileActionService: @unchecked Sendable {
                 guard let components = LibraryRootPath.relativeComponents(for: source, from: root), !components.isEmpty else {
                     throw Failure.outsideRoot
                 }
-                // The supported-kind check already excludes playlist.json. Keep
-                // the reserved persistence document out of this destructive API.
-                guard components.map({ $0.lowercased() }) != ["playlist", "playlist.json"] else {
+                // The supported-kind check already excludes JSON files. Keep all
+                // reserved Playlist persistence documents out of this destructive API.
+                guard !Self.isReservedPlaylistPersistencePath(components) else {
                     throw Failure.invalidSource
                 }
                 let opened = try Self.openSource(root: root, components: components)
@@ -214,6 +214,12 @@ nonisolated final class LibraryFileActionService: @unchecked Sendable {
         } onCancel: {
             cancellation.cancel()
         }
+    }
+
+    static func isReservedPlaylistPersistencePath(_ components: [String]) -> Bool {
+        components.count == 2
+            && components[0].lowercased() == "playlist"
+            && components[1].lowercased().hasSuffix(".json")
     }
 
     private static func isLocalFile(_ url: URL) -> Bool {

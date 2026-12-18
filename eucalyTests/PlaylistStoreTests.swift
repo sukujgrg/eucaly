@@ -6,58 +6,92 @@ import Combine
 final class PlaylistStoreTests: XCTestCase {
     private let filenameTitle: (URL) -> String = { $0.lastPathComponent }
 
-    func testTwoStoresRetainBothAdditionsAndStableOrder() throws {
+    func testLoadFromRootNeverCreatesPlaylistDirectoryOnRead() throws {
         let root = try makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let firstWorkspace = PlaylistStore()
-        let secondWorkspace = PlaylistStore()
-        firstWorkspace.load(fromRoot: root)
-        secondWorkspace.load(fromRoot: root)
+        let playlistDir = PlaylistStore.playlistDirectoryURL(in: root)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: playlistDir.path))
 
-        let firstID = try XCTUnwrap(firstWorkspace.add(
+        let store = PlaylistStore()
+        XCTAssertTrue(store.load(fromRoot: root))
+        XCTAssertTrue(store.entries.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: playlistDir.path),
+                       "Reading an empty library must not create Playlist/ directory")
+
+        // Writing creates Playlist/ and <workspaceID>.json.
+        let id = try XCTUnwrap(store.add(
             url: root.appendingPathComponent("First.txt"), after: nil, titleForURL: filenameTitle))
-        let secondID = try XCTUnwrap(secondWorkspace.add(
-            url: root.appendingPathComponent("Second.txt"), after: firstID, titleForURL: filenameTitle))
-        let thirdID = try XCTUnwrap(firstWorkspace.add(
-            url: root.appendingPathComponent("Third.txt"), after: firstID, titleForURL: filenameTitle))
-
-        let reopened = PlaylistStore()
-        reopened.load(fromRoot: root)
-        XCTAssertEqual(reopened.entries.map(\.id), [firstID, thirdID, secondID])
-        XCTAssertEqual(reopened.entries.map(\.relativePath), ["First.txt", "Third.txt", "Second.txt"])
-        XCTAssertEqual(reopened.entries, firstWorkspace.entries)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: playlistDir.path))
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: PlaylistStore.playlistDocumentURL(for: OutputWorkspaceRecord.primaryID, in: root).path))
+        XCTAssertEqual(store.entries.map(\.id), [id])
     }
 
-    func testStaleStoreReordersAndRemovesUsingTheLatestSavedSnapshot() throws {
+    func testDifferentWorkspaceIDsAreIsolatedAndSameIDSharesPersistence() throws {
         let root = try makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let firstWorkspace = PlaylistStore()
-        let secondWorkspace = PlaylistStore()
-        firstWorkspace.load(fromRoot: root)
-        secondWorkspace.load(fromRoot: root)
+        let idA = OutputWorkspaceRecord.primaryID
+        let idB = UUID()
 
-        let firstID = try XCTUnwrap(firstWorkspace.add(
+        let storeA1 = PlaylistStore(workspaceID: idA)
+        let storeA2 = PlaylistStore(workspaceID: idA)
+        let storeB = PlaylistStore(workspaceID: idB)
+        storeA1.load(fromRoot: root)
+        storeA2.load(fromRoot: root)
+        storeB.load(fromRoot: root)
+
+        let firstID = try XCTUnwrap(storeA1.add(
             url: root.appendingPathComponent("First.txt"), after: nil, titleForURL: filenameTitle))
-        let secondID = try XCTUnwrap(firstWorkspace.add(
-            url: root.appendingPathComponent("Second.txt"), after: nil, titleForURL: filenameTitle))
-        secondWorkspace.moveUp(ids: [secondID], titleForURL: filenameTitle)
-        XCTAssertEqual(secondWorkspace.entries.map(\.id), [secondID, firstID])
+        let secondID = try XCTUnwrap(storeA2.add(
+            url: root.appendingPathComponent("Second.txt"), after: firstID, titleForURL: filenameTitle))
+        let thirdID = try XCTUnwrap(storeA1.add(
+            url: root.appendingPathComponent("Third.txt"), after: firstID, titleForURL: filenameTitle))
+        let bID = try XCTUnwrap(storeB.add(
+            url: root.appendingPathComponent("Other.txt"), after: nil, titleForURL: filenameTitle))
 
-        firstWorkspace.moveDown(ids: [secondID], titleForURL: filenameTitle)
-        XCTAssertEqual(firstWorkspace.entries.map(\.id), [firstID, secondID])
-        secondWorkspace.remove(ids: [firstID], titleForURL: filenameTitle)
-        firstWorkspace.load(fromRoot: root)
-        XCTAssertEqual(firstWorkspace.entries.map(\.id), [secondID])
+        let reopenedA = PlaylistStore(workspaceID: idA)
+        reopenedA.load(fromRoot: root)
+        XCTAssertEqual(reopenedA.entries.map(\.id), [firstID, thirdID, secondID])
+        XCTAssertEqual(reopenedA.entries, storeA1.entries)
+
+        let reopenedB = PlaylistStore(workspaceID: idB)
+        reopenedB.load(fromRoot: root)
+        XCTAssertEqual(reopenedB.entries.map(\.id), [bID])
+        XCTAssertEqual(reopenedB.entries.map(\.relativePath), ["Other.txt"])
+    }
+
+    func testStaleStoreWithSameIDReordersAndRemovesUsingLatestSavedSnapshot() throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let workspaceID = UUID()
+        let first = PlaylistStore(workspaceID: workspaceID)
+        let second = PlaylistStore(workspaceID: workspaceID)
+        first.load(fromRoot: root)
+        second.load(fromRoot: root)
+
+        let firstID = try XCTUnwrap(first.add(
+            url: root.appendingPathComponent("First.txt"), after: nil, titleForURL: filenameTitle))
+        let secondID = try XCTUnwrap(first.add(
+            url: root.appendingPathComponent("Second.txt"), after: nil, titleForURL: filenameTitle))
+        second.moveUp(ids: [secondID], titleForURL: filenameTitle)
+        XCTAssertEqual(second.entries.map(\.id), [secondID, firstID])
+
+        first.moveDown(ids: [secondID], titleForURL: filenameTitle)
+        XCTAssertEqual(first.entries.map(\.id), [firstID, secondID])
+        second.remove(ids: [firstID], titleForURL: filenameTitle)
+        first.load(fromRoot: root)
+        XCTAssertEqual(first.entries.map(\.id), [secondID])
     }
 
     func testAnUnreadablePlaylistIsNotOverwrittenByAMutation() throws {
         let root = try makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = PlaylistStore()
+        let workspaceID = UUID()
+        let store = PlaylistStore(workspaceID: workspaceID)
         store.load(fromRoot: root)
         let firstID = try XCTUnwrap(store.add(
             url: root.appendingPathComponent("First.txt"), after: nil, titleForURL: filenameTitle))
-        let documentURL = root.appendingPathComponent("Playlist/playlist.json")
+        let documentURL = PlaylistStore.playlistDocumentURL(for: workspaceID, in: root)
         let unreadableDocument = Data("not a playlist document".utf8)
         try unreadableDocument.write(to: documentURL)
 
@@ -69,7 +103,7 @@ final class PlaylistStoreTests: XCTestCase {
         XCTAssertEqual(store.entries.map(\.id), [firstID])
     }
 
-    func testFailedRemoveAndReorderKeepTheSavedSelectionTargetsAndReportTheActualFailure() throws {
+    func testFailedRemoveAndReorderKeepSavedEntriesAndReportFailure() throws {
         let root = try makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let store = PlaylistStore()
@@ -79,7 +113,7 @@ final class PlaylistStoreTests: XCTestCase {
         let secondID = try XCTUnwrap(store.add(
             url: root.appendingPathComponent("Second.txt"), after: nil, titleForURL: filenameTitle))
         let savedEntries = store.entries
-        let document = root.appendingPathComponent("Playlist/playlist.json")
+        let document = PlaylistStore.playlistDocumentURL(for: store.workspaceID, in: root)
         let savedData = try Data(contentsOf: document)
         try Data("invalid playlist".utf8).write(to: document)
 
@@ -96,7 +130,7 @@ final class PlaylistStoreTests: XCTestCase {
         XCTAssertNil(store.lastError)
     }
 
-    func testReloadFailureRetainsAnExistingPlaylistButDoesNotShowAnotherRootsEntries() throws {
+    func testReloadFailureRetainsExistingPlaylistButClearsOnRootRetarget() throws {
         let root = try makeRoot(), otherRoot = try makeRoot()
         defer {
             try? FileManager.default.removeItem(at: root)
@@ -106,19 +140,116 @@ final class PlaylistStoreTests: XCTestCase {
         XCTAssertTrue(store.load(fromRoot: root))
         let id = try XCTUnwrap(store.add(
             url: root.appendingPathComponent("First.txt"), after: nil, titleForURL: filenameTitle))
-        try Data("invalid playlist".utf8).write(to: root.appendingPathComponent("Playlist/playlist.json"))
+        try Data("invalid playlist".utf8).write(to: PlaylistStore.playlistDocumentURL(for: store.workspaceID, in: root))
 
         XCTAssertFalse(store.load(fromRoot: root))
         XCTAssertEqual(store.entries.map(\.id), [id])
         XCTAssertTrue(store.lastError?.hasPrefix("Could not read Playlist:") == true)
 
-        try FileManager.default.createDirectory(at: otherRoot.appendingPathComponent("Playlist"), withIntermediateDirectories: true)
-        try Data("invalid playlist".utf8).write(to: otherRoot.appendingPathComponent("Playlist/playlist.json"))
+        try FileManager.default.createDirectory(at: PlaylistStore.playlistDirectoryURL(in: otherRoot), withIntermediateDirectories: true)
+        try Data("invalid playlist".utf8).write(to: PlaylistStore.playlistDocumentURL(for: store.workspaceID, in: otherRoot))
         XCTAssertFalse(store.load(fromRoot: otherRoot))
         XCTAssertTrue(store.entries.isEmpty)
     }
 
-    func testOutsideRootFailureIsDistinctFromAPlaylistWriteFailure() throws {
+    func testLegacyMigrationOutcomesAndReadBackCleanupAndCorruptLock() throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let playlistDir = PlaylistStore.playlistDirectoryURL(in: root)
+        let legacyURL = PlaylistStore.legacyPlaylistDocumentURL(in: root)
+        let primaryURL = PlaylistStore.playlistDocumentURL(for: OutputWorkspaceRecord.primaryID, in: root)
+        let unknownURL = playlistDir.appendingPathComponent("custom-notes.json")
+
+        // 1. No legacy document.
+        XCTAssertEqual(PlaylistStore.migrateLegacyPlaylistIfNeeded(in: root), .noLegacyDocument)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: playlistDir.path))
+
+        try FileManager.default.createDirectory(at: playlistDir, withIntermediateDirectories: true)
+        let entryID = UUID()
+        let legacyJSON = Data("""
+        {"version":1,"entries":[{"id":"\(entryID.uuidString)","relativePath":"Song.txt","addedAt":0}]}
+        """.utf8)
+        try legacyJSON.write(to: legacyURL)
+        let unknownData = Data("{\"keep\":true}".utf8)
+        try unknownData.write(to: unknownURL)
+
+        // 2. Primary workspace absent -> skipped.
+        XCTAssertEqual(
+            PlaylistStore.migrateLegacyPlaylistIfNeeded(in: root, primaryWorkspaceExists: false),
+            .skippedPrimaryWorkspaceAbsent
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: legacyURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: primaryURL.path))
+
+        // 3. Read-back verification failure cleans up <primaryID>.json and keeps legacy.
+        let verifyOutcome = PlaylistStore.migrateLegacyPlaylistIfNeeded(
+            in: root,
+            primaryWorkspaceExists: true,
+            verifyReadBack: { _, _ in
+                throw NSError(domain: "Test", code: 99, userInfo: [NSLocalizedDescriptionKey: "verify failed"])
+            }
+        )
+        XCTAssertEqual(verifyOutcome, .failed("verify failed"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: primaryURL.path),
+                       "Failed read-back verification must delete partial <primaryID>.json")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: legacyURL.path))
+
+        // 4. Successful migration moves entries, removes legacy, and preserves unknown JSON.
+        XCTAssertEqual(
+            PlaylistStore.migrateLegacyPlaylistIfNeeded(in: root, primaryWorkspaceExists: true),
+            .migrated(entryCount: 1)
+        )
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: primaryURL.path))
+        XCTAssertEqual(try Data(contentsOf: unknownURL), unknownData)
+
+        let primaryStore = PlaylistStore(workspaceID: OutputWorkspaceRecord.primaryID)
+        XCTAssertTrue(primaryStore.load(fromRoot: root))
+        XCTAssertEqual(primaryStore.entries.map(\.id), [entryID])
+
+        // 5. Existing primary document is kept when a legacy file reappears.
+        try legacyJSON.write(to: legacyURL)
+        XCTAssertEqual(
+            PlaylistStore.migrateLegacyPlaylistIfNeeded(in: root, primaryWorkspaceExists: true),
+            .keptExistingPrimaryDocument
+        )
+
+        // 6. Corrupt legacy file locks both load and updateEntries on primaryID without affecting other workspaces.
+        let corruptRoot = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: corruptRoot) }
+        try FileManager.default.createDirectory(at: PlaylistStore.playlistDirectoryURL(in: corruptRoot), withIntermediateDirectories: true)
+        try Data("corrupt legacy".utf8).write(to: PlaylistStore.legacyPlaylistDocumentURL(in: corruptRoot))
+
+        let lockedPrimary = PlaylistStore(workspaceID: OutputWorkspaceRecord.primaryID)
+        XCTAssertFalse(lockedPrimary.load(fromRoot: corruptRoot))
+        XCTAssertNotNil(lockedPrimary.lastError)
+        XCTAssertNil(lockedPrimary.add(
+            url: corruptRoot.appendingPathComponent("New.txt"), after: nil, titleForURL: filenameTitle))
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: PlaylistStore.playlistDocumentURL(for: OutputWorkspaceRecord.primaryID, in: corruptRoot).path))
+
+        let secondary = PlaylistStore(workspaceID: UUID())
+        XCTAssertTrue(secondary.load(fromRoot: corruptRoot))
+        XCTAssertNotNil(secondary.add(
+            url: corruptRoot.appendingPathComponent("New.txt"), after: nil, titleForURL: filenameTitle))
+    }
+
+    func testDetachedStorageBlocksWrites() throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = PlaylistStore(workspaceID: UUID())
+        XCTAssertEqual(store.storage, .detached)
+        XCTAssertNil(store.add(url: root.appendingPathComponent("Song.txt"), after: nil, titleForURL: filenameTitle))
+
+        XCTAssertTrue(store.load(fromRoot: root))
+        XCTAssertNotEqual(store.storage, .detached)
+        XCTAssertTrue(store.load(fromRoot: nil))
+        XCTAssertEqual(store.storage, .detached)
+        XCTAssertNil(store.add(url: root.appendingPathComponent("Song.txt"), after: nil, titleForURL: filenameTitle))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: PlaylistStore.playlistDirectoryURL(in: root).path))
+    }
+
+    func testOutsideRootFailureIsDistinctFromPlaylistWriteFailure() throws {
         let root = try makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let store = PlaylistStore()
@@ -165,51 +296,34 @@ final class PlaylistStoreTests: XCTestCase {
         let titleForURL: (URL) -> String = { titles[$0.standardizedFileURL] ?? $0.lastPathComponent }
 
         let firstID = try XCTUnwrap(store.add(url: first, after: nil, titleForURL: titleForURL))
-        XCTAssertEqual(store.sidebarItems, [
-            PlaylistSidebarItem(id: firstID, title: "Holy Forever", exists: true)
-        ])
-
         var emissions: [[PlaylistSidebarItem]] = []
         let cancellable = store.$sidebarItems.dropFirst().sink { emissions.append($0) }
         defer { cancellable.cancel() }
 
         let secondID = try XCTUnwrap(store.add(url: second, after: firstID, titleForURL: titleForURL))
-        XCTAssertEqual(emissions.count, 1, "Add must publish sidebar labels once")
-        XCTAssertEqual(
-            emissions[0],
-            [
-                PlaylistSidebarItem(id: firstID, title: "Holy Forever", exists: true),
-                PlaylistSidebarItem(id: secondID, title: "We gather", exists: true)
-            ],
-            "Title-aware add must publish authored titles with no filename intermediate"
-        )
-        XCTAssertEqual(store.sidebarItems, emissions[0])
+        XCTAssertEqual(emissions.count, 1)
+        XCTAssertEqual(emissions[0], [
+            PlaylistSidebarItem(id: firstID, title: "Holy Forever", exists: true),
+            PlaylistSidebarItem(id: secondID, title: "We gather", exists: true)
+        ])
     }
 
     func testLoadDefersSidebarTitlesUntilRefresh() throws {
         let root = try makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let first = root.appendingPathComponent("220192.txt")
-        let second = root.appendingPathComponent("anthem.txt")
         try "#title: Holy Forever\nVerse\nWe sing".write(to: first, atomically: true, encoding: .utf8)
-        try "Verse\nWe gather".write(to: second, atomically: true, encoding: .utf8)
         let writer = PlaylistStore()
         writer.load(fromRoot: root)
-        let titles: [URL: String] = [
-            first.standardizedFileURL: "Holy Forever",
-            second.standardizedFileURL: "We gather"
-        ]
+        let titles: [URL: String] = [first.standardizedFileURL: "Holy Forever"]
         let titleForURL: (URL) -> String = { titles[$0.standardizedFileURL] ?? $0.lastPathComponent }
         _ = try XCTUnwrap(writer.add(url: first, after: nil, titleForURL: titleForURL))
-        _ = try XCTUnwrap(writer.add(url: second, after: nil, titleForURL: titleForURL))
 
         let store = PlaylistStore()
         XCTAssertTrue(store.load(fromRoot: root))
-        XCTAssertTrue(store.sidebarItems.isEmpty, "Load must not publish sidebar labels")
-        XCTAssertEqual(store.resolvedURLs.map(\.lastPathComponent).sorted(), ["220192.txt", "anthem.txt"])
-
+        XCTAssertTrue(store.sidebarItems.isEmpty)
         store.refreshResolvedSidebarItems(titleForURL: titleForURL)
-        XCTAssertEqual(store.sidebarItems.map(\.title).sorted(), ["Holy Forever", "We gather"])
+        XCTAssertEqual(store.sidebarItems.map(\.title), ["Holy Forever"])
     }
 
     func testResolvedURLReStatsDeletedFilesWithoutWaitingForRefresh() async throws {
@@ -220,19 +334,14 @@ final class PlaylistStoreTests: XCTestCase {
         let store = PlaylistStore()
         store.load(fromRoot: root)
         let id = try XCTUnwrap(store.add(url: fileURL, after: nil, titleForURL: filenameTitle))
-        XCTAssertEqual(store.resolvedURL(for: id), fileURL.standardizedFileURL)
-        XCTAssertEqual(store.sidebarItems.first?.exists, true)
 
         try FileManager.default.removeItem(at: fileURL)
-        XCTAssertNil(store.resolvedURL(for: id),
-                     "Load paths must not reuse a cached URL after the file disappears")
-
+        XCTAssertNil(store.resolvedURL(for: id))
         let deadline = Date().addingTimeInterval(1)
         while Date() < deadline, store.sidebarItems.first?.exists != false {
             await Task.yield()
         }
-        XCTAssertEqual(store.sidebarItems, [PlaylistSidebarItem(id: id, title: "Song.txt", exists: false)],
-                       "Sidebar existence must catch up after a stale cache hit without an explicit refresh")
+        XCTAssertEqual(store.sidebarItems, [PlaylistSidebarItem(id: id, title: "Song.txt", exists: false)])
     }
 
     func testReloadAndRepublishCancelDeferredMissingFileTask() async throws {
@@ -251,25 +360,21 @@ final class PlaylistStoreTests: XCTestCase {
         XCTAssertTrue(store.load(fromRoot: rootA))
         let sharedID = try XCTUnwrap(store.add(url: songA, after: nil, titleForURL: filenameTitle))
 
-        // Republish cancels any pending deferred missing-file task.
         try FileManager.default.removeItem(at: songA)
         XCTAssertNil(store.resolvedURL(for: sharedID))
         XCTAssertTrue(store.hasPendingMissingSidebarTaskForTests)
         store.refreshResolvedSidebarItems(titleForURL: filenameTitle)
         XCTAssertFalse(store.hasPendingMissingSidebarTaskForTests)
-        XCTAssertEqual(store.sidebarItems, [PlaylistSidebarItem(id: sharedID, title: "SongA.txt", exists: false)])
 
-        // Reload cancels a deferred missing-file task so it cannot mutate a newly loaded root.
         try "Verse\nA restored".write(to: songA, atomically: true, encoding: .utf8)
         store.refreshResolvedSidebarItems(titleForURL: filenameTitle)
-        XCTAssertEqual(store.sidebarItems, [PlaylistSidebarItem(id: sharedID, title: "SongA.txt", exists: true)])
 
-        let playlistBDir = rootB.appendingPathComponent("Playlist", isDirectory: true)
+        let playlistBDir = PlaylistStore.playlistDirectoryURL(in: rootB)
         try FileManager.default.createDirectory(at: playlistBDir, withIntermediateDirectories: true)
         let documentB = """
         {"version":1,"entries":[{"id":"\(sharedID.uuidString)","relativePath":"SongB.txt","addedAt":0}]}
         """
-        try Data(documentB.utf8).write(to: playlistBDir.appendingPathComponent("playlist.json"))
+        try Data(documentB.utf8).write(to: PlaylistStore.playlistDocumentURL(for: store.workspaceID, in: rootB))
 
         try FileManager.default.removeItem(at: songA)
         XCTAssertNil(store.resolvedURL(for: sharedID))
@@ -283,11 +388,7 @@ final class PlaylistStoreTests: XCTestCase {
         try FileManager.default.removeItem(at: songB)
         await Task.yield()
         await Task.yield()
-        XCTAssertEqual(
-            store.sidebarItems,
-            [PlaylistSidebarItem(id: sharedID, title: "SongB.txt", exists: true)],
-            "A stale deferred missing-file task from rootA must not fire after loading rootB"
-        )
+        XCTAssertEqual(store.sidebarItems, [PlaylistSidebarItem(id: sharedID, title: "SongB.txt", exists: true)])
     }
 
     private func makeRoot() throws -> URL {

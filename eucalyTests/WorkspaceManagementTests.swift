@@ -358,6 +358,67 @@ final class WorkspaceManagementTests: XCTestCase {
         XCTAssertTrue(f.settings.window === window)
     }
 
+    func testPerWorkspacePlaylistsSurviveRenameIgnoreProfileKVOAndDetachOnDelete() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WorkspaceMgmtPlaylist-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let song = root.appendingPathComponent("Grace.txt")
+        try "Verse\nGrace".write(to: song, atomically: true, encoding: .utf8)
+
+        let suite = "WorkspaceMgmtPlaylistDefaults.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.set(root.path, forKey: "libraryRootPath")
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let profiles = OutputProfileStore(defaults: defaults)
+        let outputs = OutputCoordinator(
+            profiles: profiles,
+            displays: ProjectionDisplayManager(displays: { [] }),
+            libraryDefaults: defaults
+        )
+        let secondID = try XCTUnwrap(profiles.addWorkspace(name: "Youth"))
+        let primaryStore = outputs.playlistStore(workspace: OutputWorkspaceRecord.primaryID)
+        let secondStore = outputs.playlistStore(workspace: secondID)
+        let primaryEntry = try XCTUnwrap(primaryStore.add(url: song, after: nil, titleForURL: { $0.lastPathComponent }))
+        let secondEntry = try XCTUnwrap(secondStore.add(url: song, after: nil, titleForURL: { $0.lastPathComponent }))
+
+        // KVO ignores outputProfilesV1 and unrelated preference edits.
+        let reloadsBefore = outputs.playlists.defaultsReloadCountForTests
+        XCTAssertTrue(profiles.renameWorkspace(secondID, name: "Youth Renamed"))
+        profiles.flush()
+        defaults.set("unrelated", forKey: "someUnrelatedPreferenceKey")
+        XCTAssertEqual(outputs.playlists.defaultsReloadCountForTests, reloadsBefore,
+                       "Coordinator KVO must ignore outputProfilesV1 and unrelated keys")
+        XCTAssertEqual(secondStore.entries.map(\.id), [secondEntry],
+                       "Rename must preserve workspace playlist entries")
+
+        // Rejected delete preserves store and disk file.
+        var assigned = OutputDestinationConfiguration(
+            name: "Assigned", profileID: OutputProfile.audienceID, monitor: nil, enabled: false, workspaceID: secondID
+        )
+        assigned.ndi = .init()
+        profiles.edit { $0.destinations.append(assigned) }
+        XCTAssertFalse(outputs.deleteWorkspace(secondID))
+        let secondDocURL = PlaylistStore.playlistDocumentURL(for: secondID, in: root)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: secondDocURL.path))
+        XCTAssertNotEqual(secondStore.storage, .detached)
+
+        // Delete removes <workspaceID>.json and detaches retained store reference so late writes cannot recreate it.
+        profiles.edit { $0.destinations.removeAll { $0.id == assigned.id } }
+        XCTAssertTrue(outputs.deleteWorkspace(secondID))
+        XCTAssertNil(outputs.existingPlaylistStore(workspace: secondID))
+        XCTAssertEqual(secondStore.storage, .detached)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: secondDocURL.path))
+        XCTAssertNil(secondStore.add(url: song, after: nil, titleForURL: { $0.lastPathComponent }))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: secondDocURL.path))
+
+        // Primary playlist untouched.
+        XCTAssertEqual(primaryStore.entries.map(\.id), [primaryEntry])
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: PlaylistStore.playlistDocumentURL(for: OutputWorkspaceRecord.primaryID, in: root).path))
+    }
+
     private func silentAudio(frameCount: AVAudioFrameCount = 4800) throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("workspace-\(UUID()).wav")
         let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2))

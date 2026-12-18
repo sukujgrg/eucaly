@@ -45,7 +45,7 @@ private final class DesktopShortcutFixture: NSObject {
     let peerRow: UUID
     let index: LibraryTextSearchIndex
     let inventory: LibraryInventoryStore
-    let playlist = PlaylistStore()
+    let playlist: PlaylistStore
     let search: LibrarySearchModel
     let app: AppDelegate
     let menus: AppMenuController
@@ -107,7 +107,9 @@ private final class DesktopShortcutFixture: NSObject {
         profiles.edit { $0.destinations.append(destination) }
         peerRow = destination.id
         outputs = OutputCoordinator(profiles: profiles, displays: ProjectionDisplayManager(displays: { monitors }),
-            retainsPreparedSessions: true, driverFactory: { FakeOutputDriver() })
+            retainsPreparedSessions: true, driverFactory: { FakeOutputDriver() },
+            libraryDefaults: defaults, libraryInventory: inventory)
+        playlist = outputs.playlistStore(workspace: OutputWorkspaceRecord.primaryID)
         home = outputs.session(workspace: OutputWorkspaceRecord.primaryID)
         peer = outputs.session(workspace: peerID)
         current = LyricsParser.parseDocument("Verse\nDisposable House Current").slides
@@ -117,7 +119,7 @@ private final class DesktopShortcutFixture: NSObject {
         app = AppDelegate(settingsDefaults: defaults)
         app.outputProfiles = profiles; app.outputs = outputs
         let updates = AppUpdateViewModel(driver: WorkspaceUpdateDriver())
-        let fixtureDefaults = defaults, fixtureInventory = inventory, fixturePlaylist = playlist, fixtureSearch = search
+        let fixtureDefaults = defaults, fixtureInventory = inventory, fixtureSearch = search
         let fixtureIndex = index, homeID = home.outputSourceID
         windows = OutputWorkspaceWindows(outputs: outputs, updates: updates, defaults: fixtureDefaults,
             autosavesWindowFrames: false, contentFactory: { session, commands in
@@ -125,7 +127,7 @@ private final class DesktopShortcutFixture: NSObject {
                 let workspaceSearch = session.outputSourceID == homeID ? fixtureSearch : LibrarySearchModel(index: fixtureIndex)
                 return OutputWorkspaceWindowController.hostingController(rootView:
                     ContentView(session: session, commands: commands, workspaceMenu: menu,
-                        librarySearch: workspaceSearch, playlistStore: fixturePlaylist, libraryInventory: fixtureInventory,
+                        librarySearch: workspaceSearch, libraryInventory: fixtureInventory,
                         controlPreferences: fixtureDefaults).environmentObject(updates).defaultAppStorage(fixtureDefaults))
             })
         app.workspaceWindows = windows

@@ -293,9 +293,22 @@ final class OutputCoordinator: ObservableObject {
                 && state(for: row.id) == .eligible
         }
     }
+    enum PreviewStagingOrigin: Equatable, Sendable {
+        case localSelection
+        case remotePlaylistCue(entryID: UUID)
+    }
+
+    struct PendingRemoteCue: Equatable, Sendable {
+        let token: UUID
+        let entryID: UUID
+        let baselineSelectionGeneration: UInt64
+    }
+
     let profiles: OutputProfileStore
     let displays: ProjectionDisplayManager
     let network: any NetworkOutputDriving
+    let playlists: WorkspacePlaylistCoordinator
+    private let previewDocumentComposer: @Sendable ([URL]) -> PresentationDocumentComposer.CompositionResult
     private let retainsPreparedSessions: Bool
     private let sleepPrevention: ProjectionSleepPrevention
     private let keyWindow: @MainActor () -> NSWindow?
@@ -311,6 +324,7 @@ final class OutputCoordinator: ObservableObject {
     private var dismissedNetworkPerformance: Set<UUID> = []
     private var dismissedNetworkFailures: [UUID: String] = [:]
     private var workspaceIssues: [UUID: WorkspaceIssue] = [:]
+    private var pendingRemoteCues: [UUID: PendingRemoteCue] = [:]
     private let fileRemovalFence = FileRemovalFence()
     private enum IssueReason: Equatable { case presentation, contentAdmission, outputAction(UUID), background, assignment(UUID, ProjectionMonitorTarget), disconnected, transfer, capture, fileAction, appearanceEdit, backgroundAudioEdit }
     @Published private(set) var focusedWorkspaceID: UUID?
@@ -372,15 +386,26 @@ final class OutputCoordinator: ObservableObject {
          captureManager: ScreenCaptureManager? = nil,
          sleepPrevention: ProjectionSleepPrevention = ProjectionSleepPrevention(),
          keyWindow: @escaping @MainActor () -> NSWindow? = { NSApp.keyWindow },
-         driverFactory: @escaping @MainActor () -> any OutputDestinationDriving = { OutputWindowDestination() }) {
+         driverFactory: @escaping @MainActor () -> any OutputDestinationDriving = { OutputWindowDestination() },
+         libraryDefaults: UserDefaults? = nil,
+         libraryInventory: LibraryInventoryStore = .shared,
+         previewDocumentComposer: @escaping @Sendable ([URL]) -> PresentationDocumentComposer.CompositionResult = PresentationDocumentComposer.compose(urls:)) {
         self.profiles = profiles; self.displays = displays; self.retainsPreparedSessions = retainsPreparedSessions
         self.keyWindow = keyWindow
         self.captureManager = captureManager ?? (AppLaunchContext.isRunningTests ? nil : .shared)
         self.network = network ?? NetworkOutputRouter(); self.sleepPrevention = sleepPrevention; self.driverFactory = driverFactory
+        self.previewDocumentComposer = previewDocumentComposer
+        self.playlists = WorkspacePlaylistCoordinator(
+            defaults: libraryDefaults,
+            inventory: libraryInventory,
+            primaryWorkspaceExists: { [weak profiles] in
+                profiles?.document.workspaces.contains { $0.id == OutputWorkspaceRecord.primaryID } ?? false
+            }
+        )
         legacyMonitorTarget = displays.target
         standby = ConfidenceStandbyController(document: profiles.document, profile: { profiles.profile($0) })
         for (index, record) in profiles.document.workspaces.enumerated() {
-            programs[record.id] = OutputWorkspaceProgram(id: record.id, media: index == 0 ? media ?? OutputMediaRuntime() : OutputMediaRuntime())
+            programs[record.id] = makeProgram(id: record.id, media: index == 0 ? media ?? OutputMediaRuntime() : OutputMediaRuntime())
         }
         self.network.stateChanged = { [weak self] id, state in
             DispatchQueue.main.async { [weak self] in
@@ -399,14 +424,163 @@ final class OutputCoordinator: ObservableObject {
         profileObservation = profiles.observe { [weak self] in self?.profilesChanged() }
         captureObservation = self.captureManager?.issues.sink { [weak self] in self?.receiveWindowCaptureIssue($0) }
     }
+    private func makeProgram(id: UUID, media: OutputMediaRuntime? = nil) -> OutputWorkspaceProgram {
+        let value = OutputWorkspaceProgram(id: id, media: media ?? OutputMediaRuntime())
+        playlists.observePreviewFlow(value.flow, workspaceID: id)
+        return value
+    }
+
     func program(_ id: UUID) -> OutputWorkspaceProgram {
         if let value = programs[id] { return value }
         objectWillChange.send()
-        let value = OutputWorkspaceProgram(id: id); programs[id] = value; return value
+        let value = makeProgram(id: id); programs[id] = value; return value
     }
     /// Passive lookup: never instantiates a program, session, or standby output.
     func existingProgram(workspace id: UUID) -> OutputWorkspaceProgram? { programs[id] }
     func programPhase(workspace id: UUID) -> WorkspaceProgramPhase { programs[id]?.phase ?? .stopped }
+
+    var playlistCoordinatorDidChange: AnyPublisher<Void, Never> { playlists.didChange.eraseToAnyPublisher() }
+    var playlistLibraryRootState: WorkspacePlaylistCoordinator.LibraryRootState { playlists.rootState }
+    func existingPlaylistStore(workspace id: UUID) -> PlaylistStore? { playlists.existingStore(workspace: id) }
+    func playlistStore(workspace id: UUID) -> PlaylistStore {
+        playlists.store(workspace: id, validWorkspaces: Set(profiles.document.workspaces.map(\.id)))
+    }
+    func configurePlaylistLibraryRoot(_ root: URL?) { playlists.configureLibraryRoot(root) }
+    func reloadPlaylists() { playlists.reloadAll() }
+    func refreshPlaylistSidebarItems(workspace id: UUID? = nil, including urls: [URL] = []) {
+        playlists.refreshSidebarItems(workspace: id, including: urls)
+    }
+    func mergePlaylistDisplayNames(_ names: [URL: String]) { playlists.mergeDisplayNames(names) }
+    func pendingRemoteCue(workspace id: UUID) -> PendingRemoteCue? {
+        pendingRemoteCues[id]
+    }
+    func cancelPendingRemoteCue(workspace id: UUID) {
+        guard let pending = pendingRemoteCues.removeValue(forKey: id) else { return }
+        if let flow = programs[id]?.flow, flow.previewLoadToken == pending.token {
+            flow.cancelPreviewLoad()
+        }
+    }
+    func stagePreviewFiles(
+        _ urls: [URL],
+        workspace workspaceID: UUID,
+        preSkippedTitles: [String] = [],
+        origin: PreviewStagingOrigin,
+        canCommit: (@MainActor () -> Bool)? = nil,
+        onCommit: (@MainActor (Bool) -> Void)? = nil
+    ) {
+        guard profiles.document.workspaces.contains(where: { $0.id == workspaceID }) else { return }
+        let ordered = urls.map(\.standardizedFileURL)
+        let flow = program(workspaceID).flow
+        guard !ordered.isEmpty else {
+            switch origin {
+            case .localSelection:
+                pendingRemoteCues.removeValue(forKey: workspaceID)
+                onCommit?(false)
+                if preSkippedTitles.isEmpty {
+                    flow.clearPreviewDocument()
+                } else {
+                    flow.showUnavailablePreview(Self.unavailablePreviewMessage(skipped: preSkippedTitles))
+                }
+            case .remotePlaylistCue(let entryID):
+                guard canCommit?() != false else { return }
+                pendingRemoteCues.removeValue(forKey: workspaceID)
+                let hadWindowPreview = flow.previewContainsCaptureWindow()
+                onCommit?(false)
+                playlistStore(workspace: workspaceID).setSelection(.playlist(primary: entryID, entryIDs: [entryID]))
+                flow.showUnavailablePreview(Self.unavailablePreviewMessage(skipped: preSkippedTitles))
+                if hadWindowPreview {
+                    releaseUnusedWindowCaptureSelection()
+                }
+            }
+            return
+        }
+        guard ordered.allSatisfy({ fileAdmissionProblem(for: $0) == nil }) else { return }
+        pendingRemoteCues.removeValue(forKey: workspaceID)
+        let source = PresentationFlowController.PreviewSource.files(ordered)
+        let token = flow.beginPreviewLoad(to: source)
+        if case .remotePlaylistCue(let entryID) = origin {
+            let store = playlistStore(workspace: workspaceID)
+            pendingRemoteCues[workspaceID] = PendingRemoteCue(
+                token: token,
+                entryID: entryID,
+                baselineSelectionGeneration: store.selectionGeneration
+            )
+        }
+        let composer = self.previewDocumentComposer
+        DispatchQueue.global(qos: .userInitiated).async {
+            let composed = composer(ordered)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let clearPendingIfMatching: () -> Void = {
+                    if self.pendingRemoteCues[workspaceID]?.token == token {
+                        self.pendingRemoteCues.removeValue(forKey: workspaceID)
+                    }
+                }
+                guard self.profiles.document.workspaces.contains(where: { $0.id == workspaceID }),
+                      let flow = self.programs[workspaceID]?.flow else {
+                    clearPendingIfMatching()
+                    return
+                }
+                guard flow.previewLoadToken == token,
+                      flow.pendingPreviewSource == source else {
+                    clearPendingIfMatching()
+                    return
+                }
+                guard ordered.allSatisfy({ self.fileAdmissionProblem(for: $0) == nil }) else {
+                    clearPendingIfMatching()
+                    flow.cancelPreviewLoad()
+                    return
+                }
+                if case .remotePlaylistCue(let entryID) = origin {
+                    let store = self.playlistStore(workspace: workspaceID)
+                    guard let pending = self.pendingRemoteCues[workspaceID],
+                          pending.token == token,
+                          pending.entryID == entryID,
+                          pending.baselineSelectionGeneration == store.selectionGeneration,
+                          canCommit?() != false else {
+                        clearPendingIfMatching()
+                        flow.cancelPreviewLoad()
+                        return
+                    }
+                    self.pendingRemoteCues.removeValue(forKey: workspaceID)
+                }
+                let hadWindowPreview = flow.previewContainsCaptureWindow()
+                let skipped = preSkippedTitles + composed.skippedTitles
+                let hasSlides = !composed.document.isEmpty
+                onCommit?(hasSlides)
+                if case .remotePlaylistCue(let entryID) = origin {
+                    self.playlistStore(workspace: workspaceID).setSelection(.playlist(primary: entryID, entryIDs: [entryID]))
+                }
+                guard flow.completePreviewLoad(
+                    token: token,
+                    source: source,
+                    document: composed.document,
+                    notice: Self.partialPreviewNotice(skipped: skipped),
+                    soleLyricsURL: composed.soleLyricsURL,
+                    unavailableMessage: Self.unavailablePreviewMessage(skipped: skipped)
+                ) else { return }
+                if hadWindowPreview {
+                    self.releaseUnusedWindowCaptureSelection()
+                }
+            }
+        }
+    }
+    private static func unavailablePreviewMessage(skipped: [String]) -> String {
+        if skipped.count == 1 {
+            return "Couldn’t load \(skipped[0])."
+        } else if skipped.isEmpty {
+            return "Couldn’t load the selected items."
+        } else {
+            return "Couldn’t load \(skipped.count) selected items."
+        }
+    }
+    private static func partialPreviewNotice(skipped: [String]) -> String? {
+        guard !skipped.isEmpty else { return nil }
+        if skipped.count == 1 {
+            return "Couldn’t load \(skipped[0])."
+        }
+        return "Couldn’t load \(skipped.count) selected items."
+    }
     func isDestinationStopping(_ id: UUID) -> Bool {
         if case .stopping = network.state(id) { return true }
         return false
@@ -414,12 +588,14 @@ final class OutputCoordinator: ObservableObject {
     func makeControlPlane(
         badgeProvider: (@MainActor (UUID) -> OutputWorkspaceTabBadge)? = nil,
         controlsPreviewState: (@MainActor (UUID) -> WorkspaceControlsPreviewState)? = nil,
+        endCleanEditorForPreview: (@MainActor (UUID, Bool) -> Void)? = nil,
         requireSecurityScopeForFilePreview: Bool = false
     ) -> WorkspaceControlPlane {
         WorkspaceControlPlane(
             outputs: self,
             badgeProvider: badgeProvider,
             controlsPreviewState: controlsPreviewState,
+            endCleanEditorForPreview: endCleanEditorForPreview,
             requireSecurityScopeForFilePreview: requireSecurityScopeForFilePreview
         )
     }
@@ -532,6 +708,9 @@ final class OutputCoordinator: ObservableObject {
                 refreshMedia(state, publish: true)
             }
         }
+        if removed {
+            playlists.refreshSidebarItems()
+        }
         return FileRemovalOutcome(finished: true, remainingPendingPreviewURLsByWorkspace: remainingPendingByWorkspace)
     }
     private func currentFileURLs(in session: PresentationSession) -> Set<URL> {
@@ -588,7 +767,7 @@ final class OutputCoordinator: ObservableObject {
         }
     }
     func releaseUnusedWindowCaptureSelection(using captureManager: ScreenCaptureManager? = nil) {
-        let captureManager = captureManager ?? .shared
+        guard let captureManager = captureManager ?? self.captureManager else { return }
         captureManager.releaseUnusedWindowSelection { [weak self] in self?.retainsCapturedWindow($0) == true }
     }
     func isPlaybackRunning(workspace id: UUID) -> Bool {
@@ -613,6 +792,8 @@ final class OutputCoordinator: ObservableObject {
             state.session?.clearBackgroundAudio()
             state.retainedSession = nil
         }
+        pendingRemoteCues.removeValue(forKey: id)
+        playlists.deleteWorkspace(id)
         if audioSession?.outputSourceID == id { audioWeak = nil; retainedAudio = nil }
         workspaceIssues[id] = nil
         if focusedWorkspaceID == id { focusedWorkspaceID = profiles.document.workspaces.first?.id }

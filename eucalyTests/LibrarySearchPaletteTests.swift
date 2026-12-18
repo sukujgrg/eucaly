@@ -74,7 +74,11 @@ final class LibrarySearchPaletteTests: XCTestCase {
         try await fixture.prepareResults()
         let controller = try fixture.present()
         try await until("native query editor") { controller.searchField.currentEditor() != nil }
-        let document = fixture.directory.appendingPathComponent("Playlist/playlist.json")
+        try FileManager.default.createDirectory(
+            at: PlaylistStore.playlistDirectoryURL(in: fixture.directory),
+            withIntermediateDirectories: true
+        )
+        let document = PlaylistStore.playlistDocumentURL(for: fixture.store.workspaceID, in: fixture.directory)
         let corrupted = Data("not a playlist document".utf8)
         try corrupted.write(to: document)
         let cell = try resultCell(in: controller)

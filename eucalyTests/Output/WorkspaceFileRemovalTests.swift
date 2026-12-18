@@ -502,6 +502,51 @@ final class WorkspaceFileRemovalTests: XCTestCase {
         }
     }
 
+    func testTrashingSharedLibraryFileMarksUnopenedWorkspacePlaylistEntryUnavailable() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FileRemovalPlaylist-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let song = root.appendingPathComponent("Shared.txt")
+        try "Verse\nShared".write(to: song, atomically: true, encoding: .utf8)
+
+        let profiles = OutputProfileStore(defaults: nil)
+        let secondaryID = try XCTUnwrap(profiles.addWorkspace(name: "Secondary"))
+        let outputs = OutputCoordinator(profiles: profiles, displays: ProjectionDisplayManager(displays: { [] }))
+        outputs.configurePlaylistLibraryRoot(root)
+
+        let homeStore = outputs.playlistStore(workspace: OutputWorkspaceRecord.primaryID)
+        let secondaryStore = outputs.playlistStore(workspace: secondaryID)
+        let homeEntry = try XCTUnwrap(homeStore.add(url: song, after: nil, titleForURL: { $0.lastPathComponent }))
+        let secondaryEntry = try XCTUnwrap(secondaryStore.add(url: song, after: nil, titleForURL: { $0.lastPathComponent }))
+        XCTAssertNil(outputs.preparedSession(workspace: secondaryID))
+
+        let plane = outputs.makeControlPlane()
+        XCTAssertEqual(plane.workspaceSnapshot(workspace: secondaryID)?.playlist.items, [
+            .init(entryID: secondaryEntry, title: "Shared.txt", isAvailable: true)
+        ])
+
+        let reservation: OutputCoordinator.FileRemovalReservation
+        switch outputs.beginFileRemoval(
+            at: song,
+            requesterWorkspaceID: OutputWorkspaceRecord.primaryID,
+            matchingFile: { $0.standardizedFileURL == song.standardizedFileURL }
+        ) {
+        case .admitted(let r): reservation = r
+        case .blocked(let msg): XCTFail(msg); return
+        }
+        try FileManager.default.removeItem(at: song)
+        XCTAssertTrue(outputs.finishFileRemoval(reservation, removed: true))
+
+        XCTAssertEqual(plane.workspaceSnapshot(workspace: OutputWorkspaceRecord.primaryID)?.playlist.items, [
+            .init(entryID: homeEntry, title: "Shared.txt", isAvailable: false)
+        ])
+        XCTAssertEqual(plane.workspaceSnapshot(workspace: secondaryID)?.playlist.items, [
+            .init(entryID: secondaryEntry, title: "Shared.txt", isAvailable: false)
+        ])
+        XCTAssertNil(outputs.preparedSession(workspace: secondaryID))
+    }
+
     @MainActor private final class RealContentFixture {
         let suite = "WorkspaceFileRemovalContent.\(UUID())"
         let defaults: UserDefaults
@@ -557,7 +602,6 @@ final class WorkspaceFileRemovalTests: XCTestCase {
                             commands: commands,
                             workspaceMenu: menu,
                             librarySearch: model,
-                            playlistStore: PlaylistStore(),
                             libraryInventory: inventoryRef,
                             controlPreferences: defaultsRef
                         )

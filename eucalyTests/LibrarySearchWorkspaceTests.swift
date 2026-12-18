@@ -85,8 +85,9 @@ final class LibrarySearchWorkspaceTests: XCTestCase {
         defer { model.cancelDebounce() }
         let inventory = LibraryInventoryStore(index: index)
         lifetime.model = model; lifetime.inventory = inventory; lifetime.index = index
-        let playlist = PlaylistStore()
         let hub = LocalOutputHarness()
+        hub.outputs.configurePlaylistLibraryRoot(root)
+        let playlist = hub.outputs.playlistStore(workspace: hub.session.outputSourceID)
         hub.load("Verse\nCurrent remains live")
         _ = hub.outputs.makeControlPlane().execute(.show(workspaceID: hub.session.outputSourceID))
         let current = hub.outputs.snapshot(for: hub.nativeRow).current
@@ -273,8 +274,12 @@ final class LibrarySearchWorkspaceTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let url = root.appendingPathComponent("anthem.txt")
         try "Verse\nPlaylist song".write(to: url, atomically: true, encoding: .utf8)
-        let playlist = PlaylistStore()
-        XCTAssertTrue(playlist.load(fromRoot: root))
+        let hub = LocalOutputHarness()
+        hub.outputs.configurePlaylistLibraryRoot(root)
+        let playlist = hub.outputs.playlistStore(workspace: hub.session.outputSourceID)
+        let secondaryID = try XCTUnwrap(hub.outputs.profiles.addWorkspace(name: "Secondary"))
+        let secondaryPlaylist = hub.outputs.playlistStore(workspace: secondaryID)
+        XCTAssertTrue(secondaryPlaylist.entries.isEmpty)
         let model = LibrarySearchModel(index: LibraryTextSearchIndex(databaseURL: root.appendingPathComponent("index.sqlite")),
             debounce: {}, search: { _, files in files.map { .init(url: $0, snippet: "Playlist song") } })
         defer { model.cancelDebounce() }
@@ -283,7 +288,6 @@ final class LibrarySearchWorkspaceTests: XCTestCase {
         try await until { model.queryPhase == .completed }
         model.syncSelection(currentSelectedURL: nil, preferFirstResult: true)
 
-        let hub = LocalOutputHarness()
         hub.load("Verse\nCurrent must stay live")
         _ = hub.outputs.makeControlPlane().execute(.show(workspaceID: hub.session.outputSourceID))
         let windows = makeWorkspaceWindows(outputs: hub.outputs)
@@ -317,6 +321,7 @@ final class LibrarySearchWorkspaceTests: XCTestCase {
         let add = try XCTUnwrap(row.subviews.compactMap { $0 as? NSButton }.first)
         add.performClick(nil)
         XCTAssertEqual(playlist.entries.count, 1)
+        XCTAssertTrue(secondaryPlaylist.entries.isEmpty, "Search add in primary workspace must not mutate secondary workspace playlist")
         XCTAssertEqual(palette.feedbackLabel.stringValue, "Added anthem.txt to Playlist")
         XCTAssertEqual(model.query, "anthem")
         XCTAssertEqual(model.selectedEntry, .result(url))
