@@ -37,9 +37,43 @@ final class PresentationFlowController: ObservableObject {
     }
 
     struct PreviewState: Equatable {
+        enum PlaylistCueDisposition: Equatable, Sendable {
+            case retainPlaylistCue
+            case clearPlaylistCue
+        }
+
         var content: PreviewContentState = .empty()
         var pendingLoad: PendingPreviewLoad? = nil
         var loadToken = UUID()
+
+        /// Exhaustive disposition for whether an active Playlist cue/selection
+        /// should stay attached to Preview (no `default:` branches).
+        var playlistCueDisposition: PlaylistCueDisposition {
+            if let pendingLoad {
+                switch pendingLoad.source {
+                case .files:
+                    return .retainPlaylistCue
+                case .none, .window, .lyrics:
+                    return .clearPlaylistCue
+                }
+            }
+            switch content {
+            case .empty(let source):
+                switch source {
+                case .none, .files, .window, .lyrics:
+                    return .clearPlaylistCue
+                }
+            case .loaded(_, let source, _):
+                switch source {
+                case .files:
+                    return .retainPlaylistCue
+                case .none, .window, .lyrics:
+                    return .clearPlaylistCue
+                }
+            case .unavailable:
+                return .retainPlaylistCue
+            }
+        }
     }
 
     @Published private(set) var previewState = PreviewState()
@@ -131,7 +165,7 @@ final class PresentationFlowController: ObservableObject {
     }
 
     func previewSlide(at index: Int) -> Slide? {
-        guard let previewDocument, previewDocument.slideCount > index else { return nil }
+        guard let previewDocument, (0..<previewDocument.slideCount).contains(index) else { return nil }
         return previewDocument.slide(at: index)
     }
 
@@ -280,6 +314,40 @@ final class PresentationFlowController: ObservableObject {
             loadToken: token
         )
         return token
+    }
+
+    /// Atomically finishes a pending preview load directly into `.loaded` or
+    /// `.unavailable` without publishing an intermediate settled `.empty(.files)` state.
+    @discardableResult
+    func completePreviewLoad(
+        token: UUID,
+        source: PreviewSource,
+        document: PresentationDocument,
+        notice: String? = nil,
+        soleLyricsURL: URL? = nil,
+        unavailableMessage: String? = nil
+    ) -> Bool {
+        guard let pending = previewState.pendingLoad,
+              previewState.loadToken == token,
+              pending.source == source else { return false }
+        if document.isEmpty {
+            let message = unavailableMessage ?? "Couldn’t load \(previewSourceName(source))."
+            previewState = PreviewState(
+                content: .unavailable(message: message),
+                pendingLoad: nil,
+                loadToken: token
+            )
+            previewSelection.selectedSlideID = nil
+        } else {
+            let effectiveSource = soleLyricsURL.map(PreviewSource.file) ?? source
+            previewState = PreviewState(
+                content: .loaded(document: document, source: effectiveSource, notice: notice),
+                pendingLoad: nil,
+                loadToken: token
+            )
+            previewSelection.selectedSlideID = document.firstSlideID
+        }
+        return true
     }
 
     @discardableResult

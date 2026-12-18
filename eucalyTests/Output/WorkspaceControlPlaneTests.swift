@@ -1220,6 +1220,370 @@ final class WorkspaceControlPlaneTests: XCTestCase {
         )
     }
 
+    func testPlaylistSnapshotAndCommandCodableRoundTrips() throws {
+        let workspaceID = UUID()
+        let entryID = UUID()
+        let playlist = WorkspaceStatusSnapshot.Playlist(
+            items: [
+                .init(entryID: entryID, title: "Amazing Grace", isAvailable: true),
+                .init(entryID: UUID(), title: "Missing.txt", isAvailable: false),
+            ],
+            cuedEntryID: entryID
+        )
+        let encodedPlaylist = try JSONEncoder().encode(playlist)
+        XCTAssertEqual(try JSONDecoder().decode(WorkspaceStatusSnapshot.Playlist.self, from: encodedPlaylist), playlist)
+
+        let commands: [WorkspaceCommand] = [
+            .previewPlaylistEntry(workspaceID: workspaceID, entryID: entryID),
+            .selectPreviewSlide(workspaceID: workspaceID, index: 2),
+        ]
+        for command in commands {
+            let data = try JSONEncoder().encode(command)
+            XCTAssertEqual(try JSONDecoder().decode(WorkspaceCommand.self, from: data), command)
+        }
+
+        let rejection = WorkspaceCommandRejection.editorHasUnsavedChanges
+        let rejectionData = try JSONEncoder().encode(rejection)
+        XCTAssertEqual(try JSONDecoder().decode(WorkspaceCommandRejection.self, from: rejectionData), rejection)
+    }
+
+    func testUnopenedAndDynamicWorkspacePlaylistCueingAndStreamEmissions() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ControlPlanePlaylist-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let songA = root.appendingPathComponent("SongA.txt")
+        let songB = root.appendingPathComponent("SongB.txt")
+        let missing = root.appendingPathComponent("Missing.txt")
+        try "Verse 1\nLine A\n\nChorus\nLine B".write(to: songA, atomically: true, encoding: .utf8)
+        try "Verse 1\nSong B".write(to: songB, atomically: true, encoding: .utf8)
+
+        let f = try Fixture(); defer { f.tearDown() }
+        f.outputs.configurePlaylistLibraryRoot(root)
+
+        let dynamicID = try XCTUnwrap(f.store.addWorkspace(name: "Dynamic"))
+        let dynamicStore = f.outputs.playlistStore(workspace: dynamicID)
+        let entryA = try XCTUnwrap(dynamicStore.add(url: songA, after: nil, titleForURL: { $0.lastPathComponent }))
+        let entryMissing = try XCTUnwrap(dynamicStore.add(url: missing, after: nil, titleForURL: { $0.lastPathComponent }))
+
+        XCTAssertNil(f.outputs.preparedSession(workspace: dynamicID))
+        let plane = f.outputs.makeControlPlane()
+
+        // Snapshot exposes playlist items without instantiating session.
+        let initial = try XCTUnwrap(plane.workspaceSnapshot(workspace: dynamicID))
+        XCTAssertEqual(initial.playlist.items, [
+            .init(entryID: entryA, title: "SongA.txt", isAvailable: true),
+            .init(entryID: entryMissing, title: "Missing.txt", isAvailable: false),
+        ])
+        XCTAssertNil(initial.playlist.cuedEntryID)
+        XCTAssertNil(f.outputs.preparedSession(workspace: dynamicID))
+
+        // Unknown entry / workspace rejections.
+        XCTAssertEqual(plane.preflight(.previewPlaylistEntry(workspaceID: UUID(), entryID: entryA)).map {
+            if case .unknownWorkspace = $0 { return true }; return false
+        }, true)
+        if case .invalidArgument? = plane.preflight(.previewPlaylistEntry(workspaceID: dynamicID, entryID: UUID())) {
+            // expected
+        } else {
+            XCTFail("Expected invalidArgument for unknown entryID")
+        }
+
+        // Observe discrete snapshot stream for dynamic workspace.
+        let stream = plane.snapshotStream()
+        let streamTask = Task<[ControlPlaneSnapshot], Never> {
+            var collected: [ControlPlaneSnapshot] = []
+            for await snap in stream {
+                collected.append(snap)
+                if collected.last?.workspaces.first(where: { $0.workspaceID == dynamicID })?.playlist.cuedEntryID == entryA {
+                    break
+                }
+            }
+            return collected
+        }
+        await drainMainQueue()
+
+        // Cue missing entry -> commits synchronously with preview error.
+        let missingResult = plane.execute(.previewPlaylistEntry(workspaceID: dynamicID, entryID: entryMissing))
+        guard case .executed(let missingSnap) = missingResult else {
+            XCTFail("Expected executed for missing entry"); return
+        }
+        let dynMissing = try XCTUnwrap(missingSnap.workspaces.first { $0.workspaceID == dynamicID })
+        XCTAssertEqual(dynMissing.playlist.cuedEntryID, entryMissing)
+        XCTAssertNotNil(dynMissing.preview.error)
+        XCTAssertFalse(dynMissing.preview.isLoading)
+
+        // Cue valid entry -> starts async load, cue stays entryMissing until completion.
+        let cueResult = plane.execute(.previewPlaylistEntry(workspaceID: dynamicID, entryID: entryA))
+        XCTAssertTrue(cueResult.isExecuted)
+        XCTAssertNil(f.outputs.preparedSession(workspace: dynamicID), "Cueing Preview must never instantiate session")
+        XCTAssertFalse(f.outputs.isRunning)
+
+        let snapshots = await streamTask.value
+        let finalDyn = try XCTUnwrap(snapshots.last?.workspaces.first { $0.workspaceID == dynamicID })
+        XCTAssertEqual(finalDyn.playlist.cuedEntryID, entryA)
+        XCTAssertEqual(finalDyn.preview.slideCount, 2)
+        XCTAssertFalse(finalDyn.preview.isLoading)
+        XCTAssertNil(f.outputs.preparedSession(workspace: dynamicID))
+
+        // selectPreviewSlide across materialized slides and invalid bounds.
+        if case .invalidArgument? = plane.preflight(.selectPreviewSlide(workspaceID: dynamicID, index: -1)) {} else {
+            XCTFail("Expected invalidArgument for negative index")
+        }
+        if case .invalidArgument? = plane.preflight(.selectPreviewSlide(workspaceID: dynamicID, index: 2)) {} else {
+            XCTFail("Expected invalidArgument for out-of-range index")
+        }
+        guard case .executed(let selectedSnap) = plane.execute(.selectPreviewSlide(workspaceID: dynamicID, index: 1)) else {
+            XCTFail("Expected selectPreviewSlide to succeed"); return
+        }
+        XCTAssertEqual(selectedSnap.workspaces.first { $0.workspaceID == dynamicID }?.preview.selectedSlideIndex, 1)
+    }
+
+    func testRemotePlaylistCueEditorDirtyMidLoadCancelAndLoadTokenRace() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ControlPlaneCueGate-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let songA = root.appendingPathComponent("SongA.txt")
+        let songB = root.appendingPathComponent("SongB.txt")
+        try "Verse\nA".write(to: songA, atomically: true, encoding: .utf8)
+        try "Verse\nB".write(to: songB, atomically: true, encoding: .utf8)
+
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let suite = "ControlPlaneCueGate.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let profiles = OutputProfileStore(defaults: defaults)
+        let outputs = OutputCoordinator(
+            profiles: profiles,
+            displays: ProjectionDisplayManager(displays: { [] }),
+            previewDocumentComposer: { urls in
+                if urls.first?.lastPathComponent == "SongA.txt" {
+                    entered.signal()
+                    _ = release.wait(timeout: .now() + 5)
+                }
+                return PresentationDocumentComposer.compose(urls: urls)
+            }
+        )
+        outputs.configurePlaylistLibraryRoot(root)
+        let homeID = OutputWorkspaceRecord.primaryID
+        let store = outputs.playlistStore(workspace: homeID)
+        let entryA = try XCTUnwrap(store.add(url: songA, after: nil, titleForURL: { $0.lastPathComponent }))
+        let entryB = try XCTUnwrap(store.add(url: songB, after: nil, titleForURL: { $0.lastPathComponent }))
+
+        var controlsState = WorkspaceControlsPreviewState(
+            lifecycle: .open(editor: .dirty(sourceURL: nil, isPreviewSource: true, isPreviewSynced: false), resourceScope: .none)
+        )
+        var cleanEditorCompletions: [Bool] = []
+        let plane = outputs.makeControlPlane(
+            controlsPreviewState: { _ in controlsState },
+            endCleanEditorForPreview: { _, hasSlides in cleanEditorCompletions.append(hasSlides) }
+        )
+
+        // 1. Dirty editor rejects preflight.
+        XCTAssertEqual(plane.preflight(.previewPlaylistEntry(workspaceID: homeID, entryID: entryA)), .editorHasUnsavedChanges)
+
+        // 2. Clean editor starts load, becomes dirty mid-load -> cancels cleanly without committing cue.
+        controlsState = WorkspaceControlsPreviewState(
+            lifecycle: .open(editor: .clean(sourceURL: nil, isPreviewSource: true, isPreviewSynced: true), resourceScope: .none)
+        )
+        guard case .executed(let loadingSnap) = plane.execute(.previewPlaylistEntry(workspaceID: homeID, entryID: entryA)) else {
+            XCTFail("Expected executed"); return
+        }
+        XCTAssertEqual(loadingSnap.workspaces.first?.preview.isLoading, true)
+        XCTAssertNil(loadingSnap.workspaces.first?.playlist.cuedEntryID, "Cue must not change while isPreviewLoading == true")
+
+        // selectPreviewSlide is rejected while loading.
+        XCTAssertEqual(plane.preflight(.selectPreviewSlide(workspaceID: homeID, index: 0)), .previewUnavailable)
+
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+        controlsState = WorkspaceControlsPreviewState(
+            lifecycle: .open(editor: .dirty(sourceURL: nil, isPreviewSource: true, isPreviewSynced: false), resourceScope: .none)
+        )
+        release.signal()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while outputs.program(homeID).flow.isPreviewLoading, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(outputs.program(homeID).flow.isPreviewLoading)
+        XCTAssertNil(store.cuedEntryID, "Cancelled mid-load cue must not flicker or commit")
+        XCTAssertTrue(cleanEditorCompletions.isEmpty)
+
+        // 3. Clean editor with captureManager == nil over existing .window preview succeeds and ends clean editor.
+        controlsState = WorkspaceControlsPreviewState(
+            lifecycle: .open(editor: .clean(sourceURL: nil, isPreviewSource: false, isPreviewSynced: true), resourceScope: .none)
+        )
+        outputs.program(homeID).flow.setPreviewSource(.window(77))
+        XCTAssertTrue(plane.execute(.previewPlaylistEntry(workspaceID: homeID, entryID: entryB)).isExecuted)
+        let deadlineB = ContinuousClock.now.advanced(by: .seconds(2))
+        while store.cuedEntryID != entryB, ContinuousClock.now < deadlineB {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(store.cuedEntryID, entryB)
+        XCTAssertEqual(cleanEditorCompletions, [true])
+    }
+
+    func testRemoteCueCancelledWhenLocalSelectionChangesOrExplicitlyCancelled() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ControlPlaneCueCancel-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let songA = root.appendingPathComponent("SongA.txt")
+        let songB = root.appendingPathComponent("SongB.txt")
+        let other = root.appendingPathComponent("Other.txt")
+        try "Verse\nA".write(to: songA, atomically: true, encoding: .utf8)
+        try "Verse\nB".write(to: songB, atomically: true, encoding: .utf8)
+        try "Verse\nOther".write(to: other, atomically: true, encoding: .utf8)
+
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let suite = "ControlPlaneCueCancel.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let outputs = OutputCoordinator(
+            profiles: OutputProfileStore(defaults: defaults),
+            displays: ProjectionDisplayManager(displays: { [] }),
+            previewDocumentComposer: { urls in
+                if urls.first?.lastPathComponent == "SongA.txt" || urls.first?.lastPathComponent == "SongB.txt" {
+                    entered.signal()
+                    _ = release.wait(timeout: .now() + 5)
+                }
+                return PresentationDocumentComposer.compose(urls: urls)
+            }
+        )
+        outputs.configurePlaylistLibraryRoot(root)
+        let homeID = OutputWorkspaceRecord.primaryID
+        let store = outputs.playlistStore(workspace: homeID)
+        let flow = outputs.program(homeID).flow
+        let entryA = try XCTUnwrap(store.add(url: songA, after: nil, titleForURL: { $0.lastPathComponent }))
+        let entryB = try XCTUnwrap(store.add(url: songB, after: nil, titleForURL: { $0.lastPathComponent }))
+        let plane = outputs.makeControlPlane()
+
+        // 1. Direct local selection change (e.g. setSelection(.library) / setSelection(.none)) invalidates pending remote cue.
+        XCTAssertTrue(plane.execute(.previewPlaylistEntry(workspaceID: homeID, entryID: entryA)).isExecuted)
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(outputs.pendingRemoteCue(workspace: homeID)?.entryID, entryA)
+        store.setSelection(.library(primary: other, urls: [other]))
+        release.signal()
+        let deadlineA = ContinuousClock.now.advanced(by: .seconds(2))
+        while flow.isPreviewLoading, ContinuousClock.now < deadlineA {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(store.selection, .library(primary: other.standardizedFileURL, urls: [other.standardizedFileURL]))
+        XCTAssertNil(store.cuedEntryID)
+        XCTAssertNil(outputs.pendingRemoteCue(workspace: homeID))
+        XCTAssertTrue(flow.previewIsEmpty)
+
+        // 2. Explicit cancelPendingRemoteCue (as called by setSidebarSelectionWithoutLoading / re-clicking same selection).
+        store.setSelection(.none)
+        XCTAssertTrue(plane.execute(.previewPlaylistEntry(workspaceID: homeID, entryID: entryB)).isExecuted)
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(outputs.pendingRemoteCue(workspace: homeID)?.entryID, entryB)
+        outputs.cancelPendingRemoteCue(workspace: homeID)
+        XCTAssertNil(outputs.pendingRemoteCue(workspace: homeID))
+        XCTAssertFalse(flow.isPreviewLoading)
+        release.signal()
+        await drainMainQueue()
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(store.selection, .none)
+        XCTAssertNil(store.cuedEntryID)
+        XCTAssertTrue(flow.previewIsEmpty)
+
+        // 3. Atomic completePreviewLoad preserves local .playlist selection from an empty Preview.
+        let localStore = outputs.playlistStore(workspace: homeID)
+        localStore.setSelection(.playlist(primary: entryA, entryIDs: [entryA]))
+        let localOutputs = OutputCoordinator(
+            profiles: OutputProfileStore(defaults: defaults),
+            displays: ProjectionDisplayManager(displays: { [] })
+        )
+        localOutputs.configurePlaylistLibraryRoot(root)
+        let localPlaylist = localOutputs.playlistStore(workspace: homeID)
+        let localFlow = localOutputs.program(homeID).flow
+        localPlaylist.setSelection(.playlist(primary: entryA, entryIDs: [entryA]))
+        XCTAssertTrue(localFlow.previewIsEmpty)
+        localOutputs.stagePreviewFiles([songA], workspace: homeID, origin: .localSelection)
+        let deadlineLocal = ContinuousClock.now.advanced(by: .seconds(2))
+        while localFlow.previewIsEmpty, ContinuousClock.now < deadlineLocal {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(localPlaylist.cuedEntryID, entryA)
+    }
+
+    func testRejectedStagePreviewFilesDoesNotOrphanInFlightRemoteCue() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ControlPlaneCueReject-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let songA = root.appendingPathComponent("SongA.txt")
+        let fenced = root.appendingPathComponent("Fenced.txt")
+        try "Verse\nA".write(to: songA, atomically: true, encoding: .utf8)
+        try "Verse\nFenced".write(to: fenced, atomically: true, encoding: .utf8)
+
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let suite = "ControlPlaneCueReject.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let outputs = OutputCoordinator(
+            profiles: OutputProfileStore(defaults: defaults),
+            displays: ProjectionDisplayManager(displays: { [] }),
+            previewDocumentComposer: { urls in
+                if urls.first?.lastPathComponent == "SongA.txt" {
+                    entered.signal()
+                    _ = release.wait(timeout: .now() + 5)
+                }
+                return PresentationDocumentComposer.compose(urls: urls)
+            }
+        )
+        outputs.configurePlaylistLibraryRoot(root)
+        let homeID = OutputWorkspaceRecord.primaryID
+        let store = outputs.playlistStore(workspace: homeID)
+        let entryA = try XCTUnwrap(store.add(url: songA, after: nil, titleForURL: { $0.lastPathComponent }))
+        let entryFenced = try XCTUnwrap(store.add(url: fenced, after: nil, titleForURL: { $0.lastPathComponent }))
+        let plane = outputs.makeControlPlane()
+
+        XCTAssertTrue(plane.execute(.previewPlaylistEntry(workspaceID: homeID, entryID: entryA)).isExecuted)
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+        let originalPending = try XCTUnwrap(outputs.pendingRemoteCue(workspace: homeID))
+
+        // 1. Empty remote cue rejected by canCommit == false must leave originalPending intact.
+        outputs.stagePreviewFiles(
+            [],
+            workspace: homeID,
+            preSkippedTitles: ["Missing.txt"],
+            origin: .remotePlaylistCue(entryID: entryFenced),
+            canCommit: { false }
+        )
+        XCTAssertEqual(outputs.pendingRemoteCue(workspace: homeID), originalPending)
+
+        // 2. Admission-blocked stage call must leave originalPending intact.
+        let reservation: OutputCoordinator.FileRemovalReservation
+        switch outputs.beginFileRemoval(
+            at: fenced,
+            requesterWorkspaceID: homeID,
+            matchingFile: { $0.standardizedFileURL == fenced.standardizedFileURL }
+        ) {
+        case .admitted(let r): reservation = r
+        case .blocked(let msg): XCTFail(msg); return
+        }
+        outputs.stagePreviewFiles(
+            [fenced],
+            workspace: homeID,
+            origin: .remotePlaylistCue(entryID: entryFenced)
+        )
+        XCTAssertEqual(outputs.pendingRemoteCue(workspace: homeID), originalPending)
+        XCTAssertTrue(outputs.finishFileRemoval(reservation, removed: false))
+
+        // Original cue completes normally.
+        release.signal()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while store.cuedEntryID != entryA, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(store.cuedEntryID, entryA)
+        XCTAssertNil(outputs.pendingRemoteCue(workspace: homeID))
+    }
+
     private func drainMainQueue() async {
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async { continuation.resume() }

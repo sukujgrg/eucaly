@@ -39,11 +39,20 @@ final class LibraryFileActionServiceTests: XCTestCase {
         let directory = fixture.root.appendingPathComponent("Directory.png")
         let unsupported = fixture.root.appendingPathComponent("Unsupported.json")
         let playlist = fixture.root.appendingPathComponent("Playlist/playlist.json")
+        let workspacePlaylist = fixture.root.appendingPathComponent("Playlist/\(OutputWorkspaceRecord.primaryID.uuidString).json")
+        let upperWorkspacePlaylist = fixture.root.appendingPathComponent("PLAYLIST/OTHER.JSON")
+        let playlistSong = fixture.root.appendingPathComponent("Playlist/Song.txt")
         try FileManager.default.createDirectory(at: prefixSibling.deletingLastPathComponent(), withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: playlist.deletingLastPathComponent(), withIntermediateDirectories: true)
-        for file in [outside, prefixSibling, unsupported, playlist] { try Data("Preserved".utf8).write(to: file) }
-        for source in [outside, prefixSibling, fixture.root, directory, unsupported, playlist,
+        for file in [outside, prefixSibling, unsupported, playlist, workspacePlaylist, playlistSong] {
+            try Data("Preserved".utf8).write(to: file)
+        }
+        XCTAssertTrue(LibraryFileActionService.isReservedPlaylistPersistencePath(["playlist", "playlist.json"]))
+        XCTAssertTrue(LibraryFileActionService.isReservedPlaylistPersistencePath(["PLAYLIST", "ABC.JSON"]))
+        XCTAssertFalse(LibraryFileActionService.isReservedPlaylistPersistencePath(["Playlist", "Song.txt"]))
+        XCTAssertFalse(LibraryFileActionService.isReservedPlaylistPersistencePath(["Playlist", "Nested", "data.json"]))
+        for source in [outside, prefixSibling, fixture.root, directory, unsupported, playlist, workspacePlaylist, upperWorkspacePlaylist,
                        try XCTUnwrap(URL(string: "https://example.invalid/Outside.png"))] {
             do {
                 _ = try await service.prepareMoveToTrash(url: source, under: fixture.root,
@@ -52,9 +61,14 @@ final class LibraryFileActionServiceTests: XCTestCase {
             } catch {}
         }
         XCTAssertTrue(calls.moved.isEmpty)
-        for file in [outside, prefixSibling, unsupported, playlist] {
+        for file in [outside, prefixSibling, unsupported, playlist, workspacePlaylist] {
             XCTAssertEqual(try Data(contentsOf: file), Data("Preserved".utf8))
         }
+        // Supported library files inside Playlist/ remain trashable.
+        let songCandidate = try await service.prepareMoveToTrash(url: playlistSong, under: fixture.root,
+                                                                 cancellation: LibraryFileActionCancellation())
+        _ = try await service.moveToTrash(songCandidate, cancellation: LibraryFileActionCancellation())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: playlistSong.path))
         XCTAssertEqual(calls.starts, calls.stops)
     }
 

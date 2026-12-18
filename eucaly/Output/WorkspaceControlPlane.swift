@@ -125,6 +125,25 @@ nonisolated struct WorkspaceStatusSnapshot: Codable, Equatable, Identifiable, Se
         let networkSourceName: String?
     }
 
+    struct PlaylistItem: Codable, Equatable, Identifiable, Sendable {
+        var id: UUID { entryID }
+        let entryID: UUID
+        let title: String
+        let isAvailable: Bool
+    }
+
+    struct Playlist: Codable, Equatable, Sendable {
+        let items: [PlaylistItem]
+        /// The *committed* playlist cue driving Preview/Sidebar selection.
+        ///
+        /// When staged remotely via `WorkspaceCommand.previewPlaylistEntry`,
+        /// this value stays unchanged while `preview.isLoading == true` and
+        /// updates atomically once composition finishes (or synchronously for
+        /// missing or scope-blocked files). Remote clients should observe
+        /// `preview.isLoading` to show an in-flight cue state.
+        let cuedEntryID: UUID?
+    }
+
     var id: UUID { workspaceID }
     let workspaceID: UUID
     let name: String
@@ -134,6 +153,7 @@ nonisolated struct WorkspaceStatusSnapshot: Codable, Equatable, Identifiable, Se
     let monitorAudioLocally: Bool
     let currentDeck: CurrentDeck
     let preview: Preview
+    let playlist: Playlist
     let video: Video
     let backgroundVisual: BackgroundVisual
     let backgroundAudio: BackgroundAudio
@@ -153,12 +173,98 @@ nonisolated struct WorkspacePlaybackProgress: Codable, Equatable, Sendable {
 /// Optional controls-window state supplied by the host UI layer so
 /// `WorkspaceControlPlane` enforces Preview Option A without depending on AppKit windows.
 nonisolated struct WorkspaceControlsPreviewState: Equatable, Sendable {
-    let isControlsOpen: Bool
-    let isEditorPreviewSource: Bool
-    let isEditorPreviewSynced: Bool
-    let hasSecurityScopedAccess: Bool
-    let securityScopedRootURL: URL?
-    let editorSourceURL: URL?
+    enum EditorState: Equatable, Sendable {
+        case inactive
+        case clean(sourceURL: URL?, isPreviewSource: Bool, isPreviewSynced: Bool)
+        case dirty(sourceURL: URL?, isPreviewSource: Bool, isPreviewSynced: Bool)
+
+        var sourceURL: URL? {
+            switch self {
+            case .inactive: nil
+            case .clean(let url, _, _), .dirty(let url, _, _): url
+            }
+        }
+
+        var isPreviewSource: Bool {
+            switch self {
+            case .inactive: false
+            case .clean(_, let isSource, _), .dirty(_, let isSource, _): isSource
+            }
+        }
+
+        var isPreviewSynced: Bool {
+            switch self {
+            case .inactive: true
+            case .clean(_, _, let isSynced), .dirty(_, _, let isSynced): isSynced
+            }
+        }
+
+        var isDirty: Bool {
+            if case .dirty = self { return true }
+            return false
+        }
+    }
+
+    enum ResourceScope: Equatable, Sendable {
+        case none
+        case active(rootURL: URL?)
+
+        var hasAccess: Bool {
+            if case .active = self { return true }
+            return false
+        }
+
+        var rootURL: URL? {
+            if case .active(let rootURL) = self { return rootURL }
+            return nil
+        }
+    }
+
+    enum Lifecycle: Equatable, Sendable {
+        case closed
+        case open(editor: EditorState, resourceScope: ResourceScope)
+    }
+
+    let lifecycle: Lifecycle
+
+    var isControlsOpen: Bool {
+        if case .open = lifecycle { return true }
+        return false
+    }
+
+    var isEditorPreviewSource: Bool {
+        if case .open(let editor, _) = lifecycle { return editor.isPreviewSource }
+        return false
+    }
+
+    var isEditorPreviewSynced: Bool {
+        if case .open(let editor, _) = lifecycle { return editor.isPreviewSynced }
+        return true
+    }
+
+    var hasSecurityScopedAccess: Bool {
+        if case .open(_, let scope) = lifecycle { return scope.hasAccess }
+        return false
+    }
+
+    var securityScopedRootURL: URL? {
+        if case .open(_, let scope) = lifecycle { return scope.rootURL }
+        return nil
+    }
+
+    var editorSourceURL: URL? {
+        if case .open(let editor, _) = lifecycle { return editor.sourceURL }
+        return nil
+    }
+
+    var hasUnsavedEditorChanges: Bool {
+        if case .open(let editor, _) = lifecycle { return editor.isDirty }
+        return false
+    }
+
+    init(lifecycle: Lifecycle) {
+        self.lifecycle = lifecycle
+    }
 
     init(
         isControlsOpen: Bool,
@@ -166,14 +272,33 @@ nonisolated struct WorkspaceControlsPreviewState: Equatable, Sendable {
         isEditorPreviewSynced: Bool,
         hasSecurityScopedAccess: Bool,
         securityScopedRootURL: URL? = nil,
-        editorSourceURL: URL? = nil
+        editorSourceURL: URL? = nil,
+        hasUnsavedEditorChanges: Bool = false
     ) {
-        self.isControlsOpen = isControlsOpen
-        self.isEditorPreviewSource = isEditorPreviewSource
-        self.isEditorPreviewSynced = isEditorPreviewSynced
-        self.hasSecurityScopedAccess = hasSecurityScopedAccess
-        self.securityScopedRootURL = securityScopedRootURL
-        self.editorSourceURL = editorSourceURL
+        guard isControlsOpen else {
+            self.lifecycle = .closed
+            return
+        }
+        let editor: EditorState
+        if hasUnsavedEditorChanges {
+            editor = .dirty(
+                sourceURL: editorSourceURL,
+                isPreviewSource: isEditorPreviewSource,
+                isPreviewSynced: isEditorPreviewSynced
+            )
+        } else if isEditorPreviewSource || !isEditorPreviewSynced || editorSourceURL != nil {
+            editor = .clean(
+                sourceURL: editorSourceURL,
+                isPreviewSource: isEditorPreviewSource,
+                isPreviewSynced: isEditorPreviewSynced
+            )
+        } else {
+            editor = .inactive
+        }
+        let resourceScope: ResourceScope = hasSecurityScopedAccess
+            ? .active(rootURL: securityScopedRootURL)
+            : .none
+        self.lifecycle = .open(editor: editor, resourceScope: resourceScope)
     }
 
     nonisolated static func isEditorPreviewSource(
@@ -196,14 +321,7 @@ nonisolated struct WorkspaceControlsPreviewState: Equatable, Sendable {
         }
     }
 
-    static let closed = Self(
-        isControlsOpen: false,
-        isEditorPreviewSource: false,
-        isEditorPreviewSynced: true,
-        hasSecurityScopedAccess: false,
-        securityScopedRootURL: nil,
-        editorSourceURL: nil
-    )
+    static let closed = Self(lifecycle: .closed)
 }
 
 // MARK: - Typed Commands & Results
@@ -223,6 +341,14 @@ nonisolated enum WorkspaceCommand: Codable, Equatable, Sendable {
     case previousSlide(workspaceID: UUID)
     case selectSlide(workspaceID: UUID, index: Int)
     case loadPreviewToCurrent(workspaceID: UUID)
+    /// Stages a workspace playlist entry into **Preview** only (never Current).
+    ///
+    /// For readable files, `snapshot.playlist.cuedEntryID` remains unchanged
+    /// while `snapshot.preview.isLoading == true` and commits atomically on
+    /// load completion. Missing or scope-blocked entries commit synchronously
+    /// with an unavailable `preview.error`.
+    case previewPlaylistEntry(workspaceID: UUID, entryID: UUID)
+    case selectPreviewSlide(workspaceID: UUID, index: Int)
 
     // Program video controls
     case toggleVideoPlayback(workspaceID: UUID)
@@ -276,6 +402,7 @@ nonisolated enum WorkspaceCommandRejection: Codable, Equatable, Sendable {
     case appearanceEditRejected(String)
     case controlsClosed
     case editorPreviewOutOfSync
+    case editorHasUnsavedChanges
     case previewUnavailable
     case operationFailed(String)
 }
@@ -310,17 +437,20 @@ final class WorkspaceControlPlane {
     let outputs: OutputCoordinator
     private let badgeProvider: (@MainActor (UUID) -> OutputWorkspaceTabBadge)?
     private let controlsPreviewState: (@MainActor (UUID) -> WorkspaceControlsPreviewState)?
+    private let endCleanEditorForPreview: (@MainActor (UUID, Bool) -> Void)?
     private let requireSecurityScopeForFilePreview: Bool
 
     init(
         outputs: OutputCoordinator,
         badgeProvider: (@MainActor (UUID) -> OutputWorkspaceTabBadge)? = nil,
         controlsPreviewState: (@MainActor (UUID) -> WorkspaceControlsPreviewState)? = nil,
+        endCleanEditorForPreview: (@MainActor (UUID, Bool) -> Void)? = nil,
         requireSecurityScopeForFilePreview: Bool = false
     ) {
         self.outputs = outputs
         self.badgeProvider = badgeProvider
         self.controlsPreviewState = controlsPreviewState
+        self.endCleanEditorForPreview = endCleanEditorForPreview
         self.requireSecurityScopeForFilePreview = requireSecurityScopeForFilePreview
     }
 
@@ -451,6 +581,34 @@ final class WorkspaceControlPlane {
 
         case .loadPreviewToCurrent(let workspaceID):
             return preflightLoadPreviewToCurrent(workspaceID)
+
+        case .previewPlaylistEntry(let workspaceID, let entryID):
+            guard workspaceExists(workspaceID) else { return .unknownWorkspace(workspaceID) }
+            if case .open(editor: .dirty, _) = controlsPreviewState?(workspaceID).lifecycle {
+                return .editorHasUnsavedChanges
+            }
+            let store = outputs.playlistStore(workspace: workspaceID)
+            guard let entry = store.entries.first(where: { $0.id == entryID }) else {
+                return .invalidArgument("Playlist entry \(entryID.uuidString) was not found.")
+            }
+            if let url = store.resolvedURL(for: entry),
+               let problem = outputs.fileAdmissionProblem(for: url) {
+                return .operationFailed(problem)
+            }
+            return nil
+
+        case .selectPreviewSlide(let workspaceID, let index):
+            guard workspaceExists(workspaceID) else { return .unknownWorkspace(workspaceID) }
+            guard let flow = outputs.existingProgram(workspace: workspaceID)?.flow,
+                  !flow.isPreviewLoading,
+                  let document = flow.previewDocument,
+                  !document.isEmpty else {
+                return .previewUnavailable
+            }
+            guard (0..<document.slideCount).contains(index) else {
+                return .invalidArgument("Preview slide index \(index) is out of range 0..<\(document.slideCount).")
+            }
+            return nil
 
         case .toggleVideoPlayback(let workspaceID),
              .playVideo(let workspaceID),
@@ -682,6 +840,54 @@ final class WorkspaceControlPlane {
                 }
             }
             session.requestCurrentProjection()
+            return .executed(snapshot())
+
+        case .previewPlaylistEntry(let workspaceID, let entryID):
+            let store = outputs.playlistStore(workspace: workspaceID)
+            guard let entry = store.entries.first(where: { $0.id == entryID }) else {
+                return .rejected(.invalidArgument("Playlist entry \(entryID.uuidString) was not found."))
+            }
+            let hasScope = (controlsPreviewState?(workspaceID).hasSecurityScopedAccess == true)
+                || outputs.playlistLibraryRootState.hasSecurityScopedAccess
+            let resolvedURL = store.resolvedURL(for: entry)
+            let isScopeBlocked = requireSecurityScopeForFilePreview && !hasScope
+            let title = URL(fileURLWithPath: entry.relativePath).lastPathComponent
+            let canCommit: @MainActor () -> Bool = { [weak self] in
+                guard let self else { return false }
+                if case .open(editor: .dirty, _) = self.controlsPreviewState?(workspaceID).lifecycle {
+                    return false
+                }
+                return true
+            }
+            let onCommit: @MainActor (Bool) -> Void = { [weak self] hasSlides in
+                self?.endCleanEditorForPreview?(workspaceID, hasSlides)
+            }
+            if let resolvedURL, !isScopeBlocked {
+                outputs.stagePreviewFiles(
+                    [resolvedURL],
+                    workspace: workspaceID,
+                    origin: .remotePlaylistCue(entryID: entryID),
+                    canCommit: canCommit,
+                    onCommit: onCommit
+                )
+            } else {
+                outputs.stagePreviewFiles(
+                    [],
+                    workspace: workspaceID,
+                    preSkippedTitles: [title],
+                    origin: .remotePlaylistCue(entryID: entryID),
+                    canCommit: canCommit,
+                    onCommit: onCommit
+                )
+            }
+            return .executed(snapshot())
+
+        case .selectPreviewSlide(let workspaceID, let index):
+            guard let flow = outputs.existingProgram(workspace: workspaceID)?.flow,
+                  let slide = flow.previewSlide(at: index) else {
+                return .rejected(.invalidArgument("Preview slide index \(index) could not be selected."))
+            }
+            flow.selectPreviewSlide(slide.id)
             return .executed(snapshot())
 
         case .toggleVideoPlayback(let workspaceID):
@@ -1083,6 +1289,28 @@ final class WorkspaceControlPlane {
             )
         }
 
+        let playlistStore = outputs.playlistStore(workspace: workspaceID)
+        let sidebarItemsByID = Dictionary(uniqueKeysWithValues: playlistStore.sidebarItems.map { ($0.id, $0) })
+        let playlistItems = playlistStore.entries.map { entry -> WorkspaceStatusSnapshot.PlaylistItem in
+            if let item = sidebarItemsByID[entry.id] {
+                return WorkspaceStatusSnapshot.PlaylistItem(
+                    entryID: entry.id,
+                    title: item.title,
+                    isAvailable: item.exists
+                )
+            }
+            let title = URL(fileURLWithPath: entry.relativePath).lastPathComponent
+            return WorkspaceStatusSnapshot.PlaylistItem(
+                entryID: entry.id,
+                title: title,
+                isAvailable: playlistStore.resolvedURL(for: entry) != nil
+            )
+        }
+        let playlist = WorkspaceStatusSnapshot.Playlist(
+            items: playlistItems,
+            cuedEntryID: playlistStore.cuedEntryID
+        )
+
         return WorkspaceStatusSnapshot(
             workspaceID: workspaceID,
             name: record.name,
@@ -1092,6 +1320,7 @@ final class WorkspaceControlPlane {
             monitorAudioLocally: record.monitorAudioLocally,
             currentDeck: currentDeck,
             preview: preview,
+            playlist: playlist,
             video: video,
             backgroundVisual: backgroundVisual,
             backgroundAudio: backgroundAudio,
@@ -1115,6 +1344,8 @@ private final class DiscreteSnapshotSubscription {
     private var coordinatorCancellables: Set<AnyCancellable> = []
     private var workspaceCancellables: [UUID: Set<AnyCancellable>] = [:]
     private var observedSessions: [UUID: ObjectIdentifier] = [:]
+    private var playlistCancellables: [UUID: Set<AnyCancellable>] = [:]
+    private var observedPlaylistStores: [UUID: ObjectIdentifier] = [:]
     private var lastSnapshot: ControlPlaneSnapshot?
     private var refreshScheduled = false
     private var cancelled = false
@@ -1130,6 +1361,7 @@ private final class DiscreteSnapshotSubscription {
         outputs.objectWillChange.sink { [weak self] _ in self?.scheduleRefresh() }.store(in: &coordinatorCancellables)
         outputs.profiles.$document.dropFirst().sink { [weak self] _ in self?.scheduleRefresh() }.store(in: &coordinatorCancellables)
         outputs.profiles.$mode.dropFirst().sink { [weak self] _ in self?.scheduleRefresh() }.store(in: &coordinatorCancellables)
+        outputs.playlistCoordinatorDidChange.sink { [weak self] _ in self?.scheduleRefresh() }.store(in: &coordinatorCancellables)
 
         refresh()
     }
@@ -1146,8 +1378,8 @@ private final class DiscreteSnapshotSubscription {
 
     private func refresh() {
         guard !cancelled, let controlPlane else { return }
-        reconcileWorkspaceObservers(outputs: controlPlane.outputs)
         let next = controlPlane.snapshot()
+        reconcileWorkspaceObservers(outputs: controlPlane.outputs)
         guard next != lastSnapshot else { return }
         lastSnapshot = next
         continuation.yield(next)
@@ -1159,7 +1391,26 @@ private final class DiscreteSnapshotSubscription {
             workspaceCancellables.removeValue(forKey: staleID)
             observedSessions.removeValue(forKey: staleID)
         }
+        for staleID in Array(playlistCancellables.keys) where !validIDs.contains(staleID) {
+            playlistCancellables.removeValue(forKey: staleID)
+            observedPlaylistStores.removeValue(forKey: staleID)
+        }
         for id in validIDs {
+            if let store = outputs.existingPlaylistStore(workspace: id) {
+                let storeID = ObjectIdentifier(store)
+                if observedPlaylistStores[id] != storeID {
+                    var playlistBag: Set<AnyCancellable> = []
+                    store.objectWillChange.sink { [weak self] _ in
+                        self?.scheduleRefresh()
+                    }.store(in: &playlistBag)
+                    playlistCancellables[id] = playlistBag
+                    observedPlaylistStores[id] = storeID
+                }
+            } else {
+                playlistCancellables.removeValue(forKey: id)
+                observedPlaylistStores.removeValue(forKey: id)
+            }
+
             // Strictly passive: only observe programs/sessions that already exist.
             guard let program = outputs.existingProgram(workspace: id) else { continue }
             let sessionID = program.session.map(ObjectIdentifier.init)
@@ -1191,5 +1442,7 @@ private final class DiscreteSnapshotSubscription {
         coordinatorCancellables.removeAll()
         workspaceCancellables.removeAll()
         observedSessions.removeAll()
+        playlistCancellables.removeAll()
+        observedPlaylistStores.removeAll()
     }
 }

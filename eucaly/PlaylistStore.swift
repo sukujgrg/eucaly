@@ -12,16 +12,17 @@ private struct PlaylistDocument: Codable {
     let entries: [PlaylistEntry]
 }
 
+nonisolated enum PlaylistLegacyMigrationOutcome: Equatable, Sendable {
+    case noLegacyDocument
+    case skippedPrimaryWorkspaceAbsent
+    case keptExistingPrimaryDocument
+    case migrated(entryCount: Int)
+    case failed(String)
+}
+
 @MainActor
 final class PlaylistStore: ObservableObject {
-    static let shared = PlaylistStore()
-
-    @Published private(set) var entries: [PlaylistEntry] = []
-    /// Sidebar rows resolved at mutation/refresh time — not during SwiftUI body eval.
-    @Published private(set) var sidebarItems: [PlaylistSidebarItem] = []
-    @Published private(set) var lastError: String?
-
-    private struct RootLocation: Equatable {
+    struct RootLocation: Equatable {
         let rootURL: URL
         let playlistDirectoryURL: URL
         let playlistDocumentURL: URL
@@ -34,54 +35,162 @@ final class PlaylistStore: ObservableObject {
         }
     }
 
-    private var location: RootLocation?
+    enum StorageState: Equatable {
+        case detached
+        case attached(RootLocation)
+    }
+
+    static let playlistDirectoryName = "Playlist"
+    static let legacyPlaylistFileName = "playlist.json"
+
+    let workspaceID: UUID
+
+    @Published private(set) var entries: [PlaylistEntry] = []
+    /// Sidebar rows resolved at mutation/refresh time — not during SwiftUI body eval.
+    @Published private(set) var sidebarItems: [PlaylistSidebarItem] = []
+    @Published private(set) var selection: WorkspaceSidebarSelection = .none
+    @Published private(set) var lastError: String?
+    private(set) var storage: StorageState = .detached
+    private(set) var selectionGeneration: UInt64 = 0
+
+    var cuedEntryID: UUID? { selection.primaryPlaylistEntryID }
+    var rootURL: URL? { location?.rootURL }
+
+    private var location: RootLocation? {
+        if case .attached(let location) = storage { return location }
+        return nil
+    }
     private var resolvedURLsByID: [UUID: URL] = [:]
     private var pendingMissingSidebarIDs: Set<UUID> = []
     private var missingSidebarTask: Task<Void, Never>?
     private var missingSidebarGeneration: UInt64 = 0
     private let fileManager = FileManager.default
-    private let playlistDirectoryName = "Playlist"
-    private let playlistFileName = "playlist.json"
+
+    init(workspaceID: UUID = OutputWorkspaceRecord.primaryID) {
+        self.workspaceID = workspaceID
+    }
 
     deinit {
         missingSidebarTask?.cancel()
     }
 
-    /// Loads entries and rebuilds the resolve map. Does not publish sidebar labels —
-    /// callers must `refreshResolvedSidebarItems` after filling inventory titles.
+    static func playlistDirectoryURL(in root: URL) -> URL {
+        root.appendingPathComponent(playlistDirectoryName, isDirectory: true)
+    }
+
+    static func playlistDocumentURL(for workspaceID: UUID, in root: URL) -> URL {
+        playlistDirectoryURL(in: root).appendingPathComponent("\(workspaceID.uuidString).json")
+    }
+
+    static func legacyPlaylistDocumentURL(in root: URL) -> URL {
+        playlistDirectoryURL(in: root).appendingPathComponent(legacyPlaylistFileName)
+    }
+
+    @discardableResult
+    static func migrateLegacyPlaylistIfNeeded(
+        in root: URL,
+        primaryWorkspaceExists: Bool = true,
+        fileManager: FileManager = .default,
+        verifyReadBack: ((URL, Data) throws -> Void)? = nil
+    ) -> PlaylistLegacyMigrationOutcome {
+        let legacyURL = legacyPlaylistDocumentURL(in: root)
+        guard fileManager.fileExists(atPath: legacyURL.path) else {
+            return .noLegacyDocument
+        }
+        guard primaryWorkspaceExists else {
+            return .skippedPrimaryWorkspaceAbsent
+        }
+        let primaryURL = playlistDocumentURL(for: OutputWorkspaceRecord.primaryID, in: root)
+        if fileManager.fileExists(atPath: primaryURL.path) {
+            return .keptExistingPrimaryDocument
+        }
+
+        let decoded: PlaylistDocument
+        do {
+            let legacyData = try Data(contentsOf: legacyURL)
+            decoded = try JSONDecoder().decode(PlaylistDocument.self, from: legacyData)
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+
+        do {
+            let encoded = try JSONEncoder().encode(PlaylistDocument(version: 1, entries: decoded.entries))
+            try fileManager.createDirectory(at: playlistDirectoryURL(in: root), withIntermediateDirectories: true)
+            try encoded.write(to: primaryURL, options: .atomic)
+            if let verifyReadBack {
+                try verifyReadBack(primaryURL, encoded)
+            } else {
+                let readBackData = try Data(contentsOf: primaryURL)
+                let readBack = try JSONDecoder().decode(PlaylistDocument.self, from: readBackData)
+                guard readBack.entries == decoded.entries else {
+                    throw NSError(
+                        domain: "PlaylistStore",
+                        code: 2,
+                        userInfo: [NSLocalizedDescriptionKey: "Migrated playlist read-back did not match legacy entries."]
+                    )
+                }
+            }
+        } catch {
+            try? fileManager.removeItem(at: primaryURL)
+            return .failed(error.localizedDescription)
+        }
+
+        do {
+            try fileManager.removeItem(at: legacyURL)
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+
+        return .migrated(entryCount: decoded.entries.count)
+    }
+
+    func setSelection(_ newSelection: WorkspaceSidebarSelection) {
+        let reconciled = newSelection.reconciledPlaylist(orderedAvailableIDs: entries.map(\.id))
+        if selection != reconciled {
+            selection = reconciled
+            selectionGeneration &+= 1
+        }
+    }
+
+    private func reconcileSelection() {
+        setSelection(selection)
+    }
+
+    /// Loads entries and rebuilds the resolve map. Never creates the `Playlist/`
+    /// directory on read. Does not publish sidebar labels — callers must
+    /// `refreshResolvedSidebarItems` after filling inventory titles.
     @discardableResult
     func load(fromRoot root: URL?) -> Bool {
         cancelPendingMissingSidebarUpdate()
         let previousRoot = location?.rootURL
         lastError = nil
         guard let root else {
-            location = nil
+            storage = .detached
             entries = []
             resolvedURLsByID = [:]
             sidebarItems = []
+            reconcileSelection()
             return true
         }
 
         let nextLocation = RootLocation(
             rootURL: root,
-            directoryName: playlistDirectoryName,
-            fileName: playlistFileName
+            directoryName: Self.playlistDirectoryName,
+            fileName: "\(workspaceID.uuidString).json"
         )
-        location = nextLocation
-
-        if !fileManager.fileExists(atPath: nextLocation.playlistDirectoryURL.path) {
-            try? fileManager.createDirectory(at: nextLocation.playlistDirectoryURL, withIntermediateDirectories: true)
-        }
+        storage = .attached(nextLocation)
 
         do {
             entries = try readEntries()
             rebuildResolvedURLs()
+            reconcileSelection()
             return true
         } catch {
             if previousRoot?.standardizedFileURL != root.standardizedFileURL {
                 entries = []
                 resolvedURLsByID = [:]
                 sidebarItems = []
+                reconcileSelection()
             }
             lastError = "Could not read Playlist: \(error.localizedDescription)"
             return false
@@ -243,11 +352,31 @@ final class PlaylistStore: ObservableObject {
     }
 
     private func readEntries() throws -> [PlaylistEntry] {
-        guard let playlistDocumentURL = location?.playlistDocumentURL else { return [] }
+        guard case .attached(let location) = storage else { return [] }
         do {
-            let data = try Data(contentsOf: playlistDocumentURL)
+            let data = try Data(contentsOf: location.playlistDocumentURL)
             return try JSONDecoder().decode(PlaylistDocument.self, from: data).entries
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            if workspaceID == OutputWorkspaceRecord.primaryID,
+               fileManager.fileExists(atPath: Self.legacyPlaylistDocumentURL(in: location.rootURL).path) {
+                switch Self.migrateLegacyPlaylistIfNeeded(
+                    in: location.rootURL,
+                    primaryWorkspaceExists: true,
+                    fileManager: fileManager
+                ) {
+                case .migrated, .keptExistingPrimaryDocument:
+                    let data = try Data(contentsOf: location.playlistDocumentURL)
+                    return try JSONDecoder().decode(PlaylistDocument.self, from: data).entries
+                case .noLegacyDocument, .skippedPrimaryWorkspaceAbsent:
+                    return []
+                case .failed(let message):
+                    throw NSError(
+                        domain: "PlaylistStore",
+                        code: 1,
+                        userInfo: [NSLocalizedDescriptionKey: message]
+                    )
+                }
+            }
             return []
         }
     }
@@ -260,7 +389,7 @@ final class PlaylistStore: ObservableObject {
         _ update: (inout [PlaylistEntry]) -> Void
     ) -> Bool {
         lastError = nil
-        guard let location else {
+        guard case .attached(let location) = storage else {
             lastError = "Set a library root before changing Playlist."
             return false
         }
@@ -272,6 +401,7 @@ final class PlaylistStore: ObservableObject {
             try data.write(to: location.playlistDocumentURL, options: .atomic)
             entries = latestEntries
             republishSidebarItems(titleForURL: titleForURL)
+            reconcileSelection()
             return true
         } catch {
             lastError = "Could not save Playlist: \(error.localizedDescription)"
