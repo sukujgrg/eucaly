@@ -1,5 +1,7 @@
 import XCTest
 import AppKit
+import ImageIO
+import UniformTypeIdentifiers
 @testable import eucaly
 
 @MainActor
@@ -47,6 +49,60 @@ final class NetworkPreparedImageTests: XCTestCase {
         XCTAssertFalse(first === loaded)
         let laterComposition = try await frame(prepared, url: url, identity: "later output refresh", loadIdentity: "workspace:2")
         XCTAssertTrue(loaded === laterComposition)
+    }
+
+    func testPreparedHDRStillToneMapsPQAbovePeakWithoutClippingHighlights() async throws {
+        func writePQPNG(leftSignal: Double, rightSignal: Double, to url: URL) throws {
+            let width = 16, height = 8
+            var pixels = [UInt16](repeating: 0, count: width * height * 4)
+            let leftCode = UInt16(round(leftSignal * 65535.0))
+            let rightCode = UInt16(round(rightSignal * 65535.0))
+            for y in 0..<height {
+                for x in 0..<width {
+                    let value = x < width / 2 ? leftCode : rightCode
+                    let idx = (y * width + x) * 4
+                    pixels[idx] = value; pixels[idx + 1] = value; pixels[idx + 2] = value; pixels[idx + 3] = 65535
+                }
+            }
+            let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.itur_2100_PQ))
+            let data = Data(bytes: pixels, count: pixels.count * MemoryLayout<UInt16>.size)
+            let provider = try XCTUnwrap(CGDataProvider(data: data as CFData))
+            let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder16Little.rawValue)
+            let cgImage = try XCTUnwrap(CGImage(width: width, height: height, bitsPerComponent: 16, bitsPerPixel: 64,
+                                                bytesPerRow: width * 8, space: space, bitmapInfo: bitmapInfo,
+                                                provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+            let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil))
+            CGImageDestinationAddImage(destination, cgImage, nil)
+            XCTAssertTrue(CGImageDestinationFinalize(destination))
+        }
+
+        // Both halves are above SDR white (400 nits ≈ 2x SDR white, 1000 nits ≈ 4.93x SDR white).
+        // Un-tone-mapped sRGB drawing clips both to 255; CIToneMapHeadroom must keep them distinct.
+        let hdrURL = FileManager.default.temporaryDirectory.appendingPathComponent("ndi-hdr-pq-still-\(UUID()).png")
+        let sdrRangeURL = FileManager.default.temporaryDirectory.appendingPathComponent("ndi-hdr-pq-below-peak-\(UUID()).png")
+        defer {
+            try? FileManager.default.removeItem(at: hdrURL)
+            try? FileManager.default.removeItem(at: sdrRangeURL)
+        }
+        try writePQPNG(leftSignal: 0.6526, rightSignal: 0.7518, to: hdrURL)
+        try writePQPNG(leftSignal: 0.3800, rightSignal: 0.5081, to: sdrRangeURL)
+
+        let prepared = OutputPreparedMedia()
+        defer { prepared.stop() }
+        let hdrResult = try await frame(prepared, url: hdrURL, identity: "hdr-pq-still")
+        XCTAssertEqual(hdrResult.surface.pixelFormat, kCVPixelFormatType_32BGRA)
+        let hdrBase = hdrResult.surface.baseAddress.assumingMemoryBound(to: UInt8.self)
+        let hdrStride = hdrResult.surface.bytesPerRow
+        let midHDR = hdrBase[4 * hdrStride + 3 * 4 + 2]
+        let peakHDR = hdrBase[4 * hdrStride + 12 * 4 + 2]
+        XCTAssertLessThan(midHDR, 255, "400-nit HDR patch must not clip to 255")
+        XCTAssertGreaterThan(peakHDR, midHDR, "1000-nit highlight must remain distinct above 400-nit highlight")
+
+        let belowPeakResult = try await frame(prepared, url: sdrRangeURL, identity: "hdr-pq-below-peak")
+        XCTAssertEqual(belowPeakResult.surface.pixelFormat, kCVPixelFormatType_32BGRA)
+        let belowBase = belowPeakResult.surface.baseAddress.assumingMemoryBound(to: UInt8.self)
+        let belowStride = belowPeakResult.surface.bytesPerRow
+        XCTAssertGreaterThan(belowBase[4 * belowStride + 12 * 4 + 2], belowBase[4 * belowStride + 3 * 4 + 2])
     }
 
     private func frame(_ prepared: OutputPreparedMedia, url: URL, identity: String,

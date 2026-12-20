@@ -51,8 +51,11 @@ nonisolated enum NetworkRenderAdmission {
         request.background = true
         let geometry = NetworkMediaGeometry(width: 1920, height: 1080)
         request.backgroundGeometry = geometry
-        request.backgroundInput = NetworkMediaInput(format: .nv12VideoRange, matrix: .rec709,
-                                                     chromaLocation: .bottomLeft, opaque: false)
+        let largestInput = NetworkMediaInput(format: .p010VideoRange, matrix: .rec2020,
+                                             chromaLocation: .bottomLeft, primaries: .rec2020,
+                                             transfer: .sdr, opaque: false)
+        request.backgroundInput = largestInput
+        request.foregroundInput = largestInput
         let packet = NetworkHelperPacket(kind: .media, generation: request.generation,
                                          revision: .max, media: request)
         let encoder = JSONEncoder()

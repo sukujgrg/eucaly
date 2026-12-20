@@ -59,7 +59,7 @@ final class NetworkProductionInputTests: XCTestCase {
             } catch {
                 guard expectsDecoderFailure,
                       let failure = error as? NetworkVideoFrameSource.Failure,
-                      case .decoder = failure else { throw error }
+                      case .hardwareDecoderUnavailable = failure else { throw error }
                 decoderFailed = true
                 break
             }

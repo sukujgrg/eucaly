@@ -34,6 +34,60 @@ final class OffscreenMediaRenderer: @unchecked Sendable {
         let library = try device.makeLibrary(source: """
         #include <metal_stdlib>
         using namespace metal;
+        float pqEOTF(float e) {
+            constexpr float m1 = 2610.0 / 16384.0;
+            constexpr float m2 = 2523.0 / 32.0;
+            constexpr float c1 = 3424.0 / 4096.0;
+            constexpr float c2 = 2413.0 / 128.0;
+            constexpr float c3 = 2392.0 / 128.0;
+            float em2 = pow(clamp(e, 0.0, 1.0), 1.0 / m2);
+            float num = max(em2 - c1, 0.0);
+            float den = max(c2 - c3 * em2, 1e-6);
+            return 10000.0 * pow(num / den, 1.0 / m1);
+        }
+        float pqOETF(float nits) {
+            constexpr float m1 = 2610.0 / 16384.0;
+            constexpr float m2 = 2523.0 / 32.0;
+            constexpr float c1 = 3424.0 / 4096.0;
+            constexpr float c2 = 2413.0 / 128.0;
+            constexpr float c3 = 2392.0 / 128.0;
+            float ym1 = pow(clamp(nits / 10000.0, 0.0, 1.0), m1);
+            return pow((c1 + c2 * ym1) / (1.0 + c3 * ym1), m2);
+        }
+        float hlgInvOETF(float e) {
+            constexpr float a = 0.17883277;
+            constexpr float b = 0.28466892;
+            constexpr float c = 0.55991073;
+            float v = clamp(e, 0.0, 1.0);
+            return v <= 0.5 ? (v * v) / 3.0 : (exp((v - c) / a) + b) / 12.0;
+        }
+        float rec709InvOETF(float v) {
+            float e = clamp(v, 0.0, 1.0);
+            return e < 0.081 ? e / 4.5 : pow((e + 0.099) / 1.099, 1.0 / 0.45);
+        }
+        float rec709OETF(float l) {
+            float v = clamp(l, 0.0, 1.0);
+            return v < 0.018 ? 4.5 * v : 1.099 * pow(v, 0.45) - 0.099;
+        }
+        // ITU-R BT.2390 EETF on normalized PQ signal: 1000-nit source peak -> 203-nit SDR white.
+        float bt2390ToneMapNits(float nits) {
+            constexpr float srcPeak = 1000.0;
+            constexpr float dstPeak = 203.0;
+            float eMaxSrc = pqOETF(srcPeak);
+            float e1 = clamp(pqOETF(nits) / eMaxSrc, 0.0, 1.0);
+            float maxLum = pqOETF(dstPeak) / eMaxSrc;
+            float ks = 1.5 * maxLum - 0.5;
+            float e2 = e1;
+            if (e1 >= ks) {
+                float t = (e1 - ks) / max(1.0 - ks, 1e-6);
+                float t2 = t * t;
+                float t3 = t2 * t;
+                e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * ks
+                    + (t3 - 2.0 * t2 + t) * (1.0 - ks)
+                    + (-2.0 * t3 + 3.0 * t2) * maxLum;
+            }
+            return clamp(pqEOTF(e2 * eMaxSrc) / dstPeak, 0.0, 1.0);
+        }
         float4 layer(texture2d<float, access::sample> image, texture2d<float, access::sample> chroma,
                      float2 uv, bool fill, constant float *g, constant float *input) {
             float2 source = float2(g[0], g[1]);
@@ -52,14 +106,62 @@ final class OffscreenMediaRenderer: @unchecked Sendable {
             // fused with composition; no expanded BGRA frame is allocated.
             float y = image.sample(s, coord).r;
             float2 offset = float2(input[4], input[5]) / float2(image.get_width(), image.get_height());
-            float2 cbcr = chroma.sample(s, coord + offset).rg * 255.0 - 128.0;
-            if (input[0] == 1.0) { y = (y * 255.0 - 16.0) / 219.0; cbcr /= 224.0; }
-            else { cbcr /= 255.0; }
+            float2 cbcrSample = chroma.sample(s, coord + offset).rg;
+            float2 cbcr;
+            if (input[0] == 1.0) {
+                y = (y * 255.0 - 16.0) / 219.0;
+                cbcr = (cbcrSample * 255.0 - 128.0) / 224.0;
+            } else if (input[0] == 2.0) {
+                cbcr = (cbcrSample * 255.0 - 128.0) / 255.0;
+            } else if (input[0] == 3.0) {
+                constexpr float scale10 = 65535.0 / 64.0;
+                y = (y * scale10 - 64.0) / 876.0;
+                cbcr = (cbcrSample * scale10 - 512.0) / 896.0;
+            } else {
+                constexpr float scale10 = 65535.0 / 64.0;
+                y = (y * scale10) / 1023.0;
+                cbcr = (cbcrSample * scale10 - 512.0) / 1023.0;
+            }
             float kr = input[1], kb = input[2], kg = 1.0 - kr - kb;
             float r = y + (2.0 - 2.0 * kr) * cbcr.y;
             float b = y + (2.0 - 2.0 * kb) * cbcr.x;
             float green = y - kb * (2.0 - 2.0 * kb) / kg * cbcr.x - kr * (2.0 - 2.0 * kr) / kg * cbcr.y;
-            return float4(clamp(float3(r, green, b), 0.0, 1.0), 1.0);
+            float3 rgb = float3(r, green, b);
+            // SDR Rec.709 NV12 stays bit-identical to the established fast path.
+            if (input[6] == 0.0 && input[7] == 0.0) {
+                return float4(clamp(rgb, 0.0, 1.0), 1.0);
+            }
+            rgb = max(rgb, 0.0);
+            if (input[7] == 1.0) {
+                float3 nits = float3(pqEOTF(rgb.r), pqEOTF(rgb.g), pqEOTF(rgb.b));
+                float peak = max(nits.r, max(nits.g, nits.b));
+                rgb = peak > 0.0 ? nits * (bt2390ToneMapNits(peak) / peak) : float3(0.0);
+            } else if (input[7] == 2.0) {
+                float3 es = float3(hlgInvOETF(rgb.r), hlgInvOETF(rgb.g), hlgInvOETF(rgb.b));
+                // ITU-R BT.2100 HLG OOTF at 1000-nit reference peak (system gamma 1.2).
+                float ys = dot(es, float3(0.2627, 0.6780, 0.0593));
+                float3 nits = ys > 0.0 ? es * (1000.0 * pow(ys, 0.2)) : float3(0.0);
+                float peak = max(nits.r, max(nits.g, nits.b));
+                rgb = peak > 0.0 ? nits * (bt2390ToneMapNits(peak) / peak) : float3(0.0);
+            } else {
+                rgb = float3(rec709InvOETF(rgb.r), rec709InvOETF(rgb.g), rec709InvOETF(rgb.b));
+            }
+            if (input[6] == 2.0) {
+                rgb = float3(
+                     1.6604910 * rgb.r - 0.5876411 * rgb.g - 0.0728499 * rgb.b,
+                    -0.1245505 * rgb.r + 1.1328999 * rgb.g - 0.0083494 * rgb.b,
+                    -0.0181508 * rgb.r - 0.1005789 * rgb.g + 1.1187297 * rgb.b
+                );
+            } else if (input[6] == 1.0) {
+                rgb = float3(
+                     1.2249401 * rgb.r - 0.2249401 * rgb.g,
+                    -0.0420569 * rgb.r + 1.0420569 * rgb.g,
+                    -0.0196376 * rgb.r - 0.0786361 * rgb.g + 1.0982737 * rgb.b
+                );
+            }
+            rgb = clamp(rgb, 0.0, 1.0);
+            rgb = float3(rec709OETF(rgb.r), rec709OETF(rgb.g), rec709OETF(rgb.b));
+            return float4(clamp(rgb, 0.0, 1.0), 1.0);
         }
         float4 picture(texture2d<float, access::sample> foreground,
                        texture2d<float, access::sample> background,
@@ -135,8 +237,15 @@ final class OffscreenMediaRenderer: @unchecked Sendable {
                          usage: MTLTextureUsage = .shaderRead) throws -> MTLTexture {
         guard let surface else { return empty }
         if input.format == .bgra && plane == 1 { return empty }
-        let planar = input.format != .bgra
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: planar ? (plane == 0 ? .r8Unorm : .rg8Unorm) : .bgra8Unorm,
+        let planar = input.format.isPlanar
+        let pixelFormat: MTLPixelFormat = if !planar {
+            .bgra8Unorm
+        } else if input.format.isTenBit {
+            plane == 0 ? .r16Unorm : .rg16Unorm
+        } else {
+            plane == 0 ? .r8Unorm : .rg8Unorm
+        }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: pixelFormat,
             width: planar ? surface.widthOfPlane(at: plane) : surface.width,
             height: planar ? surface.heightOfPlane(at: plane) : surface.height, mipmapped: false)
         descriptor.storageMode = .shared; descriptor.usage = usage

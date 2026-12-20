@@ -61,9 +61,24 @@ final class NetworkVideoFrameLease {
     }
 }
 
-/// Select the format before attaching an output. Unknown codecs, alpha, wide
-/// colour and compositions keep AVFoundation's established BGRA conversion.
+/// Select the format before attaching an output. SDR 601/709 enters 8-bit NV12,
+/// HDR/wide-colour progressive video enters 10-bit P010 for Metal tone-mapping,
+/// and alpha, composed video, ProRes 4444 and unknown codecs retain BGRA.
 nonisolated enum NetworkVideoInputPolicy {
+    enum PixelSelection: Equatable, Sendable {
+        case nv12
+        case p010HDR
+        case bgra
+
+        var outputConfiguration: (pixelFormat: OSType, allowWideColor: Bool) {
+            switch self {
+            case .nv12: (kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, false)
+            case .p010HDR: (kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, true)
+            case .bgra: (kCVPixelFormatType_32BGRA, false)
+            }
+        }
+    }
+
     /// Colour conversion and opacity are independent decisions. A plain local
     /// H.264/AV1 track cannot add transparency, even when AVFoundation must
     /// perform its colour conversion into BGRA. Unknown codecs/metadata retain alpha.
@@ -91,17 +106,70 @@ nonisolated enum NetworkVideoInputPolicy {
             // Untagged SD video may acquire guessed SMPTE-C primaries only
             // after decoding. Leave those conversions to AVFoundation rather
             // than guessing a colour space or switching outputs after failure.
-            guard let matrix = value(kCMFormatDescriptionExtension_YCbCrMatrix),
+            guard let matrixName = value(kCMFormatDescriptionExtension_YCbCrMatrix),
+                  let matrix = NetworkMediaInput.Matrix.attachments[matrixName],
+                  matrix == .rec601 || matrix == .rec709,
                   let primaries = value(kCMFormatDescriptionExtension_ColorPrimaries),
                   let transfer = value(kCMFormatDescriptionExtension_TransferFunction) else { return false }
             let chroma = value(kCMFormatDescriptionExtension_ChromaLocationTopField)
             let bottomChroma = value(kCMFormatDescriptionExtension_ChromaLocationBottomField)
             let fields = CMFormatDescriptionGetExtension(format, extensionKey: kCMFormatDescriptionExtension_FieldCount) as? Int ?? 1
-            return NetworkMediaInput.Matrix.attachments[matrix] != nil
-                && NetworkMediaInput.supportsPlanarColour(primaries: primaries, transfer: transfer)
+            return NetworkMediaInput.supportsPlanarColour(primaries: primaries, transfer: transfer)
                 && fields == 1 && (bottomChroma == nil || bottomChroma == chroma)
                 && (chroma.map { NetworkMediaInput.ChromaLocation.attachments[$0] != nil } ?? true)
         }
+    }
+
+    static func selectPixelFormat(_ formats: [CMFormatDescription], composed: Bool,
+                                  trackContainsAlpha: Bool? = nil) -> PixelSelection {
+        guard trackContainsAlpha != true else { return .bgra }
+        if prefersNV12(formats, composed: composed) { return .nv12 }
+        guard !composed, !formats.isEmpty else { return .bgra }
+        let hdrEligible = formats.allSatisfy { format in
+            let codec = CMFormatDescriptionGetMediaSubType(format)
+            let supportedCodec = codec == kCMVideoCodecType_H264 || codec == kCMVideoCodecType_HEVC
+                || codec == kCMVideoCodecType_AV1 || codec == kCMVideoCodecType_AppleProRes422
+                || codec == kCMVideoCodecType_AppleProRes422HQ || codec == kCMVideoCodecType_AppleProRes422LT
+                || codec == kCMVideoCodecType_AppleProRes422Proxy
+            guard supportedCodec,
+                  CMFormatDescriptionGetExtension(format, extensionKey: kCMFormatDescriptionExtension_ContainsAlphaChannel) as? Bool != true,
+                  CMFormatDescriptionGetExtension(format, extensionKey: kCMFormatDescriptionExtension_AlphaChannelMode) == nil else {
+                return false
+            }
+            func value(_ key: CFString) -> String? { CMFormatDescriptionGetExtension(format, extensionKey: key) as? String }
+            let fields = CMFormatDescriptionGetExtension(format, extensionKey: kCMFormatDescriptionExtension_FieldCount) as? Int ?? 1
+            let chroma = value(kCMFormatDescriptionExtension_ChromaLocationTopField)
+            let bottomChroma = value(kCMFormatDescriptionExtension_ChromaLocationBottomField)
+            guard fields == 1, bottomChroma == nil || bottomChroma == chroma,
+                  chroma.map({ NetworkMediaInput.ChromaLocation.attachments[$0] != nil }) ?? true else {
+                return false
+            }
+            let primaries = value(kCMFormatDescriptionExtension_ColorPrimaries).flatMap { NetworkMediaInput.Primaries.attachments[$0] }
+            let transfer = value(kCMFormatDescriptionExtension_TransferFunction).flatMap { NetworkMediaInput.Transfer.attachments[$0] }
+            let matrix = value(kCMFormatDescriptionExtension_YCbCrMatrix).flatMap { NetworkMediaInput.Matrix.attachments[$0] }
+            guard let matrix else { return false }
+            let isHDRTransfer = transfer == .pq || transfer == .hlg
+            let isWideGamut = primaries == .rec2020 || primaries == .p3D65
+            return (isHDRTransfer || isWideGamut) && (transfer != nil) && (primaries != nil || isHDRTransfer)
+        }
+        return hdrEligible ? .p010HDR : .bgra
+    }
+
+    static func colourFallback(from formats: [CMFormatDescription]) -> NetworkMediaInput.ColourFallback {
+        guard let first = formats.first else { return .init() }
+        func resolved<T: Equatable>(_ key: CFString, table: [String: T]) -> T? {
+            guard let firstName = CMFormatDescriptionGetExtension(first, extensionKey: key) as? String,
+                  let value = table[firstName] else { return nil }
+            let consistent = formats.allSatisfy { format in
+                (CMFormatDescriptionGetExtension(format, extensionKey: key) as? String).flatMap { table[$0] } == value
+            }
+            return consistent ? value : nil
+        }
+        return .init(
+            primaries: resolved(kCMFormatDescriptionExtension_ColorPrimaries, table: NetworkMediaInput.Primaries.attachments),
+            transfer: resolved(kCMFormatDescriptionExtension_TransferFunction, table: NetworkMediaInput.Transfer.attachments),
+            matrix: resolved(kCMFormatDescriptionExtension_YCbCrMatrix, table: NetworkMediaInput.Matrix.attachments)
+        )
     }
 
     /// Apple AV1 decode is hardware-only. Unsupported hosts must fail before the
@@ -121,7 +189,7 @@ nonisolated enum NetworkVideoInputPolicy {
 nonisolated final class NetworkVideoFrameSource: @unchecked Sendable {
     private enum State {
         case preparing
-        case ready(output: AVPlayerVideoOutput, transform: CGAffineTransform, provenOpaque: Bool)
+        case ready(output: AVPlayerVideoOutput, transform: CGAffineTransform, provenOpaque: Bool, colourFallback: NetworkMediaInput.ColourFallback)
         case failed(Failure)
         case stopped
     }
@@ -140,7 +208,9 @@ nonisolated final class NetworkVideoFrameSource: @unchecked Sendable {
 
     @MainActor init(
         player: AVPlayer,
-        makeOutput: @escaping @MainActor @Sendable (OSType) -> AVPlayerVideoOutput = { NetworkVideoFrameSource.makeOutput(pixelFormat: $0) },
+        makeOutput: @escaping @MainActor @Sendable (NetworkVideoInputPolicy.PixelSelection) -> AVPlayerVideoOutput = {
+            NetworkVideoFrameSource.makeOutput(selection: $0)
+        },
         sampleHook: (@Sendable () -> Void)? = nil
     ) {
         self.player = player
@@ -149,47 +219,52 @@ nonisolated final class NetworkVideoFrameSource: @unchecked Sendable {
         preparation = Task { [weak self, item] in
             defer { self?.preparation = nil }
             do {
-                guard let item else { throw Failure.format }
+                guard let item else { throw Failure.missingVideoTrack }
                 let tracks = try await item.asset.loadTracks(withMediaType: .video)
-                guard let track = tracks.first else { throw Failure.format }
+                guard let track = tracks.first else { throw Failure.missingVideoTrack }
                 let transform = try await track.load(.preferredTransform)
                 let formats = try await track.load(.formatDescriptions)
-                guard NetworkVideoInputPolicy.supportsHardwareDecode(formats) else { throw Failure.decoder }
+                guard NetworkVideoInputPolicy.supportsHardwareDecode(formats) else { throw Failure.hardwareDecoderUnavailable }
                 // Failure to establish opacity keeps the existing alpha path;
                 // it must not turn an optional optimization into decode failure.
                 let characteristics = try? await track.load(.mediaCharacteristics)
                 guard !Task.isCancelled, let self else { return }
                 let composed = item.asset is AVComposition || item.videoComposition != nil || tracks.count != 1
-                let nv12 = characteristics?.contains(.containsAlphaChannel) != true
-                    && NetworkVideoInputPolicy.prefersNV12(formats, composed: composed)
+                let selection = NetworkVideoInputPolicy.selectPixelFormat(
+                    formats, composed: composed,
+                    trackContainsAlpha: characteristics?.contains(.containsAlphaChannel)
+                )
                 let opaque = NetworkVideoInputPolicy.provesOpaqueBGRA(formats,
                     localFile: (item.asset as? AVURLAsset)?.url.isFileURL == true,
                     composed: composed, trackContainsAlpha: characteristics?.contains(.containsAlphaChannel))
-                let output = makeOutput(nv12 ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA)
-                self.install(output, transform: transform, provenOpaque: opaque)
+                let colourFallback = NetworkVideoInputPolicy.colourFallback(from: formats)
+                let output = makeOutput(selection)
+                self.install(output, transform: transform, provenOpaque: opaque, colourFallback: colourFallback)
             } catch let failure as Failure {
                 if !Task.isCancelled { self?.markPreparationFailed(failure) }
             } catch {
-                if !Task.isCancelled { self?.markPreparationFailed(.format) }
+                if !Task.isCancelled { self?.markPreparationFailed(.playbackFailed(error.localizedDescription)) }
             }
         }
     }
 
-    @MainActor static func makeOutput(pixelFormat: OSType) -> AVPlayerVideoOutput {
+    @MainActor static func makeOutput(selection: NetworkVideoInputPolicy.PixelSelection) -> AVPlayerVideoOutput {
+        let config = selection.outputConfiguration
         let tags = [CMTag].monoscopicForVideoOutput()
         let specification = AVVideoOutputSpecification(tagCollections: [tags])
         let settings: [String: any Sendable] = [
-            kCVPixelBufferPixelFormatTypeKey as String: pixelFormat,
+            kCVPixelBufferPixelFormatTypeKey as String: config.pixelFormat,
             kCVPixelBufferIOSurfacePropertiesKey as String: [String: Int](),
             kCVPixelBufferMetalCompatibilityKey as String: true,
-            AVVideoAllowWideColorKey: false
+            AVVideoAllowWideColorKey: config.allowWideColor
         ]
         specification.setOutputSettings(settings, for: tags)
         specification.defaultOutputSettings = settings
         return AVPlayerVideoOutput(specification: specification)
     }
 
-    @MainActor private func install(_ output: AVPlayerVideoOutput, transform: CGAffineTransform, provenOpaque: Bool) {
+    @MainActor private func install(_ output: AVPlayerVideoOutput, transform: CGAffineTransform,
+                                    provenOpaque: Bool, colourFallback: NetworkMediaInput.ColourFallback) {
         let canInstall = lock.withLock {
             if case .preparing = state { return true }
             return false
@@ -198,7 +273,7 @@ nonisolated final class NetworkVideoFrameSource: @unchecked Sendable {
         player.videoOutput = output
         let accepted = lock.withLock {
             guard case .preparing = state else { return false }
-            state = .ready(output: output, transform: transform, provenOpaque: provenOpaque)
+            state = .ready(output: output, transform: transform, provenOpaque: provenOpaque, colourFallback: colourFallback)
             return true
         }
         if !accepted, player.videoOutput === output { player.videoOutput = nil }
@@ -220,7 +295,7 @@ nonisolated final class NetworkVideoFrameSource: @unchecked Sendable {
         let old: AVPlayerVideoOutput? = lock.withLock {
             let previous = state
             state = .stopped
-            if case .ready(let output, _, _) = previous { return output }
+            if case .ready(let output, _, _, _) = previous { return output }
             return nil
         }
         samplingQueue.async { [self] in
@@ -248,6 +323,7 @@ nonisolated final class NetworkVideoFrameSource: @unchecked Sendable {
         let currentState = lock.withLock { state }
         guard player.currentItem === item else { cached = nil; return nil }
         let output: AVPlayerVideoOutput, transform: CGAffineTransform, provenOpaque: Bool
+        let colourFallback: NetworkMediaInput.ColourFallback
         switch currentState {
         case .stopped:
             cached = nil
@@ -255,12 +331,12 @@ nonisolated final class NetworkVideoFrameSource: @unchecked Sendable {
         case .failed(let failure):
             throw failure
         case .preparing:
-            if ProcessInfo.processInfo.systemUptime - preparationStartedAt > 5 { throw Failure.decoder }
+            if ProcessInfo.processInfo.systemUptime - preparationStartedAt > 5 { throw Failure.decoderTimeout }
             return nil
-        case .ready(let readyOutput, let readyTransform, let readyOpaque):
-            output = readyOutput; transform = readyTransform; provenOpaque = readyOpaque
+        case .ready(let readyOutput, let readyTransform, let readyOpaque, let readyFallback):
+            output = readyOutput; transform = readyTransform; provenOpaque = readyOpaque; colourFallback = readyFallback
         }
-        if item?.status == .failed { throw Failure.decoder }
+        if item?.status == .failed { throw Failure.playbackFailed(item?.error?.localizedDescription) }
         sampleHook?()
         if isStopped() || player.currentItem !== item { return nil }
         let now = ProcessInfo.processInfo.systemUptime
@@ -269,7 +345,7 @@ nonisolated final class NetworkVideoFrameSource: @unchecked Sendable {
             if player.rate == 0 {
                 lastFrame = now
             } else if let anchor = lastFrame {
-                if now - anchor > 5 { throw Failure.decoder }
+                if now - anchor > 5 { throw Failure.decoderTimeout }
             } else {
                 lastFrame = now
             }
@@ -281,8 +357,9 @@ nonisolated final class NetworkVideoFrameSource: @unchecked Sendable {
         let sampleTransform = sample.activeConfiguration.preferredTransform
         let resolvedTransform = sampleTransform == .identity ? transform : sampleTransform
         guard let buffer = Self.pixelBuffer(from: sample.taggedBuffers),
-              let frame = NetworkFrameResource(pixelBuffer: buffer, transform: resolvedTransform, provenOpaque: provenOpaque) else {
-            throw Failure.format
+              let frame = NetworkFrameResource(pixelBuffer: buffer, transform: resolvedTransform,
+                                               provenOpaque: provenOpaque, colourFallback: colourFallback) else {
+            throw Failure.unsupportedFrameFormat
         }
         cached = frame; lastFrame = now
         return cached
@@ -297,10 +374,34 @@ nonisolated final class NetworkVideoFrameSource: @unchecked Sendable {
         return nil
     }
 
-    enum Failure: Error { case decoder, format }
+    enum Failure: Error, Equatable {
+        case missingVideoTrack
+        case hardwareDecoderUnavailable
+        case decoderTimeout
+        case playbackFailed(String?)
+        case unsupportedFrameFormat
+
+        var userFacingMessage: String {
+            switch self {
+            case .missingVideoTrack:
+                return "Network output could not find a readable video track in the selected file. Choose Retry."
+            case .hardwareDecoderUnavailable:
+                return "This Mac does not support hardware decoding for the selected video codec. Convert the video to H.264 or HEVC and choose Retry."
+            case .decoderTimeout:
+                return "Network output timed out waiting for decoded video frames. Choose Retry."
+            case .playbackFailed(let detail):
+                if let detail, !detail.isEmpty {
+                    return "Network output could not decode the video (\(detail)). Choose Retry."
+                }
+                return "Network output could not decode the selected video file. Choose Retry."
+            case .unsupportedFrameFormat:
+                return "Network output received an unsupported video frame format or size. Convert the video to H.264 or HEVC (up to 4K) and choose Retry."
+            }
+        }
+    }
     deinit {
         let player = player
-        if case .ready(let output, _, _) = state {
+        if case .ready(let output, _, _, _) = state {
             DispatchQueue.main.async {
                 if player.videoOutput === output { player.videoOutput = nil }
             }
