@@ -1,4 +1,5 @@
 @preconcurrency import AVFoundation
+import CoreImage
 import IOSurface
 import ImageIO
 
@@ -236,7 +237,9 @@ nonisolated final class NetworkMediaFrameClock: @unchecked Sendable {
                 state = .failed(version: version)
                 return true
             }
-            if current { failure(self, version, "Network output could not read the shared video frame. Use an SDR video file and choose Retry.") }
+            let message = (error as? NetworkVideoFrameSource.Failure)?.userFacingMessage
+                ?? "Network output could not read the shared video frame. Choose Retry."
+            if current { failure(self, version, message) }
         }
     }
 }
@@ -316,6 +319,36 @@ nonisolated final class OutputPreparedMedia: @unchecked Sendable {
             }
         }
     }
+    private static let toneMapContext = CIContext(options: [.workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!])
+
+    private static func toneMappedStillIfNeeded(_ image: CGImage) -> CGImage {
+        guard let space = image.colorSpace,
+              CGColorSpaceIsPQBased(space) || CGColorSpaceIsHLGBased(space) || CGColorSpaceUsesITUR_2100TF(space) else {
+            return image
+        }
+        let ciImage = CIImage(cgImage: image)
+        guard let maxFilter = CIFilter(name: "CIAreaMaximum", parameters: [
+            kCIInputImageKey: ciImage,
+            kCIInputExtentKey: CIVector(cgRect: ciImage.extent)
+        ]), let maxOutput = maxFilter.outputImage else { return image }
+        var pixel = [Float](repeating: 0, count: 4)
+        toneMapContext.render(maxOutput, toBitmap: &pixel, rowBytes: 16,
+                              bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+                              format: .RGBAf, colorSpace: nil)
+        let peak = max(pixel[0], max(pixel[1], pixel[2]))
+        guard peak > 1.0 else { return image }
+        guard let toneMap = CIFilter(name: "CIToneMapHeadroom", parameters: [
+            kCIInputImageKey: ciImage,
+            "inputSourceHeadroom": Double(peak),
+            "inputTargetHeadroom": 1.0
+        ]), let output = toneMap.outputImage,
+              let srgb = CGColorSpace(name: CGColorSpace.sRGB),
+              let rendered = toneMapContext.createCGImage(output, from: ciImage.extent, format: .RGBA8, colorSpace: srgb) else {
+            return image
+        }
+        return rendered
+    }
+
     static func prepare(_ key: Key) throws -> NetworkFrameResource {
         let scoped = key.acceptedPDF == nil && key.url.startAccessingSecurityScopedResource()
         defer { if scoped { key.url.stopAccessingSecurityScopedResource() } }
@@ -337,7 +370,8 @@ nonisolated final class OutputPreparedMedia: @unchecked Sendable {
                 kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceThumbnailMaxPixelSize: 3840, kCGImageSourceShouldCacheImmediately: true
             ] as CFDictionary) else { throw NetworkHelperWire.Failure.unavailable }
-            image = decoded; page = nil; sourceSize = .init(width: decoded.width, height: decoded.height)
+            let preparedImage = toneMappedStillIfNeeded(decoded)
+            image = preparedImage; page = nil; sourceSize = .init(width: preparedImage.width, height: preparedImage.height)
         }
         guard sourceSize.width.isFinite, sourceSize.height.isFinite, sourceSize.width > 0, sourceSize.height > 0 else { throw NetworkHelperWire.Failure.invalidSurface }
         // PDF points are vector coordinates, not pixels. Rasterize for the fixed

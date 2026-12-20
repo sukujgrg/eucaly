@@ -85,7 +85,7 @@ final class NetworkSerializationTests: XCTestCase {
           {
             "portIndex": 1,
             "generation": "11111111-2222-4333-8444-555555555555",
-            "version": 17,
+            "version": 18,
             "build": "network-omt-1",
             "parentPID": 1234,
             "configuration": {
@@ -98,7 +98,7 @@ final class NetworkSerializationTests: XCTestCase {
           {
             "portIndex": 2,
             "generation": "66666666-7777-4888-8999-AAAAAAAAAAAA",
-            "version": 17,
+            "version": 18,
             "build": "network-omt-1",
             "parentPID": 5678,
             "configuration": {
@@ -134,7 +134,7 @@ final class NetworkSerializationTests: XCTestCase {
             "generation": "11111111-2222-4333-8444-555555555555",
             "revision": 41,
             "contentEpoch": 7,
-            "version": 17,
+            "version": 18,
             "build": "network-omt-1",
             "token": "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE"
           },
@@ -143,7 +143,7 @@ final class NetworkSerializationTests: XCTestCase {
             "generation": "11111111-2222-4333-8444-555555555555",
             "revision": 42,
             "contentEpoch": 7,
-            "version": 17,
+            "version": 18,
             "build": "network-omt-1",
             "observation": {
               "samples": 960,
@@ -163,7 +163,7 @@ final class NetworkSerializationTests: XCTestCase {
             "generation": "11111111-2222-4333-8444-555555555555",
             "revision": 43,
             "contentEpoch": 7,
-            "version": 17,
+            "version": 18,
             "build": "network-omt-1",
             "shutdown": { "terminalPixelBGRA": 4278190080, "videoFormat": 1111970369 }
           },
@@ -172,7 +172,7 @@ final class NetworkSerializationTests: XCTestCase {
             "generation": "11111111-2222-4333-8444-555555555555",
             "revision": 44,
             "contentEpoch": 7,
-            "version": 17,
+            "version": 18,
             "build": "network-omt-1",
             "shutdown": {
               "terminalPixelBGRA": 4278190080,
@@ -186,7 +186,7 @@ final class NetworkSerializationTests: XCTestCase {
             "generation": "11111111-2222-4333-8444-555555555555",
             "revision": 45,
             "contentEpoch": 7,
-            "version": 17,
+            "version": 18,
             "build": "network-omt-1",
             "shutdown": {
               "terminalPixelBGRA": 0,

@@ -298,10 +298,10 @@ final class NetworkVideoInputTests: XCTestCase {
         @MainActor final class SourceBox { var source: NetworkVideoFrameSource? }
         let box = SourceBox()
         let invokedMakeOutput = expectation(description: "makeOutput invoked")
-        let source = NetworkVideoFrameSource(player: validPlayer, makeOutput: { pixelFormat in
+        let source = NetworkVideoFrameSource(player: validPlayer, makeOutput: { selection in
             box.source?.stop()
             invokedMakeOutput.fulfill()
-            return NetworkVideoFrameSource.makeOutput(pixelFormat: pixelFormat)
+            return NetworkVideoFrameSource.makeOutput(selection: selection)
         })
         box.source = source
         defer { source.stop(); validPlayer.pause() }
@@ -311,6 +311,216 @@ final class NetworkVideoInputTests: XCTestCase {
         XCTAssertNil(try source.latest())
     }
 
+    func testPlanarColourResolvesUnspecifiedCICPCode2FromTrackFallback() throws {
+        var description: CMVideoFormatDescription?
+        XCTAssertEqual(CMVideoFormatDescriptionCreate(allocator: nil, codecType: kCMVideoCodecType_H264, width: 1280, height: 720,
+            extensions: [
+                kCMFormatDescriptionExtension_ColorPrimaries as String: "ColorPrimaries#2",
+                kCMFormatDescriptionExtension_TransferFunction as String: kCVImageBufferTransferFunction_ITU_R_709_2,
+                kCMFormatDescriptionExtension_YCbCrMatrix as String: kCVImageBufferYCbCrMatrix_ITU_R_709_2
+            ] as CFDictionary, formatDescriptionOut: &description), noErr)
+        XCTAssertFalse(NetworkVideoInputPolicy.prefersNV12([try XCTUnwrap(description)], composed: false),
+            "prefersNV12 must remain restricted to explicit ITU_R_709_2 container tags")
+
+        var pixel: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(nil, 320, 180, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            [kCVPixelBufferIOSurfacePropertiesKey: [:], kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary, &pixel), kCVReturnSuccess)
+        let buffer = try XCTUnwrap(pixel)
+        // VideoToolbox stamps "ColorPrimaries#2" for CICP 2 on IOSurface-backed buffers,
+        // while unspecified transfer/matrix arrive as missing (nil) attachments.
+        CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, "ColorPrimaries#2" as CFString, .shouldPropagate)
+        CVBufferSetAttachment(buffer, kCVImageBufferChromaLocationTopFieldKey, kCVImageBufferChromaLocation_Left, .shouldPropagate)
+
+        let fallback = NetworkMediaInput.ColourFallback(primaries: .rec709, transfer: .sdr, matrix: .rec709)
+        let frame = try XCTUnwrap(NetworkFrameResource(pixelBuffer: buffer, colourFallback: fallback))
+        XCTAssertEqual(frame.input.format, .nv12VideoRange)
+        XCTAssertEqual(frame.input.primaries, .rec709)
+        XCTAssertEqual(frame.input.transfer, .sdr)
+        XCTAssertEqual(frame.input.matrix, .rec709)
+        XCTAssertEqual(frame.input.chromaLocation, .left)
+
+        // Unsupported attachments on IOSurface-backed buffers must be rejected rather than treated as unspecified.
+        for (key, value) in [
+            (kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_SMPTE_C as String),
+            (kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_UseGamma as String),
+            (kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_SMPTE_240M_1995 as String)
+        ] {
+            var badPixel: CVPixelBuffer?
+            XCTAssertEqual(CVPixelBufferCreate(nil, 320, 180, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                [kCVPixelBufferIOSurfacePropertiesKey: [:], kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary, &badPixel), kCVReturnSuccess)
+            let badBuffer = try XCTUnwrap(badPixel)
+            CVBufferSetAttachment(badBuffer, key, value as CFString, .shouldPropagate)
+            XCTAssertNil(NetworkMediaInput(pixelBuffer: badBuffer, fallback: fallback),
+                "Unsupported attachment \(value) must be rejected")
+        }
+
+        // Literal unrecognized strings (preserved on non-IOSurface buffers) must also be rejected.
+        var rawPixel: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(nil, 320, 180, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, nil, &rawPixel), kCVReturnSuccess)
+        let rawBuffer = try XCTUnwrap(rawPixel)
+        CVBufferSetAttachment(rawBuffer, kCVImageBufferColorPrimariesKey, "UnknownPrimaries" as CFString, .shouldPropagate)
+        XCTAssertNil(NetworkMediaInput(pixelBuffer: rawBuffer, fallback: fallback))
+    }
+
+    func testPixelSelectionRoutesSDRHDRAndAlphaAndControlsWideColor() throws {
+        func format(_ codec: CMVideoCodecType, _ extensions: [String: Any] = [:]) throws -> CMVideoFormatDescription {
+            var description: CMVideoFormatDescription?
+            XCTAssertEqual(CMVideoFormatDescriptionCreate(allocator: nil, codecType: codec, width: 1920, height: 1080,
+                extensions: extensions as CFDictionary, formatDescriptionOut: &description), noErr)
+            return try XCTUnwrap(description)
+        }
+        let sdr709: [String: Any] = [
+            kCMFormatDescriptionExtension_ColorPrimaries as String: kCVImageBufferColorPrimaries_ITU_R_709_2,
+            kCMFormatDescriptionExtension_TransferFunction as String: kCVImageBufferTransferFunction_ITU_R_709_2,
+            kCMFormatDescriptionExtension_YCbCrMatrix as String: kCVImageBufferYCbCrMatrix_ITU_R_709_2
+        ]
+        let pq2020: [String: Any] = [
+            kCMFormatDescriptionExtension_ColorPrimaries as String: kCVImageBufferColorPrimaries_ITU_R_2020,
+            kCMFormatDescriptionExtension_TransferFunction as String: kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
+            kCMFormatDescriptionExtension_YCbCrMatrix as String: kCVImageBufferYCbCrMatrix_ITU_R_2020
+        ]
+        let hlg2020: [String: Any] = [
+            kCMFormatDescriptionExtension_ColorPrimaries as String: kCVImageBufferColorPrimaries_ITU_R_2020,
+            kCMFormatDescriptionExtension_TransferFunction as String: kCVImageBufferTransferFunction_ITU_R_2100_HLG,
+            kCMFormatDescriptionExtension_YCbCrMatrix as String: kCVImageBufferYCbCrMatrix_ITU_R_2020
+        ]
+        let sdr2020: [String: Any] = [
+            kCMFormatDescriptionExtension_ColorPrimaries as String: kCVImageBufferColorPrimaries_ITU_R_2020,
+            kCMFormatDescriptionExtension_TransferFunction as String: kCVImageBufferTransferFunction_ITU_R_2020,
+            kCMFormatDescriptionExtension_YCbCrMatrix as String: kCVImageBufferYCbCrMatrix_ITU_R_2020
+        ]
+        XCTAssertEqual(NetworkVideoInputPolicy.selectPixelFormat([try format(kCMVideoCodecType_H264, sdr709)], composed: false), .nv12)
+        XCTAssertEqual(NetworkVideoInputPolicy.selectPixelFormat([try format(kCMVideoCodecType_HEVC, sdr2020)], composed: false), .p010HDR)
+        XCTAssertEqual(NetworkVideoInputPolicy.selectPixelFormat([try format(kCMVideoCodecType_HEVC, pq2020)], composed: false), .p010HDR)
+        XCTAssertEqual(NetworkVideoInputPolicy.selectPixelFormat([try format(kCMVideoCodecType_HEVC, hlg2020)], composed: false), .p010HDR)
+        XCTAssertEqual(NetworkVideoInputPolicy.selectPixelFormat([try format(kCMVideoCodecType_AV1, pq2020)], composed: false), .p010HDR)
+        XCTAssertEqual(NetworkVideoInputPolicy.selectPixelFormat([try format(kCMVideoCodecType_AppleProRes422HQ, hlg2020)], composed: false), .p010HDR)
+        XCTAssertEqual(NetworkVideoInputPolicy.selectPixelFormat([try format(kCMVideoCodecType_AppleProRes4444, pq2020)], composed: false), .bgra)
+        XCTAssertEqual(NetworkVideoInputPolicy.selectPixelFormat([try format(kCMVideoCodecType_HEVC, pq2020)], composed: true), .bgra)
+        XCTAssertEqual(NetworkVideoInputPolicy.selectPixelFormat([try format(kCMVideoCodecType_HEVC, pq2020)], composed: false, trackContainsAlpha: true), .bgra)
+
+        // Missing primaries on a 10-bit PQ/Rec.2020 buffer must default to Rec.2020 rather than Rec.709.
+        var hdrPixel: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(nil, 320, 180, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+            [kCVPixelBufferIOSurfacePropertiesKey: [:], kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary, &hdrPixel), kCVReturnSuccess)
+        let hdrBuffer = try XCTUnwrap(hdrPixel)
+        CVBufferSetAttachment(hdrBuffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, .shouldPropagate)
+        CVBufferSetAttachment(hdrBuffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020, .shouldPropagate)
+        let hdrInput = try XCTUnwrap(NetworkMediaInput(pixelBuffer: hdrBuffer))
+        XCTAssertEqual(hdrInput.primaries, .rec2020)
+        XCTAssertEqual(hdrInput.transfer, .pq)
+        XCTAssertEqual(hdrInput.matrix, .rec2020)
+
+        XCTAssertEqual(NetworkVideoInputPolicy.PixelSelection.nv12.outputConfiguration.pixelFormat, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+        XCTAssertFalse(NetworkVideoInputPolicy.PixelSelection.nv12.outputConfiguration.allowWideColor)
+        XCTAssertEqual(NetworkVideoInputPolicy.PixelSelection.p010HDR.outputConfiguration.pixelFormat, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
+        XCTAssertTrue(NetworkVideoInputPolicy.PixelSelection.p010HDR.outputConfiguration.allowWideColor)
+        XCTAssertEqual(NetworkVideoInputPolicy.PixelSelection.bgra.outputConfiguration.pixelFormat, kCVPixelFormatType_32BGRA)
+        XCTAssertFalse(NetworkVideoInputPolicy.PixelSelection.bgra.outputConfiguration.allowWideColor)
+    }
+
+    func testP010HDRPQAndHLGToneMapToRec709PackedVideo() async throws {
+        func pqOETF(_ nits: Double) -> Double {
+            let m1 = 2610.0 / 16384.0, m2 = 2523.0 / 32.0
+            let c1 = 3424.0 / 4096.0, c2 = 2413.0 / 128.0, c3 = 2392.0 / 128.0
+            let ym1 = pow(max(0.0, nits / 10000.0), m1)
+            return pow((c1 + c2 * ym1) / (1.0 + c3 * ym1), m2)
+        }
+        func hlgOETF(_ linear: Double) -> Double {
+            let a = 0.17883277, b = 0.28466892, c = 0.55991073
+            let e = max(0.0, min(1.0, linear))
+            return e <= 1.0 / 12.0 ? sqrt(3.0 * e) : a * Foundation.log(12.0 * e - b) + c
+        }
+        func p010GrayPatches(_ signals: [Double], transfer: NetworkMediaInput.Transfer) throws -> NetworkFrameResource {
+            var pixel: CVPixelBuffer?
+            XCTAssertEqual(CVPixelBufferCreate(nil, 320, 180, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                [kCVPixelBufferIOSurfacePropertiesKey: [:], kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary, &pixel), kCVReturnSuccess)
+            let buffer = try XCTUnwrap(pixel)
+            CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020, .shouldPropagate)
+            CVBufferSetAttachment(buffer, kCVImageBufferChromaLocationTopFieldKey, kCVImageBufferChromaLocation_Center, .shouldPropagate)
+            XCTAssertEqual(CVPixelBufferLockBaseAddress(buffer, []), kCVReturnSuccess)
+            let luma = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(buffer, 0)).assumingMemoryBound(to: UInt16.self)
+            let chroma = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(buffer, 1)).assumingMemoryBound(to: UInt16.self)
+            let lumaStride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0) / 2
+            let chromaStride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 1) / 2
+            let bandWidth = 320 / signals.count
+            for y in 0..<180 {
+                for x in 0..<320 {
+                    let signal = signals[min(signals.count - 1, x / bandWidth)]
+                    let code10 = UInt16(round(64.0 + 876.0 * max(0.0, min(1.0, signal))))
+                    luma[y * lumaStride + x] = code10 << 6
+                }
+            }
+            for y in 0..<90 {
+                for x in stride(from: 0, to: 320, by: 2) {
+                    chroma[y * chromaStride + x] = 512 << 6
+                    chroma[y * chromaStride + x + 1] = 512 << 6
+                }
+            }
+            XCTAssertEqual(CVPixelBufferUnlockBaseAddress(buffer, []), kCVReturnSuccess)
+            let fallback = NetworkMediaInput.ColourFallback(primaries: .rec2020, transfer: transfer, matrix: .rec2020)
+            return try XCTUnwrap(NetworkFrameResource(pixelBuffer: buffer, colourFallback: fallback))
+        }
+
+        let log = VideoInputEvents(), id = UUID(), helper = NetworkHelperSupervisor(event: log.record)
+        defer { helper.stop() }
+        helper.start(generation: id, configuration: .init(purpose: .renderYUV))
+        try await until { log.ready || log.failure != nil }
+
+        let cases: [(NetworkMediaInput.Transfer, [Double])] = [
+            (.pq, [0.0, pqOETF(36.54), pqOETF(203.0), pqOETF(1000.0)]),
+            (.hlg, [0.0, hlgOETF(pow(36.54 / 1000.0, 1.0 / 1.2)), hlgOETF(pow(203.0 / 1000.0, 1.0 / 1.2)), hlgOETF(1.0)])
+        ]
+        var revision: UInt64 = 0
+        for (transfer, signals) in cases {
+            revision += 1
+            let frame = try p010GrayPatches(signals, transfer: transfer)
+            XCTAssertTrue(NetworkHelperWire.validMedia(frame.surface))
+            XCTAssertEqual(frame.input.format, .p010VideoRange)
+            XCTAssertEqual(frame.input.primaries, .rec2020)
+            XCTAssertEqual(frame.input.transfer, transfer)
+            XCTAssertEqual(frame.input.matrix, .rec2020)
+
+            helper.renderMedia(.init(request: .init(generation: id, revision: revision, foreground: true,
+                colour: .init(alpha: 0), foregroundGeometry: frame.geometry, foregroundInput: frame.input), foreground: frame))
+            try await until { log.revision == revision || log.failure != nil }
+            XCTAssertNil(log.failure)
+            let surface = try XCTUnwrap(log.surface)
+            XCTAssertEqual(surface.pixelFormat, NetworkVideoPixelFormat.uyvy.rawValue)
+            let bytes = surface.baseAddress.assumingMemoryBound(to: UInt8.self)
+            func patchY(_ index: Int) -> (u: Int, y: Int, v: Int) {
+                let x = (index * 480 + 240) & ~1
+                let offset = 540 * surface.bytesPerRow + x * 2
+                return (Int(bytes[offset]), Int(bytes[offset + 1]), Int(bytes[offset + 2]))
+            }
+            let black = patchY(0), midGray = patchY(1), sdrWhite = patchY(2), hdrPeak = patchY(3)
+            XCTAssertEqual(black.y, 16, accuracy: 2, "\(transfer) black")
+            XCTAssertEqual(midGray.y, 106, accuracy: 4, "\(transfer) 18% gray")
+            XCTAssertEqual(sdrWhite.y, 210, accuracy: 4, "\(transfer) 203-nit SDR white")
+            XCTAssertGreaterThan(hdrPeak.y, sdrWhite.y, "\(transfer) 1000-nit peak must stay above 203-nit white")
+            XCTAssertLessThanOrEqual(hdrPeak.y, 235, "\(transfer) 1000-nit peak must not exceed video white")
+            for patch in [black, midGray, sdrWhite, hdrPeak] {
+                XCTAssertEqual(patch.u, 128, accuracy: 2, "\(transfer) neutral U")
+                XCTAssertEqual(patch.v, 128, accuracy: 2, "\(transfer) neutral V")
+            }
+        }
+    }
+
+    func testSamplerFailuresProduceSpecificUserFacingMessages() {
+        let failures: [NetworkVideoFrameSource.Failure] = [
+            .missingVideoTrack,
+            .hardwareDecoderUnavailable,
+            .decoderTimeout,
+            .playbackFailed("Cannot Decode"),
+            .unsupportedFrameFormat
+        ]
+        let messages = failures.map(\.userFacingMessage)
+        XCTAssertEqual(Set(messages).count, failures.count)
+        for message in messages {
+            XCTAssertFalse(message.contains("Use an SDR video file"), "Errors must not misleadingly blame HDR: \(message)")
+        }
+    }
+
     private func nv12(matrix: NetworkMediaInput.Matrix, fullRange: Bool) throws -> NetworkFrameResource {
         let palettes: [[UInt8]]
         switch (matrix, fullRange) {
@@ -318,6 +528,7 @@ final class NetworkVideoInputTests: XCTestCase {
         case (.rec709, true): palettes = [[54, 99, 255], [182, 30, 12], [18, 255, 116], [255, 128, 128], [0, 128, 128]]
         case (.rec601, false): palettes = [[81, 90, 240], [145, 54, 34], [41, 240, 110], [235, 128, 128], [16, 128, 128]]
         case (.rec601, true): palettes = [[76, 85, 255], [150, 44, 21], [29, 255, 107], [255, 128, 128], [0, 128, 128]]
+        case (.rec2020, _): fatalError("nv12 helper is SDR 601/709 only")
         }
         var pixel: CVPixelBuffer?
         XCTAssertEqual(CVPixelBufferCreate(nil, 320, 180, fullRange ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,

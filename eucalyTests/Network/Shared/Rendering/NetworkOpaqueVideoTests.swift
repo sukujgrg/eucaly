@@ -67,7 +67,7 @@ final class NetworkOpaqueVideoTests: XCTestCase {
         // Exercise real AVFoundation BGRA decoding independently of any
         // automatically supplied colour tags on the generated movie.
         let source = NetworkVideoFrameSource(player: player, makeOutput: { _ in
-            NetworkVideoFrameSource.makeOutput(pixelFormat: kCVPixelFormatType_32BGRA)
+            NetworkVideoFrameSource.makeOutput(selection: .bgra)
         })
         defer { source.stop(); player.pause() }
         player.play()

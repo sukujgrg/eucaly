@@ -5,7 +5,7 @@ import CoreVideo
 /// No SDK types, AVPlayer, bookmarks, file paths or observable state cross IPC.
 /// The schema is shared by the app and its separately linked helper executable.
 nonisolated enum NetworkHelperWire {
-    static let version = 17
+    static let version = 18
     static let build = "network-omt-1"
     static let maximumMessageBytes = 65_536
     static let maximumAudioBlocks = 8
@@ -44,17 +44,22 @@ nonisolated enum NetworkHelperWire {
                 && surface.bytesPerRow >= surface.width * 4 && surface.bytesPerRow <= 16_384
                 && surface.allocationSize >= surface.bytesPerRow * surface.height
         }
-        guard surface.pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-                || surface.pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+        let isNV12 = surface.pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            || surface.pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        let isP010 = surface.pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            || surface.pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+        guard isNV12 || isP010,
               surface.width.isMultiple(of: 2), surface.height.isMultiple(of: 2), surface.planeCount == 2 else { return false }
+        let minimumStride = isP010 ? surface.width * 2 : surface.width
         var previousEnd = 0
         for plane in 0..<2 {
             let width = surface.widthOfPlane(at: plane), height = surface.heightOfPlane(at: plane)
             let stride = surface.bytesPerRowOfPlane(at: plane)
             let offset = surface.baseAddress.distance(to: surface.baseAddressOfPlane(at: plane))
+            let expectedBytesPerElement = isP010 ? (plane == 0 ? 2 : 4) : (plane == 0 ? 1 : 2)
             guard width == surface.width / (plane == 0 ? 1 : 2), height == surface.height / (plane == 0 ? 1 : 2),
-                  surface.bytesPerElementOfPlane(at: plane) == (plane == 0 ? 1 : 2),
-                  (surface.width...16_384).contains(stride), offset >= previousEnd,
+                  surface.bytesPerElementOfPlane(at: plane) == expectedBytesPerElement,
+                  (minimumStride...16_384).contains(stride), offset >= previousEnd,
                   offset <= surface.allocationSize, stride * height <= surface.allocationSize - offset else { return false }
             previousEnd = offset + stride * height
         }
@@ -63,13 +68,39 @@ nonisolated enum NetworkHelperWire {
 }
 
 /// Pixel layout and colour interpretation travel with each immutable input.
-/// Only SDR 601/709 NV12 enters the planar path; other video retains BGRA.
+/// SDR 601/709 NV12 and 10-bit HDR P010 enter the planar path; other video retains BGRA.
 nonisolated struct NetworkMediaInput: Codable, Equatable, Sendable {
-    enum Format: String, Codable, Sendable { case bgra, nv12VideoRange, nv12FullRange }
+    enum Format: String, Codable, Sendable {
+        case bgra, nv12VideoRange, nv12FullRange, p010VideoRange, p010FullRange
+
+        var isPlanar: Bool { self != .bgra }
+        var isTenBit: Bool { self == .p010VideoRange || self == .p010FullRange }
+    }
     enum Matrix: String, Codable, Sendable {
-        case rec601, rec709
-        static let attachments: [String: Matrix] = [kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String: .rec601,
-                                                    kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String: .rec709]
+        case rec601, rec709, rec2020
+        static let attachments: [String: Matrix] = [
+            kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String: .rec601,
+            kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String: .rec709,
+            kCVImageBufferYCbCrMatrix_ITU_R_2020 as String: .rec2020
+        ]
+    }
+    enum Primaries: String, Codable, Sendable {
+        case rec709, p3D65, rec2020
+        static let attachments: [String: Primaries] = [
+            kCVImageBufferColorPrimaries_ITU_R_709_2 as String: .rec709,
+            kCVImageBufferColorPrimaries_P3_D65 as String: .p3D65,
+            kCVImageBufferColorPrimaries_ITU_R_2020 as String: .rec2020
+        ]
+    }
+    enum Transfer: String, Codable, Sendable {
+        case sdr, pq, hlg
+        static let attachments: [String: Transfer] = [
+            kCVImageBufferTransferFunction_ITU_R_709_2 as String: .sdr,
+            kCVImageBufferTransferFunction_ITU_R_2020 as String: .sdr,
+            kCVImageBufferTransferFunction_sRGB as String: .sdr,
+            kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String: .pq,
+            kCVImageBufferTransferFunction_ITU_R_2100_HLG as String: .hlg
+        ]
     }
     enum ChromaLocation: String, Codable, Sendable {
         case center, left, topLeft, top, bottomLeft, bottom
@@ -78,8 +109,17 @@ nonisolated struct NetworkMediaInput: Codable, Equatable, Sendable {
             kCVImageBufferChromaLocation_Top as String: .top, kCVImageBufferChromaLocation_BottomLeft as String: .bottomLeft,
             kCVImageBufferChromaLocation_Bottom as String: .bottom]
     }
+    /// Container-level colour tags used only at capture time when a decoded
+    /// CVPixelBuffer drops an attachment or reports CICP code 2 (Unspecified).
+    struct ColourFallback: Equatable, Sendable {
+        var primaries: Primaries? = nil
+        var transfer: Transfer? = nil
+        var matrix: Matrix? = nil
+    }
     var format: Format = .bgra
     var matrix: Matrix = .rec709
+    var primaries: Primaries = .rec709
+    var transfer: Transfer = .sdr
     var chromaLocation: ChromaLocation = .center
     // BGRA opacity requires a non-alpha image, opaque PDF raster or a proven
     // uncomposed opaque video track. Arbitrary BGRA pixels imply no such proof.
@@ -91,9 +131,33 @@ nonisolated struct NetworkMediaInput: Codable, Equatable, Sendable {
         case .bgra: return surface.pixelFormat == kCVPixelFormatType_32BGRA
         case .nv12VideoRange: return surface.pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         case .nv12FullRange: return surface.pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        case .p010VideoRange: return surface.pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        case .p010FullRange: return surface.pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
         }
     }
     var uniforms: [Float] {
+        let formatCode: Float = switch format {
+        case .bgra: 0
+        case .nv12VideoRange: 1
+        case .nv12FullRange: 2
+        case .p010VideoRange: 3
+        case .p010FullRange: 4
+        }
+        let lumaCoefficients: (Float, Float) = switch matrix {
+        case .rec601: (0.299, 0.114)
+        case .rec709: (0.2126, 0.0722)
+        case .rec2020: (0.2627, 0.0593)
+        }
+        let primariesCode: Float = switch primaries {
+        case .rec709: 0
+        case .p3D65: 1
+        case .rec2020: 2
+        }
+        let transferCode: Float = switch transfer {
+        case .sdr: 0
+        case .pq: 1
+        case .hlg: 2
+        }
         let offset: (Float, Float) = switch chromaLocation {
         case .center: (0, 0)
         case .left: (0.5, 0)
@@ -102,39 +166,87 @@ nonisolated struct NetworkMediaInput: Codable, Equatable, Sendable {
         case .bottomLeft: (0.5, -0.5)
         case .bottom: (0, -0.5)
         }
-        return [format == .bgra ? 0 : format == .nv12VideoRange ? 1 : 2,
-                matrix == .rec709 ? 0.2126 : 0.299, matrix == .rec709 ? 0.0722 : 0.114, 0,
-                offset.0, offset.1, 0, 0]
+        return [formatCode, lumaCoefficients.0, lumaCoefficients.1, 0,
+                offset.0, offset.1, primariesCode, transferCode]
     }
-    init(format: Format = .bgra, matrix: Matrix = .rec709, chromaLocation: ChromaLocation = .center, opaque: Bool = false) {
-        self.format = format; self.matrix = matrix; self.chromaLocation = chromaLocation; self.opaque = opaque
+    init(format: Format = .bgra, matrix: Matrix = .rec709, chromaLocation: ChromaLocation = .center,
+         primaries: Primaries = .rec709, transfer: Transfer = .sdr, opaque: Bool = false) {
+        self.format = format; self.matrix = matrix; self.primaries = primaries
+        self.transfer = transfer; self.chromaLocation = chromaLocation; self.opaque = opaque
     }
-    init?(pixelBuffer: CVPixelBuffer) {
+    init?(pixelBuffer: CVPixelBuffer, fallback: ColourFallback = .init()) {
         let pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
         if pixelFormat == kCVPixelFormatType_32BGRA { self.init(); return }
-        guard pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-                || pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange else { return nil }
+        let resolvedFormat: Format
+        switch pixelFormat {
+        case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange: resolvedFormat = .nv12VideoRange
+        case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange: resolvedFormat = .nv12FullRange
+        case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange: resolvedFormat = .p010VideoRange
+        case kCVPixelFormatType_420YpCbCr10BiPlanarFullRange: resolvedFormat = .p010FullRange
+        default: return nil
+        }
         func attachment(_ key: CFString) -> String? {
             CVBufferCopyAttachment(pixelBuffer, key, nil) as? String
         }
-        guard Self.supportsPlanarColour(primaries: attachment(kCVImageBufferColorPrimariesKey),
-                                       transfer: attachment(kCVImageBufferTransferFunctionKey)) else { return nil }
-        let matrix: Matrix
-        if let name = attachment(kCVImageBufferYCbCrMatrixKey) {
-            guard let value = Matrix.attachments[name] else { return nil }; matrix = value
+        let rawPrimaries = attachment(kCVImageBufferColorPrimariesKey)
+        let rawTransfer = attachment(kCVImageBufferTransferFunctionKey)
+        let rawMatrix = attachment(kCVImageBufferYCbCrMatrixKey)
+
+        let resolvedTransfer: Transfer
+        if let name = rawTransfer, !Self.isUnspecifiedTransfer(name) {
+            guard let value = Transfer.attachments[name] else { return nil }
+            resolvedTransfer = value
         } else {
-            matrix = CVPixelBufferGetWidth(pixelBuffer) > 720 || CVPixelBufferGetHeight(pixelBuffer) > 576 ? .rec709 : .rec601
+            resolvedTransfer = fallback.transfer ?? .sdr
         }
+
+        let resolvedMatrix: Matrix
+        if let name = rawMatrix, !Self.isUnspecifiedMatrix(name) {
+            guard let value = Matrix.attachments[name] else { return nil }
+            resolvedMatrix = value
+        } else if let fallbackMatrix = fallback.matrix {
+            resolvedMatrix = fallbackMatrix
+        } else {
+            resolvedMatrix = CVPixelBufferGetWidth(pixelBuffer) > 720 || CVPixelBufferGetHeight(pixelBuffer) > 576 ? .rec709 : .rec601
+        }
+        if !resolvedFormat.isTenBit, resolvedMatrix == .rec2020 { return nil }
+
+        let resolvedPrimaries: Primaries
+        if let name = rawPrimaries, !Self.isUnspecifiedPrimaries(name) {
+            guard let value = Primaries.attachments[name] else { return nil }
+            resolvedPrimaries = value
+        } else if let fallbackPrimaries = fallback.primaries {
+            resolvedPrimaries = fallbackPrimaries
+        } else if resolvedFormat.isTenBit && (resolvedTransfer != .sdr || resolvedMatrix == .rec2020) {
+            resolvedPrimaries = .rec2020
+        } else {
+            resolvedPrimaries = .rec709
+        }
+
+        // 8-bit NV12 remains restricted to SDR Rec.709 primaries and transfer.
+        if !resolvedFormat.isTenBit, (resolvedPrimaries != .rec709 || resolvedTransfer != .sdr) {
+            return nil
+        }
+
         let chroma: ChromaLocation
         if let name = attachment(kCVImageBufferChromaLocationTopFieldKey) {
             guard let value = ChromaLocation.attachments[name] else { return nil }; chroma = value
         } else { chroma = .center }
-        self.init(format: pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ? .nv12VideoRange : .nv12FullRange,
-                  matrix: matrix, chromaLocation: chroma)
+        self.init(format: resolvedFormat, matrix: resolvedMatrix, chromaLocation: chroma,
+                  primaries: resolvedPrimaries, transfer: resolvedTransfer)
     }
     static func supportsPlanarColour(primaries: String?, transfer: String?) -> Bool {
         (primaries == nil || primaries == kCVImageBufferColorPrimaries_ITU_R_709_2 as String)
             && (transfer == nil || transfer == kCVImageBufferTransferFunction_ITU_R_709_2 as String)
+    }
+    private static func isUnspecifiedPrimaries(_ name: String) -> Bool {
+        name == "ColorPrimaries#2"
+    }
+    private static func isUnspecifiedTransfer(_ name: String) -> Bool {
+        name == "TransferFunction#2"
+    }
+    private static func isUnspecifiedMatrix(_ name: String) -> Bool {
+        name == "YCbCrMatrix#2"
     }
 }
 
@@ -465,9 +577,10 @@ nonisolated final class NetworkFrameResource: @unchecked Sendable {
     init(surface: IOSurface, opaque: Bool = false) {
         self.surface = surface; pixelBuffer = nil; geometry = nil; input = .init(opaque: opaque)
     }
-    init?(pixelBuffer: CVPixelBuffer, transform: CGAffineTransform = .identity, provenOpaque: Bool = false) {
+    init?(pixelBuffer: CVPixelBuffer, transform: CGAffineTransform = .identity,
+          provenOpaque: Bool = false, colourFallback: NetworkMediaInput.ColourFallback = .init()) {
         guard let surface = CVPixelBufferGetIOSurface(pixelBuffer)?.takeUnretainedValue(),
-              var input = NetworkMediaInput(pixelBuffer: pixelBuffer), input.matches(surface) else { return nil }
+              var input = NetworkMediaInput(pixelBuffer: pixelBuffer, fallback: colourFallback), input.matches(surface) else { return nil }
         if input.format == .bgra { input.opaque = provenOpaque }
         let geometry = NetworkMediaGeometry(pixelBuffer: pixelBuffer, transform: transform)
         guard geometry.isValid else { return nil }
