@@ -253,8 +253,10 @@ nonisolated final class ControlPlaneServer: ControlClientConnectionDelegate, @un
                 failStart(attemptID: attemptID, failure: Self.mapNWError(nwError, port: requestedPort))
             } else {
                 wasWaiting = true
-                Self.logger.warning("Remote control listener waiting: \(nwError.localizedDescription, privacy: .public)")
-                callbacks.onEvent(RecentControlEvent(summary: "Listener waiting: \(nwError.localizedDescription)"))
+                let reason = nwError.localizedDescription
+                Self.logger.warning("Remote control listener waiting: \(reason, privacy: .public)")
+                callbacks.onPhaseChanged(.waiting(reason))
+                callbacks.onEvent(RecentControlEvent(summary: "Listener waiting: \(reason)"))
             }
         case .failed(let nwError):
             failStart(attemptID: attemptID, failure: Self.mapNWError(nwError, port: requestedPort))
@@ -283,6 +285,7 @@ nonisolated final class ControlPlaneServer: ControlClientConnectionDelegate, @un
             if wasWaiting {
                 wasWaiting = false
                 Self.logger.info("Remote control listener recovered on port \(port) (\(bindMode.rawValue, privacy: .public))")
+                callbacks.onPhaseChanged(.listening(port: port, bindMode: bindMode))
                 callbacks.onEvent(RecentControlEvent(summary: "Listener recovered on port \(port) (\(bindMode.displayName))"))
             }
             return

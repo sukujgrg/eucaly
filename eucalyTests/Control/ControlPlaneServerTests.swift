@@ -405,17 +405,22 @@ final class ControlPlaneServerTests: XCTestCase {
         _ = try await wsTask.receive()
         try await waitUntil { coordinator.connectedClients.count == 1 }
 
-        // Transient .waiting must NOT kill the listener or disconnect clients
+        // Transient .waiting must surface .waiting phase without killing the listener or clients
         coordinator.simulateListenerStateForTesting(.waiting(.posix(.EHOSTUNREACH)))
-        try await Task.sleep(for: .milliseconds(80))
-        XCTAssertEqual(coordinator.phase, .listening(port: port, bindMode: .localhostOnly))
+        try await waitUntil {
+            if case .waiting = coordinator.phase { return true }
+            return false
+        }
         XCTAssertEqual(coordinator.connectedClients.count, 1)
         let (_, healthResp) = try await httpGet(port: port, path: "/api/v1/health", token: nil)
         XCTAssertEqual(healthResp.statusCode, 200)
 
-        // Recovering back to .ready logs recovery
+        // Recovering back to .ready restores .listening phase and logs recovery
         coordinator.simulateListenerStateForTesting(.ready)
-        try await waitUntil { coordinator.recentEvents.contains { $0.summary.contains("Listener recovered") } }
+        try await waitUntil {
+            coordinator.phase == .listening(port: port, bindMode: .localhostOnly)
+                && coordinator.recentEvents.contains { $0.summary.contains("Listener recovered") }
+        }
 
         // Post-listen .failed must tear down active connections and clear clients
         coordinator.simulateListenerStateForTesting(.failed(.posix(.ENETDOWN)))

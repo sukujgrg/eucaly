@@ -115,10 +115,30 @@ test('manifest.json declares Companion 5.0 node22 runtime and matching bonjour_h
   assert.ok(fields.some((f) => f.type === 'bonjour-device' && f.id === 'bonjour_host'));
 });
 
-test('resolveConnectionTarget parses bonjour_host and falls back to manual host/port', () => {
+test('resolveConnectionTarget parses bonjour_host (IPv4, bracketed and unbracketed IPv6) and falls back to manual host/port', () => {
   assert.deepEqual(resolveConnectionTarget({ bonjour_host: '192.168.1.50:49500' }), {
     host: '192.168.1.50',
     port: 49500,
+  });
+  assert.deepEqual(resolveConnectionTarget({ bonjour_host: '[::1]:49500' }), {
+    host: '::1',
+    port: 49500,
+  });
+  assert.deepEqual(resolveConnectionTarget({ bonjour_host: '[fe80::1]', port: 49417 }), {
+    host: 'fe80::1',
+    port: 49417,
+  });
+  assert.deepEqual(resolveConnectionTarget({ bonjour_host: 'fe80::1', port: 49417 }), {
+    host: 'fe80::1',
+    port: 49417,
+  });
+  assert.deepEqual(resolveConnectionTarget({ bonjour_host: '::1' }), {
+    host: '::1',
+    port: 49417,
+  });
+  assert.deepEqual(resolveConnectionTarget({ bonjour_host: '   ', host: '127.0.0.1', port: 49417 }), {
+    host: '127.0.0.1',
+    port: 49417,
   });
   assert.deepEqual(resolveConnectionTarget({ host: '127.0.0.1', port: 49417 }), {
     host: '127.0.0.1',
@@ -387,7 +407,8 @@ test('playlist item precedence, video/bg audio states, outputs, recovery, networ
   const snap = makeSnapshot([ws]);
   const { presets } = buildPresets(snap, 'eucaly');
 
-  // Badge color used on Next Slide title tile
+  // Badge color used on Workspace Label and Next Slide title tile
+  assert.deepEqual(resolvePresetColor(presets.ws1_workspace_badge, snap), workspaceBadgeColors('teal'));
   assert.deepEqual(resolvePresetColor(presets.ws1_next_slide_status, snap), workspaceBadgeColors('teal'));
 
   // Playlist item: pending overrides cued; unavailable overrides all; canCuePlaylist=false dims available item
@@ -431,7 +452,19 @@ test('playlist item precedence, video/bg audio states, outputs, recovery, networ
   assert.deepEqual(resolvePresetColor(presets.ws1_video_seek_dial, videoFailedSnap), ButtonPalette.danger);
   assert.deepEqual(resolvePresetColor(presets.ws1_video_seek_fwd, videoFailedSnap), ButtonPalette.danger);
 
-  // Outputs: disabled output dims; displayMissing stays danger even when capabilities are false
+  // Active video stopped & loaded BG audio stopped resolve to idle (distinct from disabled inactive/none)
+  const mediaStoppedSnap = makeSnapshot([
+    makeWorkspace({
+      video: { state: 'active', playback: { state: 'stopped' }, userPaused: false, muted: false, looping: false, fill: false },
+      backgroundAudio: { state: 'loaded', name: 'Pad.mp3', playback: 'stopped', looping: false, volume: 0.5 },
+    }),
+  ]);
+  assert.deepEqual(resolvePresetColor(presets.ws1_toggle_video_playback, mediaStoppedSnap), ButtonPalette.idle);
+  assert.deepEqual(resolvePresetColor(presets.ws1_video_seek_dial, mediaStoppedSnap), ButtonPalette.idle);
+  assert.deepEqual(resolvePresetColor(presets.ws1_toggle_bg_audio, mediaStoppedSnap), ButtonPalette.idle);
+  assert.deepEqual(resolvePresetColor(presets.ws1_bg_audio_vol_dial, mediaStoppedSnap), ButtonPalette.idle);
+
+  // Outputs: disabled output dims; stopping output stays amber; displayMissing stays danger
   const disabledOutSnap = makeSnapshot([
     makeWorkspace({
       outputs: [
@@ -445,6 +478,20 @@ test('playlist item precedence, video/bg audio states, outputs, recovery, networ
     }),
   ]);
   assert.deepEqual(resolvePresetColor(presets.ws1_output_1, disabledOutSnap), ButtonPalette.disabled);
+
+  const stoppingOutSnap = makeSnapshot([
+    makeWorkspace({
+      outputs: [
+        {
+          ...ws.outputs[0],
+          enabled: true,
+          readiness: 'stopping',
+          capabilities: { canStartNetwork: false, canOpenNative: false, canOpenConfidence: false, canClose: false },
+        },
+      ],
+    }),
+  ]);
+  assert.deepEqual(resolvePresetColor(presets.ws1_output_1, stoppingOutSnap), ButtonPalette.attention);
 
   const missingDisplaySnap = makeSnapshot([
     makeWorkspace({
@@ -460,13 +507,23 @@ test('playlist item precedence, video/bg audio states, outputs, recovery, networ
   ]);
   assert.deepEqual(resolvePresetColor(presets.ws1_output_1, missingDisplaySnap), ButtonPalette.danger);
 
-  // Diagnostics: network blank, issue text, recovery mode, and LOCAL AUDIO dimming in recovery mode
+  // Diagnostics: network blank, issue text, recovery mode, and recovery/capability dimming on BG controls
   assert.deepEqual(resolvePresetColor(presets.ws1_network_output_blank, snap), ButtonPalette.danger);
   const vars = snapshotToVariables(snap);
   assert.equal(vars.ws1_issue_message, 'NDI failed');
 
+  const bgVisualBlockedSnap = makeSnapshot([
+    makeWorkspace({
+      backgroundVisual: { state: 'profileOwned', visible: true },
+      capabilities: { ...makeWorkspace().capabilities, canToggleBackgroundVisual: false },
+    }),
+  ]);
+  assert.deepEqual(resolvePresetColor(presets.ws1_toggle_bg_visual, bgVisualBlockedSnap), ButtonPalette.disabled);
+
   const recoverySnap = makeSnapshot([ws], { isInRecoveryMode: true, recoveryNotice: 'Profiles read-only' });
   assert.deepEqual(resolvePresetColor(presets.recovery_mode_status, recoverySnap), ButtonPalette.danger);
   assert.deepEqual(resolvePresetColor(presets.ws1_toggle_monitor_audio, recoverySnap), ButtonPalette.disabled);
+  assert.deepEqual(resolvePresetColor(presets.ws1_bg_audio_vol_dial, recoverySnap), ButtonPalette.disabled);
+  assert.deepEqual(resolvePresetColor(presets.ws1_toggle_bg_audio_loop, recoverySnap), ButtonPalette.disabled);
   assert.equal(snapshotToVariables(recoverySnap).recovery_notice, 'Profiles read-only');
 });

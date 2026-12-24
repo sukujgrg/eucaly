@@ -44,19 +44,36 @@ export function getConfigFields(): SomeCompanionConfigField[] {
 }
 
 export function resolveConnectionTarget(config: EucalyConfig): { host: string; port: number } {
-  if (config.bonjour_host) {
-    const idx = config.bonjour_host.lastIndexOf(':');
-    if (idx > 0) {
-      const host = config.bonjour_host.slice(0, idx);
-      const parsedPort = Number(config.bonjour_host.slice(idx + 1));
+  const defaultPort = config.port ?? 49417;
+  const raw = config.bonjour_host?.trim();
+  if (raw) {
+    if (raw.startsWith('[')) {
+      const closeIdx = raw.indexOf(']');
+      if (closeIdx > 1) {
+        const host = raw.slice(1, closeIdx);
+        const rest = raw.slice(closeIdx + 1);
+        if (rest.startsWith(':')) {
+          const parsedPort = Number(rest.slice(1));
+          if (Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535) {
+            return { host, port: parsedPort };
+          }
+        }
+        return { host, port: defaultPort };
+      }
+    }
+    const firstColon = raw.indexOf(':');
+    const lastColon = raw.lastIndexOf(':');
+    if (firstColon > 0 && firstColon === lastColon) {
+      const host = raw.slice(0, lastColon);
+      const parsedPort = Number(raw.slice(lastColon + 1));
       if (host && Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535) {
         return { host, port: parsedPort };
       }
     }
-    return { host: config.bonjour_host, port: config.port ?? 49417 };
+    return { host: raw, port: defaultPort };
   }
   return {
     host: config.host?.trim() || '127.0.0.1',
-    port: config.port ?? 49417,
+    port: defaultPort,
   };
 }

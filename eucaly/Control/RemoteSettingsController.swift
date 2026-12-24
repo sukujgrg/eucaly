@@ -209,6 +209,10 @@ final class RemoteSettingsController: NSViewController, NSTextFieldDelegate {
             statusLabel.stringValue = "Starting…"
             statusLabel.textColor = .secondaryLabelColor
             retryButton.isHidden = true
+        case .waiting(let reason):
+            statusLabel.stringValue = "Waiting (\(reason))"
+            statusLabel.textColor = .systemOrange
+            retryButton.isHidden = false
         case .listening(let port, let mode):
             let hostText = mode == .localhostOnly ? "127.0.0.1:\(port)" : "All interfaces, port \(port)"
             statusLabel.stringValue = "Listening (\(hostText))"

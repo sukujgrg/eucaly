@@ -67,15 +67,16 @@ export class EucalyModuleInstance extends InstanceBase<EucalyInstanceTypes> impl
 
   async sendCommand(command: ControlPlaneCommandRequest): Promise<void> {
     if (!this.client) return;
-    if (this.client.clientState.status === 'auth_failed') {
-      this.log('error', `Cannot send ${command.action}: authentication failed (${this.client.clientState.message})`);
+    if (this.client.clientState.status !== 'ready') {
+      const reason =
+        this.client.clientState.status === 'auth_failed'
+          ? `authentication failed (${this.client.clientState.message})`
+          : `client is ${this.client.clientState.status}`;
+      this.log('warn', `Ignoring ${command.action}: ${reason}`);
       return;
     }
     try {
-      const result =
-        this.client.clientState.status === 'ready'
-          ? await this.client.sendCommandWS(command)
-          : await this.client.sendCommand(command);
+      const result = await this.client.sendCommandWS(command);
       if (!result.ok) {
         this.log('warn', `eucaly rejected ${command.action}: ${JSON.stringify(result.rejection)}`);
       }

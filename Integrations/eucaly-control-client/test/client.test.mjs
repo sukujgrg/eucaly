@@ -149,7 +149,13 @@ test('HTTP sendCommand throws on 401 transport error and passes AbortSignal time
         ok: false,
         status: 401,
         async json() {
-          return { code: 'unauthorized', message: 'Missing or invalid Authorization: Bearer token.' };
+          return {
+            ok: false,
+            error: {
+              code: 'unauthorized',
+              message: 'Missing or invalid Authorization: Bearer token.',
+            },
+          };
         },
       };
     },

@@ -188,17 +188,18 @@ export class EucalyControlClient extends EventEmitter {
       throw new Error(`HTTP ${response.status} on ${method} ${path}: non-JSON response`);
     }
     if (!response.ok) {
-      const isStructuredEnvelope =
-        typeof data === 'object' &&
-        data !== null &&
-        typeof (data as { ok?: unknown }).ok === 'boolean';
-      if (opts?.acceptErrorStatus && isStructuredEnvelope) {
+      const obj = typeof data === 'object' && data !== null ? (data as Record<string, unknown>) : null;
+      const isDomainRejection = obj !== null && obj.ok === false && obj.rejection !== undefined;
+      if (opts?.acceptErrorStatus && isDomainRejection) {
         return data as T;
       }
-      const errObj = data as { code?: unknown; message?: unknown } | null;
+      const nestedErr =
+        obj && typeof obj.error === 'object' && obj.error !== null
+          ? (obj.error as Record<string, unknown>)
+          : obj;
       const detail =
-        errObj && typeof errObj.code === 'string' && typeof errObj.message === 'string'
-          ? ` (${errObj.code}: ${errObj.message})`
+        nestedErr && typeof nestedErr.code === 'string' && typeof nestedErr.message === 'string'
+          ? ` (${nestedErr.code}: ${nestedErr.message})`
           : '';
       throw new Error(`HTTP ${response.status} on ${method} ${path}${detail}`);
     }

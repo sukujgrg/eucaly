@@ -116,13 +116,25 @@ export function buildPresets(
     });
 
     // --- Program Group ---
+    presets[id('workspace_badge')] = {
+      type: 'simple',
+      name: `${labelPrefix}Workspace Label`,
+      style: {
+        text: `${v(`${ws.varPrefix}_name`)}\\n${v(`${ws.varPrefix}_phase_label`)}`,
+        size: 'auto',
+        ...badgeStyle,
+      },
+      steps: [{ down: [], up: [] }],
+      feedbacks: [dimWhenDisconnected()],
+    };
+
     presets[id('current_slide_status')] = {
       type: 'simple',
       name: `${labelPrefix}Current Slide & Phase`,
       style: {
         text: `${shortTag}${v(`${ws.varPrefix}_phase_label`)}\\n${v(`${ws.varPrefix}_current_slide_title`)}`,
         size: 'auto',
-        ...badgeStyle,
+        ...ButtonPalette.idle,
       },
       steps: [{ down: [], up: [] }],
       feedbacks: [
@@ -661,6 +673,7 @@ export function buildPresets(
           options: { workspace: ws.target, state: 'none' },
           style: ButtonPalette.disabled,
         },
+        dimWhenUnavailable('canToggleBackgroundVisual'),
         dimWhenDisconnected(),
       ],
     };
@@ -734,6 +747,11 @@ export function buildPresets(
           options: { workspace: ws.target, state: 'none' },
           style: ButtonPalette.disabled,
         },
+        {
+          feedbackId: 'recovery_mode',
+          options: {},
+          style: ButtonPalette.disabled,
+        },
         dimWhenDisconnected(),
       ],
     };
@@ -768,6 +786,11 @@ export function buildPresets(
         {
           feedbackId: 'background_audio_state',
           options: { workspace: ws.target, state: 'none' },
+          style: ButtonPalette.disabled,
+        },
+        {
+          feedbackId: 'recovery_mode',
+          options: {},
           style: ButtonPalette.disabled,
         },
         dimWhenDisconnected(),
@@ -840,6 +863,7 @@ export function buildPresets(
         type: 'simple',
         name: 'Program',
         presets: [
+          id('workspace_badge'),
           id('current_slide_status'),
           id('next_slide_status'),
           id('show_slides'),
@@ -911,6 +935,11 @@ export function buildPresets(
           feedbacks: [
             {
               feedbackId: 'output_readiness',
+              options: { destinationId: dest.id, group: 'unavailable_action' },
+              style: ButtonPalette.disabled,
+            },
+            {
+              feedbackId: 'output_readiness',
               options: { destinationId: dest.id, group: 'active' },
               style: ButtonPalette.live,
             },
@@ -918,11 +947,6 @@ export function buildPresets(
               feedbackId: 'output_readiness',
               options: { destinationId: dest.id, group: 'transitioning' },
               style: ButtonPalette.attention,
-            },
-            {
-              feedbackId: 'output_readiness',
-              options: { destinationId: dest.id, group: 'unavailable_action' },
-              style: ButtonPalette.disabled,
             },
             {
               feedbackId: 'output_readiness',

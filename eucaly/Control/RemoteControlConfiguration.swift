@@ -93,6 +93,7 @@ nonisolated enum RemoteControlFailure: Equatable, Error, Sendable {
 nonisolated enum RemoteControlPhase: Equatable, Sendable {
     case disabled
     case starting
+    case waiting(String)
     case listening(port: UInt16, bindMode: RemoteControlBindMode)
     case stopping
     case failed(RemoteControlFailure)
