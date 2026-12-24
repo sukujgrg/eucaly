@@ -134,3 +134,11 @@ __pycache__/
 *.swp
 *.bak
 *.orig
+
+# Integrations (Node / TypeScript; package-lock.json is committed)
+Integrations/**/node_modules/
+Integrations/**/dist/
+Integrations/**/coverage/
+Integrations/**/pkg/
+Integrations/**/*.tgz
+*.tsbuildinfo

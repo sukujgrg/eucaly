@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help build test test-network-architecture test-codex-agents test-ndi-stress test-ndi-diagnostics test-release clean release release-check release-notarize release-publish
+.PHONY: help build test test-integrations test-network-architecture test-codex-agents test-ndi-stress test-ndi-diagnostics test-release clean release release-check release-notarize release-publish
 
 NOTARY_PROFILE ?= eucalyNotary
 NOTES_FILE ?=
@@ -14,7 +14,8 @@ help:
 	  'make release-check     Check source, destination, and CI only' \
 	  'make release-notarize  Produce signed local artifacts without publishing' \
 	  'make release-publish   Publish saved artifacts without building or notarizing' \
-	  'make test              Run app and release regression tests' \
+	  'make test              Run app, integration, and release regression tests' \
+	  'make test-integrations Run JS SDK and Companion module tests' \
 	  'make test-network-architecture  Check shared network and SDK ownership' \
 	  'make test-codex-agents  Validate project agent configuration and references' \
 	  'make test-ndi-stress   Run the opt-in 15-minute real-SDK NDI stress test' \
@@ -49,7 +50,11 @@ test-release:
 	python3 scripts/test-update-feed.py
 	python3 scripts/test-release-workflow.py
 
-test: test-release test-network-architecture
+test-integrations:
+	npm --prefix Integrations/eucaly-control-client test
+	npm --prefix Integrations/companion-module-eucaly test
+
+test: test-release test-network-architecture test-integrations
 	xcodebuild -project eucaly.xcodeproj -scheme eucaly \
 		-destination 'platform=macOS' -configuration Debug \
 		-derivedDataPath build/DerivedData test \

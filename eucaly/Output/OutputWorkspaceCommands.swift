@@ -248,6 +248,9 @@ final class OutputWorkspaceCommands {
         closeConfirmation?.applyCleanRemotePreviewCompletion(hasSlides: hasSlides)
     }
     var controlPlane: WorkspaceControlPlane? { workspaceWindows?.controlPlane }
+    func notifyControlPlaneExternalChange() {
+        workspaceWindows?.notifyControlPlaneExternalChange()
+    }
     var referencedFileURLs: Set<URL> { workspaceWindows?.referencedFileURLs ?? [] }
     func fileRemovalProblem(matchingFile: (URL) -> Bool) -> String? {
         guard let workspaceWindows else { return "These workspace controls are no longer available." }

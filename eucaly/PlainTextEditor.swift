@@ -4,6 +4,11 @@ import AppKit
 @MainActor
 final class PlainTextEditorFocusController {
     private weak var textView: NSTextView?
+    var onMarkedTextStateChanged: ((Bool) -> Void)? {
+        didSet {
+            bindMarkedTextCallback(on: textView as? LyricsTextView)
+        }
+    }
 
     private var ownsFirstResponder: Bool {
         guard let textView, let window = textView.window else { return false }
@@ -11,12 +16,27 @@ final class PlainTextEditorFocusController {
     }
 
     func attach(_ textView: NSTextView) {
+        if let previous = self.textView as? LyricsTextView, previous !== textView {
+            previous.onMarkedTextStateChanged = nil
+        }
         self.textView = textView
+        bindMarkedTextCallback(on: textView as? LyricsTextView)
     }
 
     func detach(_ textView: NSTextView) {
         guard self.textView === textView else { return }
+        let hadMarked = (textView as? LyricsTextView)?.hasMarkedText() == true
+        (textView as? LyricsTextView)?.onMarkedTextStateChanged = nil
         self.textView = nil
+        if hadMarked {
+            onMarkedTextStateChanged?(false)
+        }
+    }
+
+    private func bindMarkedTextCallback(on lyricsView: LyricsTextView?) {
+        lyricsView?.onMarkedTextStateChanged = { [weak self] active in
+            self?.onMarkedTextStateChanged?(active)
+        }
     }
 
     @discardableResult

@@ -104,14 +104,15 @@ final class WorkspacePlaylistCoordinator {
 
     init(
         defaults: UserDefaults? = nil,
-        inventory: LibraryInventoryStore = .shared,
+        inventory: LibraryInventoryStore? = nil,
         primaryWorkspaceExists: @escaping () -> Bool
     ) {
+        let resolvedInventory = inventory ?? .shared
         self.defaults = defaults
-        self.inventory = inventory
+        self.inventory = resolvedInventory
         self.primaryWorkspaceExists = primaryWorkspaceExists
 
-        self.inventoryCancellable = inventory.changes.sink { [weak self] snapshot in
+        self.inventoryCancellable = resolvedInventory.changes.sink { [weak self] snapshot in
             self?.handleInventorySnapshot(snapshot)
         }
 

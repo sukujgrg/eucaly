@@ -217,9 +217,19 @@ public struct ContentView: View {
 
     public var body: some View {
         rootSplitView
-            .onChange(of: lyricsEditor.documentID) { _, _ in lyricsCleanupController.cancel() }
+            .onChange(of: lyricsEditor.documentID) { _, _ in
+                lyricsCleanupController.cancel()
+                workspaceCommands.notifyControlPlaneExternalChange()
+            }
             .onChange(of: lyricsEditor.isEditing) { _, isEditing in
                 if !isEditing { lyricsCleanupController.cancel() }
+                workspaceCommands.notifyControlPlaneExternalChange()
+            }
+            .onChange(of: lyricsEditor.hasUnsavedChanges) { _, _ in
+                workspaceCommands.notifyControlPlaneExternalChange()
+            }
+            .onChange(of: lyricsEditor.previewAdmissionGeneration) { _, _ in
+                workspaceCommands.notifyControlPlaneExternalChange()
             }
             .environment(\.lyricsProjectionSize, lyricsProjectionSize)
             .environment(\.audienceOutputProfile, session.outputCoordinator.thumbnailProfile(workspace: session.outputSourceID))
@@ -296,6 +306,9 @@ public struct ContentView: View {
         .onAppear {
             guard !hasInitializedControls else { return }
             hasInitializedControls = true
+            lyricsEditorFocusController.onMarkedTextStateChanged = { [workspaceCommands] _ in
+                workspaceCommands.notifyControlPlaneExternalChange()
+            }
             handleRootOnAppear()
             syncWindowCaptureFrameRate()
         }
@@ -1072,12 +1085,20 @@ public struct ContentView: View {
     }
 
     private func updateLibraryRootAccess(_ url: URL?) {
+        let hadScope = libraryProjection.hasActiveSecurityScopedAccess
         guard libraryProjection.updateRootAccess(url) else { return }
         fileTrashController.cancel()
+        if libraryProjection.hasActiveSecurityScopedAccess != hadScope {
+            workspaceCommands.notifyControlPlaneExternalChange()
+        }
     }
 
     private func releaseSecurityScopedAccess() {
+        let hadScope = libraryProjection.hasActiveSecurityScopedAccess
         libraryProjection.releaseRootAccess()
+        if hadScope {
+            workspaceCommands.notifyControlPlaneExternalChange()
+        }
     }
 
     private func selectBackgroundAudio(_ url: URL) {

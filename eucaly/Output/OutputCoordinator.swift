@@ -388,7 +388,7 @@ final class OutputCoordinator: ObservableObject {
          keyWindow: @escaping @MainActor () -> NSWindow? = { NSApp.keyWindow },
          driverFactory: @escaping @MainActor () -> any OutputDestinationDriving = { OutputWindowDestination() },
          libraryDefaults: UserDefaults? = nil,
-         libraryInventory: LibraryInventoryStore = .shared,
+         libraryInventory: LibraryInventoryStore? = nil,
          previewDocumentComposer: @escaping @Sendable ([URL]) -> PresentationDocumentComposer.CompositionResult = PresentationDocumentComposer.compose(urls:)) {
         self.profiles = profiles; self.displays = displays; self.retainsPreparedSessions = retainsPreparedSessions
         self.keyWindow = keyWindow
@@ -397,7 +397,7 @@ final class OutputCoordinator: ObservableObject {
         self.previewDocumentComposer = previewDocumentComposer
         self.playlists = WorkspacePlaylistCoordinator(
             defaults: libraryDefaults,
-            inventory: libraryInventory,
+            inventory: libraryInventory ?? .shared,
             primaryWorkspaceExists: { [weak profiles] in
                 profiles?.document.workspaces.contains { $0.id == OutputWorkspaceRecord.primaryID } ?? false
             }
@@ -454,8 +454,17 @@ final class OutputCoordinator: ObservableObject {
     func pendingRemoteCue(workspace id: UUID) -> PendingRemoteCue? {
         pendingRemoteCues[id]
     }
+    private func setPendingRemoteCue(_ cue: PendingRemoteCue?, for id: UUID) {
+        if let cue {
+            pendingRemoteCues[id] = cue
+            objectWillChange.send()
+        } else if pendingRemoteCues.removeValue(forKey: id) != nil {
+            objectWillChange.send()
+        }
+    }
     func cancelPendingRemoteCue(workspace id: UUID) {
         guard let pending = pendingRemoteCues.removeValue(forKey: id) else { return }
+        objectWillChange.send()
         if let flow = programs[id]?.flow, flow.previewLoadToken == pending.token {
             flow.cancelPreviewLoad()
         }
@@ -474,7 +483,7 @@ final class OutputCoordinator: ObservableObject {
         guard !ordered.isEmpty else {
             switch origin {
             case .localSelection:
-                pendingRemoteCues.removeValue(forKey: workspaceID)
+                setPendingRemoteCue(nil, for: workspaceID)
                 onCommit?(false)
                 if preSkippedTitles.isEmpty {
                     flow.clearPreviewDocument()
@@ -483,7 +492,7 @@ final class OutputCoordinator: ObservableObject {
                 }
             case .remotePlaylistCue(let entryID):
                 guard canCommit?() != false else { return }
-                pendingRemoteCues.removeValue(forKey: workspaceID)
+                setPendingRemoteCue(nil, for: workspaceID)
                 let hadWindowPreview = flow.previewContainsCaptureWindow()
                 onCommit?(false)
                 playlistStore(workspace: workspaceID).setSelection(.playlist(primary: entryID, entryIDs: [entryID]))
@@ -495,25 +504,28 @@ final class OutputCoordinator: ObservableObject {
             return
         }
         guard ordered.allSatisfy({ fileAdmissionProblem(for: $0) == nil }) else { return }
-        pendingRemoteCues.removeValue(forKey: workspaceID)
+        setPendingRemoteCue(nil, for: workspaceID)
         let source = PresentationFlowController.PreviewSource.files(ordered)
         let token = flow.beginPreviewLoad(to: source)
         if case .remotePlaylistCue(let entryID) = origin {
             let store = playlistStore(workspace: workspaceID)
-            pendingRemoteCues[workspaceID] = PendingRemoteCue(
-                token: token,
-                entryID: entryID,
-                baselineSelectionGeneration: store.selectionGeneration
+            setPendingRemoteCue(
+                PendingRemoteCue(
+                    token: token,
+                    entryID: entryID,
+                    baselineSelectionGeneration: store.selectionGeneration
+                ),
+                for: workspaceID
             )
         }
         let composer = self.previewDocumentComposer
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let composed = composer(ordered)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 let clearPendingIfMatching: () -> Void = {
                     if self.pendingRemoteCues[workspaceID]?.token == token {
-                        self.pendingRemoteCues.removeValue(forKey: workspaceID)
+                        self.setPendingRemoteCue(nil, for: workspaceID)
                     }
                 }
                 guard self.profiles.document.workspaces.contains(where: { $0.id == workspaceID }),
@@ -542,7 +554,7 @@ final class OutputCoordinator: ObservableObject {
                         flow.cancelPreviewLoad()
                         return
                     }
-                    self.pendingRemoteCues.removeValue(forKey: workspaceID)
+                    self.setPendingRemoteCue(nil, for: workspaceID)
                 }
                 let hadWindowPreview = flow.previewContainsCaptureWindow()
                 let skipped = preSkippedTitles + composed.skippedTitles
@@ -659,6 +671,7 @@ final class OutputCoordinator: ObservableObject {
         guard let reservation = fileRemovalFence.begin(at: url, requesterWorkspaceID: requesterWorkspaceID, matches: matches) else {
             return .blocked("Another file is being moved to the Trash. Wait for it to finish.")
         }
+        objectWillChange.send()
         return .admitted(reservation)
     }
     /// Acceptance is fenced throughout the native operation, including while
@@ -711,6 +724,7 @@ final class OutputCoordinator: ObservableObject {
         if removed {
             playlists.refreshSidebarItems()
         }
+        objectWillChange.send()
         return FileRemovalOutcome(finished: true, remainingPendingPreviewURLsByWorkspace: remainingPendingByWorkspace)
     }
     private func currentFileURLs(in session: PresentationSession) -> Set<URL> {
@@ -792,7 +806,7 @@ final class OutputCoordinator: ObservableObject {
             state.session?.clearBackgroundAudio()
             state.retainedSession = nil
         }
-        pendingRemoteCues.removeValue(forKey: id)
+        setPendingRemoteCue(nil, for: id)
         playlists.deleteWorkspace(id)
         if audioSession?.outputSourceID == id { audioWeak = nil; retainedAudio = nil }
         workspaceIssues[id] = nil
@@ -1544,6 +1558,102 @@ final class OutputCoordinator: ObservableObject {
     }
     /// Settings can inspect the saved owner's issue without changing controls
     /// focus or preparing a closed workspace's presentation session.
+    func isSeekingProgramVideo(workspace id: UUID) -> Bool {
+        programs[id]?.media.isSeekingProgram ?? false
+    }
+
+    func isNetworkOutputBlank(workspace id: UUID) -> Bool {
+        let rows = destinations(workspace: id).filter(\.enabled)
+        return programs[id]?.snapshot.localMedia.map { !OutputContentClassifier.supportsNetworkOutput($0) } == true
+            && rows.contains { $0.isNetworkDestination && isOpen($0.id) }
+    }
+
+    func structuredIssues(workspace id: UUID) -> [WorkspaceIssueSnapshot] {
+        var result: [WorkspaceIssueSnapshot] = []
+        let actionIssue = workspaceIssues[id]
+        if let current = actionIssue {
+            let reason: WorkspaceIssueSnapshot.Reason
+            let destinationID: UUID?
+            let message: String
+            switch current.reason {
+            case .presentation:
+                reason = .presentation
+                destinationID = nil
+                message = current.message
+            case .contentAdmission:
+                reason = .contentAdmission
+                destinationID = nil
+                message = retainedProgramNotice(current.message, workspace: id)
+            case .outputAction(let destID):
+                reason = .outputAction
+                destinationID = destID
+                message = current.message
+            case .background:
+                reason = .background
+                destinationID = nil
+                message = current.message
+            case .assignment(let destID, _):
+                reason = .monitorAssignment
+                destinationID = destID
+                message = current.message
+            case .disconnected:
+                reason = .disconnected
+                destinationID = nil
+                message = current.message
+            case .transfer:
+                reason = .transfer
+                destinationID = nil
+                message = current.message
+            case .capture:
+                reason = .capture
+                destinationID = nil
+                message = current.message
+            case .fileAction:
+                reason = .fileAction
+                destinationID = nil
+                message = current.message
+            case .appearanceEdit:
+                reason = .appearanceEdit
+                destinationID = nil
+                message = current.message
+            case .backgroundAudioEdit:
+                reason = .backgroundAudioEdit
+                destinationID = nil
+                message = current.message
+            }
+            result.append(WorkspaceIssueSnapshot(reason: reason, destinationID: destinationID, message: message))
+        } else if programs[id]?.snapshot.visible == true,
+                  hasAcceptedForeground(workspace: id),
+                  !currentMatchesAcceptedProgram(workspace: id) {
+            result.append(WorkspaceIssueSnapshot(
+                reason: .unacceptedCurrent,
+                destinationID: nil,
+                message: retainedProgramNotice("Current has not been accepted by live output.", workspace: id)
+            ))
+        }
+
+        let rows = destinations(workspace: id).filter(\.enabled)
+        for row in rows {
+            if let reason = network.state(row.id).failureReason, dismissedNetworkFailures[row.id] != reason {
+                result.append(WorkspaceIssueSnapshot(
+                    reason: .networkFailure,
+                    destinationID: row.id,
+                    message: networkMessage(reason, id: row.id)
+                ))
+            }
+        }
+        for row in rows {
+            if !dismissedNetworkPerformance.contains(row.id), let notice = network.performanceNotice(row.id) {
+                result.append(WorkspaceIssueSnapshot(
+                    reason: .networkPerformance,
+                    destinationID: row.id,
+                    message: networkMessage(notice, id: row.id)
+                ))
+            }
+        }
+        return result
+    }
+
     func outputIssue(workspace: UUID) -> String? { workspaceIssue(workspace) }
     func hasAppearanceEditIssue(workspace: UUID) -> Bool {
         if case .appearanceEdit? = workspaceIssues[workspace]?.reason { return true }

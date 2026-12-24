@@ -147,7 +147,7 @@ nonisolated enum NetworkVideoInputPolicy {
             let primaries = value(kCMFormatDescriptionExtension_ColorPrimaries).flatMap { NetworkMediaInput.Primaries.attachments[$0] }
             let transfer = value(kCMFormatDescriptionExtension_TransferFunction).flatMap { NetworkMediaInput.Transfer.attachments[$0] }
             let matrix = value(kCMFormatDescriptionExtension_YCbCrMatrix).flatMap { NetworkMediaInput.Matrix.attachments[$0] }
-            guard let matrix else { return false }
+            guard matrix != nil else { return false }
             let isHDRTransfer = transfer == .pq || transfer == .hlg
             let isWideGamut = primaries == .rec2020 || primaries == .p3D65
             return (isHDRTransfer || isWideGamut) && (transfer != nil) && (primaries != nil || isHDRTransfer)
