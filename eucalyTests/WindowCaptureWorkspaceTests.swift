@@ -358,6 +358,25 @@ final class WindowCaptureWorkspaceTests: XCTestCase {
         XCTAssertTrue(f.outputs.isPresenting(workspace: f.a.outputSourceID))
     }
 
+    func testControlPlaneClearReleasesUnusedWindowCaptureSelectionAndCollapsesCurrent() throws {
+        let manager = selectedWindowManager()
+        let f = try Fixture(captureManager: manager)
+        defer { f.outputs.stopAllOutputs() }
+        var events: [WorkspaceControlPlane.Event] = []
+        let plane = f.outputs.makeControlPlane(onEvent: { events.append($0) })
+        let aFlow = f.outputs.program(f.a.outputSourceID).flow
+
+        f.a.setSlides([windowSlide()])
+        aFlow.apply(.currentBecameVisible)
+        XCTAssertTrue(manager.hasPickedWindow(windowID))
+        XCTAssertEqual(aFlow.detailPaneDisclosure.current, .expanded)
+
+        XCTAssertTrue(plane.execute(.clear(workspaceID: f.a.outputSourceID)).isExecuted)
+        XCTAssertFalse(manager.hasPickedWindow(windowID), "Control-plane clear must release unused picked window")
+        XCTAssertEqual(aFlow.detailPaneDisclosure.current, .collapsed)
+        XCTAssertEqual(events, [.didClearCurrent(workspaceID: f.a.outputSourceID, clearedCaptureWindow: true)])
+    }
+
     private func windowSlide() -> Slide {
         Slide(index: 0, content: .capturedWindow(windowID), label: "Picked Window")
     }
@@ -416,12 +435,13 @@ final class WindowCaptureWorkspaceTests: XCTestCase {
         let b: PresentationSession
         let closedWorkspaceID: UUID
 
-        init(monitor: ProjectionMonitor? = nil) throws {
+        init(monitor: ProjectionMonitor? = nil, captureManager: ScreenCaptureManager? = nil) throws {
             let store = OutputProfileStore(monitor: monitor?.target)
             let bID = try XCTUnwrap(store.addWorkspace(name: "Other"))
             closedWorkspaceID = try XCTUnwrap(store.addWorkspace(name: "Closed"))
             let displays = ProjectionDisplayManager(displays: { monitor.map { [$0] } ?? [] })
             outputs = OutputCoordinator(profiles: store, displays: displays, retainsPreparedSessions: true,
+                                        captureManager: captureManager,
                                         driverFactory: { FakeOutputDriver() })
             a = outputs.session(workspace: store.document.workspaces[0].id)
             b = outputs.session(workspace: bID)

@@ -597,7 +597,22 @@ final class WorkspaceControlPlane {
     let outputs: OutputCoordinator
     private let badgeProvider: (@MainActor (UUID) -> OutputWorkspaceTabBadge)?
     private let controlsPreviewState: (@MainActor (UUID) -> WorkspaceControlsPreviewState)?
-    private let endCleanEditorForPreview: (@MainActor (UUID, Bool) -> Void)?
+    nonisolated enum Event: Equatable, Sendable {
+        case didLoadPreviewToCurrent(workspaceID: UUID, wasEditorPreview: Bool)
+        case didClearCurrent(workspaceID: UUID, clearedCaptureWindow: Bool)
+        case didCompleteRemotePreview(workspaceID: UUID, hasSlides: Bool)
+
+        var workspaceID: UUID {
+            switch self {
+            case .didLoadPreviewToCurrent(let id, _),
+                 .didClearCurrent(let id, _),
+                 .didCompleteRemotePreview(let id, _):
+                return id
+            }
+        }
+    }
+
+    private let onEvent: (@MainActor (Event) -> Void)?
     private let requireSecurityScopeForFilePreview: Bool
     fileprivate let externalChanges: AnyPublisher<Void, Never>?
 
@@ -605,14 +620,14 @@ final class WorkspaceControlPlane {
         outputs: OutputCoordinator,
         badgeProvider: (@MainActor (UUID) -> OutputWorkspaceTabBadge)? = nil,
         controlsPreviewState: (@MainActor (UUID) -> WorkspaceControlsPreviewState)? = nil,
-        endCleanEditorForPreview: (@MainActor (UUID, Bool) -> Void)? = nil,
+        onEvent: (@MainActor (Event) -> Void)? = nil,
         requireSecurityScopeForFilePreview: Bool = false,
         externalChanges: AnyPublisher<Void, Never>? = nil
     ) {
         self.outputs = outputs
         self.badgeProvider = badgeProvider
         self.controlsPreviewState = controlsPreviewState
-        self.endCleanEditorForPreview = endCleanEditorForPreview
+        self.onEvent = onEvent
         self.requireSecurityScopeForFilePreview = requireSecurityScopeForFilePreview
         self.externalChanges = externalChanges
     }
@@ -938,6 +953,9 @@ final class WorkspaceControlPlane {
             guard outputs.presentLocal(session, activation: .show) else {
                 return .rejected(.operationFailed(outputs.outputIssue(workspace: workspaceID) ?? "Unable to show slides."))
             }
+            if session.isPresenting && session.areSlidesVisible {
+                outputs.existingProgram(workspace: workspaceID)?.flow.apply(.currentBecameVisible)
+            }
             return .executed(snapshot())
 
         case .startNetworkOutput(let destinationID):
@@ -964,7 +982,15 @@ final class WorkspaceControlPlane {
 
         case .clear(let workspaceID):
             guard let session = outputs.preparedSession(workspace: workspaceID) else { return .rejected(.emptyCurrent) }
+            let clearedCaptureWindow = (0..<session.slideCount).contains {
+                session.slide(at: $0)?.captureWindowID != nil
+            }
             session.clearSlides()
+            outputs.existingProgram(workspace: workspaceID)?.flow.apply(.clearedCurrent)
+            if clearedCaptureWindow {
+                outputs.releaseUnusedWindowCaptureSelection()
+            }
+            onEvent?(.didClearCurrent(workspaceID: workspaceID, clearedCaptureWindow: clearedCaptureWindow))
             return .executed(snapshot())
 
         case .toggleSlides(let workspaceID):
@@ -975,6 +1001,9 @@ final class WorkspaceControlPlane {
                 if session.currentSlide == nil { session.currentSlideID = session.firstSlideID }
                 guard outputs.presentLocal(session, activation: .show) else {
                     return .rejected(.operationFailed(outputs.outputIssue(workspace: workspaceID) ?? "Unable to show slides."))
+                }
+                if session.isPresenting && session.areSlidesVisible {
+                    outputs.existingProgram(workspace: workspaceID)?.flow.apply(.currentBecameVisible)
                 }
             }
             return .executed(snapshot())
@@ -1027,7 +1056,9 @@ final class WorkspaceControlPlane {
                     outputs.releaseUnusedWindowCaptureSelection()
                 }
             }
+            flow.apply(.loadedPreviewToCurrent(wasEditorPreview: isEditorPreview))
             session.requestCurrentProjection()
+            onEvent?(.didLoadPreviewToCurrent(workspaceID: workspaceID, wasEditorPreview: isEditorPreview))
             return .executed(snapshot())
 
         case .previewPlaylistEntry(let workspaceID, let entryID):
@@ -1048,7 +1079,7 @@ final class WorkspaceControlPlane {
                 return true
             }
             let onCommit: @MainActor (Bool) -> Void = { [weak self] hasSlides in
-                self?.endCleanEditorForPreview?(workspaceID, hasSlides)
+                self?.onEvent?(.didCompleteRemotePreview(workspaceID: workspaceID, hasSlides: hasSlides))
             }
             if let resolvedURL, !isScopeBlocked {
                 outputs.stagePreviewFiles(

@@ -636,7 +636,7 @@ private final class OMTProductionRun {
         if let pdf = flow.previewPDFSource { accepted = flow.setCurrentPDFSource(pdf, in: session, preferredSelection: flow.previewSelectionID) }
         else { accepted = flow.setCurrentSlides(flow.previewSlides, in: session, preferredSelection: flow.previewSelectionID) }
         guard accepted else { throw OMTProductionFailure.invalid("Current replacement was rejected") }
-        flow.clearPreviewDocument(); flow.isCurrentCollapsed = false
+        flow.clearPreviewDocument(); flow.apply(.loadedPreviewToCurrent(wasEditorPreview: false))
         if show { _ = outputs.makeControlPlane().execute(.show(workspaceID: session.outputSourceID)) } else { session.requestCurrentProjection() }
     }
     private func readable(_ url: URL) throws -> URL {

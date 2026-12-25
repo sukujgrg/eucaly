@@ -1374,10 +1374,10 @@ final class WorkspaceControlPlaneTests: XCTestCase {
         var controlsState = WorkspaceControlsPreviewState(
             lifecycle: .open(editor: .dirty(sourceURL: nil, isPreviewSource: true, isPreviewSynced: false), resourceScope: .none)
         )
-        var cleanEditorCompletions: [Bool] = []
+        var events: [WorkspaceControlPlane.Event] = []
         let plane = outputs.makeControlPlane(
             controlsPreviewState: { _ in controlsState },
-            endCleanEditorForPreview: { _, hasSlides in cleanEditorCompletions.append(hasSlides) }
+            onEvent: { events.append($0) }
         )
 
         // 1. Dirty editor rejects preflight.
@@ -1407,7 +1407,7 @@ final class WorkspaceControlPlaneTests: XCTestCase {
         }
         XCTAssertFalse(outputs.program(homeID).flow.isPreviewLoading)
         XCTAssertNil(store.cuedEntryID, "Cancelled mid-load cue must not flicker or commit")
-        XCTAssertTrue(cleanEditorCompletions.isEmpty)
+        XCTAssertTrue(events.isEmpty)
 
         // 3. Clean editor with captureManager == nil over existing .window preview succeeds and ends clean editor.
         controlsState = WorkspaceControlsPreviewState(
@@ -1420,7 +1420,74 @@ final class WorkspaceControlPlaneTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(10))
         }
         XCTAssertEqual(store.cuedEntryID, entryB)
-        XCTAssertEqual(cleanEditorCompletions, [true])
+        XCTAssertEqual(events, [.didCompleteRemotePreview(workspaceID: homeID, hasSlides: true)])
+    }
+
+    func testControlPlanePaneDisclosureAndSynchronousEventsForLoadClearShowToggle() throws {
+        let f = try Fixture()
+        defer { f.tearDown() }
+
+        var controlsState = WorkspaceControlsPreviewState.closed
+        var events: [WorkspaceControlPlane.Event] = []
+        let plane = f.outputs.makeControlPlane(
+            controlsPreviewState: { _ in controlsState },
+            onEvent: { events.append($0) }
+        )
+        let flow = f.outputs.program(f.homeID).flow
+
+        // 1. Rejected clear on empty Current preserves disclosure and emits no event.
+        flow.apply(.toggleCurrent)
+        XCTAssertEqual(flow.detailPaneDisclosure.current, .expanded)
+        XCTAssertEqual(plane.execute(.clear(workspaceID: f.homeID)), .rejected(.emptyCurrent))
+        XCTAssertEqual(flow.detailPaneDisclosure.current, .expanded)
+        XCTAssertTrue(events.isEmpty)
+        flow.apply(.clearedCurrent)
+
+        // 2. Non-editor loadPreviewToCurrent collapses Preview, expands Current, and emits event synchronously.
+        flow.setPreviewSlides(LyricsParser.parseDocument("Verse\nAPI Load").slides)
+        XCTAssertEqual(flow.detailPaneDisclosure, DetailPaneDisclosure(preview: .expanded, current: .collapsed))
+        XCTAssertTrue(plane.execute(.loadPreviewToCurrent(workspaceID: f.homeID)).isExecuted)
+        XCTAssertEqual(flow.detailPaneDisclosure, DetailPaneDisclosure(preview: .collapsed, current: .expanded))
+        XCTAssertEqual(events, [.didLoadPreviewToCurrent(workspaceID: f.homeID, wasEditorPreview: false)])
+
+        // 3. Successful clear collapses Current and emits event synchronously.
+        events.removeAll()
+        XCTAssertTrue(plane.execute(.clear(workspaceID: f.homeID)).isExecuted)
+        XCTAssertEqual(flow.detailPaneDisclosure.current, .collapsed)
+        XCTAssertEqual(events, [.didClearCurrent(workspaceID: f.homeID, clearedCaptureWindow: false)])
+
+        // 4. Editor preview loadPreviewToCurrent keeps Preview expanded and expands Current.
+        events.removeAll()
+        let songURL = URL(fileURLWithPath: "/tmp/editor-parity.txt")
+        controlsState = WorkspaceControlsPreviewState(
+            isControlsOpen: true,
+            isEditorPreviewSource: true,
+            isEditorPreviewSynced: true,
+            hasSecurityScopedAccess: true,
+            editorSourceURL: songURL
+        )
+        flow.setPreviewSource(.lyrics)
+        flow.setPreviewSlides(LyricsParser.parseDocument("Verse\nEditor Load").slides)
+        XCTAssertEqual(flow.detailPaneDisclosure.preview, .expanded)
+        XCTAssertTrue(plane.execute(.loadPreviewToCurrent(workspaceID: f.homeID)).isExecuted)
+        XCTAssertEqual(flow.detailPaneDisclosure, DetailPaneDisclosure(preview: .expanded, current: .expanded))
+        XCTAssertEqual(events, [.didLoadPreviewToCurrent(workspaceID: f.homeID, wasEditorPreview: true)])
+
+        // 5. show and toggleSlides expand Current when becoming visible; hiding preserves disclosure.
+        flow.apply(.clearedCurrent)
+        XCTAssertEqual(flow.detailPaneDisclosure.current, .collapsed)
+        XCTAssertTrue(plane.execute(.show(workspaceID: f.homeID)).isExecuted)
+        XCTAssertEqual(flow.detailPaneDisclosure.current, .expanded)
+
+        // toggleSlides hides -> preserves expanded disclosure.
+        XCTAssertTrue(plane.execute(.toggleSlides(workspaceID: f.homeID)).isExecuted)
+        XCTAssertEqual(flow.detailPaneDisclosure.current, .expanded)
+
+        // Collapse manually, then toggleSlides shows -> expands Current again.
+        flow.apply(.clearedCurrent)
+        XCTAssertEqual(flow.detailPaneDisclosure.current, .collapsed)
+        XCTAssertTrue(plane.execute(.toggleSlides(workspaceID: f.homeID)).isExecuted)
+        XCTAssertEqual(flow.detailPaneDisclosure.current, .expanded)
     }
 
     func testRemoteCueCancelledWhenLocalSelectionChangesOrExplicitlyCancelled() async throws {

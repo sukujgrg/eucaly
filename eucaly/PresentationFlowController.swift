@@ -8,6 +8,33 @@ final class PreviewSelectionState: ObservableObject {
     @Published var selectedSlideID: Slide.ID?
 }
 
+nonisolated enum PaneDisclosure: Equatable, Sendable {
+    case collapsed
+    case expanded
+
+    var isCollapsed: Bool { self == .collapsed }
+    var isExpanded: Bool { self == .expanded }
+
+    mutating func toggle() {
+        self = (self == .collapsed) ? .expanded : .collapsed
+    }
+}
+
+nonisolated struct DetailPaneDisclosure: Equatable, Sendable {
+    var preview: PaneDisclosure = .expanded
+    var current: PaneDisclosure = .collapsed
+}
+
+nonisolated enum PaneDisclosureEvent: Equatable, Sendable {
+    case togglePreview
+    case toggleCurrent
+    case previewCommitted(hasSlides: Bool)
+    case editorOpened
+    case loadedPreviewToCurrent(wasEditorPreview: Bool)
+    case clearedCurrent
+    case currentBecameVisible
+}
+
 @MainActor
 final class PresentationFlowController: ObservableObject {
     nonisolated enum PreviewSource: Equatable {
@@ -77,8 +104,32 @@ final class PresentationFlowController: ObservableObject {
     }
 
     @Published private(set) var previewState = PreviewState()
-    @Published var isCurrentCollapsed: Bool = true
+    @Published private(set) var detailPaneDisclosure = DetailPaneDisclosure()
     let previewSelection = PreviewSelectionState()
+
+    func apply(_ event: PaneDisclosureEvent) {
+        switch event {
+        case .togglePreview:
+            detailPaneDisclosure.preview.toggle()
+        case .toggleCurrent:
+            detailPaneDisclosure.current.toggle()
+        case .previewCommitted(let hasSlides):
+            if hasSlides {
+                detailPaneDisclosure.preview = .expanded
+            }
+        case .editorOpened:
+            detailPaneDisclosure.preview = .expanded
+        case .loadedPreviewToCurrent(let wasEditorPreview):
+            detailPaneDisclosure.current = .expanded
+            if !wasEditorPreview {
+                detailPaneDisclosure.preview = .collapsed
+            }
+        case .clearedCurrent:
+            detailPaneDisclosure.current = .collapsed
+        case .currentBecameVisible:
+            detailPaneDisclosure.current = .expanded
+        }
+    }
 
     var previewLoadToken: UUID {
         previewState.loadToken
@@ -190,6 +241,7 @@ final class PresentationFlowController: ObservableObject {
         }
         previewState.content = .loaded(document: document, source: previewSource, notice: previewLoadNotice)
         previewSelection.selectedSlideID = selectedByID ?? selectedByIndex ?? document.firstSlideID
+        apply(.previewCommitted(hasSlides: true))
     }
 
     func setPreviewSlides(
@@ -346,6 +398,7 @@ final class PresentationFlowController: ObservableObject {
                 loadToken: token
             )
             previewSelection.selectedSlideID = document.firstSlideID
+            apply(.previewCommitted(hasSlides: true))
         }
         return true
     }

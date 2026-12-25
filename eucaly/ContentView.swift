@@ -113,7 +113,6 @@ public struct ContentView: View {
     @FocusState private var focusedDetailTarget: DetailFocusTarget?
     @StateObject private var screenCaptureManager = ScreenCaptureManager.shared
     @EnvironmentObject private var appUpdateViewModel: AppUpdateViewModel
-    @State private var isEditorPreviewAreaCollapsed: Bool = false
     private let windowCaptureFrameRateOptions = [24, 30, 60]
     private let libraryFileScanner = LibraryFileScannerService()
 
@@ -245,13 +244,7 @@ public struct ContentView: View {
                                                  },
                                                  hasSecurityScopedAccess: { libraryProjection.hasActiveSecurityScopedAccess },
                                                  securityScopedRootURL: { securityScopedRoot },
-                                                 didCompleteCleanRemotePreview: { hasSlides in
-                                                     lyricsEditor.endEditing()
-                                                     if hasSlides {
-                                                         isEditorPreviewAreaCollapsed = false
-                                                     }
-                                                     newFileWarning = nil
-                                                 },
+                                                 onControlPlaneEvent: handleControlPlaneEvent,
                                                  didRemoveFile: handleRemovedLibraryFile)
                     .frame(width: 0, height: 0)
             )
@@ -265,7 +258,7 @@ public struct ContentView: View {
         WorkspaceSplitView(sidebarConfiguration: sidebarConfiguration,
             workspaceMenu: workspaceMenu, defaults: controlPreferences,
             session: session, updates: appUpdateViewModel,
-            toggleSlides: toggleSlidesFromUI, searchLibrary: presentLibrarySearch,
+            searchLibrary: presentLibrarySearch,
             manageOutputs: showOutputSettings,
             manageProfiles: showProfileSettings,
             controlPlane: workspaceCommands.controlPlane,
@@ -288,7 +281,7 @@ public struct ContentView: View {
                 .font(.caption)
                 .padding(10)
             }
-            if let newFileWarning, !hasActiveEditorPane || isEditorPreviewAreaCollapsed {
+            if let newFileWarning, !hasActiveEditorPane || flow.detailPaneDisclosure.preview.isCollapsed {
                 HStack(alignment: .top) {
                     Image(systemName: "exclamationmark.triangle")
                     Text(newFileWarning).frame(maxWidth: .infinity, alignment: .leading)
@@ -520,7 +513,7 @@ public struct ContentView: View {
         } else {
             workspaceSelection = .single(state.sidebarSelection)
         }
-        isEditorPreviewAreaCollapsed = false
+        flow.apply(.editorOpened)
         newFileWarning = nil
     }
 
@@ -535,7 +528,7 @@ public struct ContentView: View {
             ),
             previewPane: PreviewPaneContainerView(
                 flow: flow,
-                isEditorPreviewAreaCollapsed: isEditorPreviewAreaCollapsed,
+                previewDisclosure: flow.detailPaneDisclosure.preview,
                 hasEditorPane: hasActiveEditorPane,
                 canEditSelection: canEditSelection && !isPreviewLoading && previewLoadError == nil,
                 canLoadToCurrent: canLoadPreviewToCurrent,
@@ -559,7 +552,7 @@ public struct ContentView: View {
                 controlPlane: workspaceCommands.controlPlane
             ),
             hasEditorPane: hasActiveEditorPane,
-            isEditorPreviewAreaCollapsed: isEditorPreviewAreaCollapsed
+            previewDisclosure: flow.detailPaneDisclosure.preview
         )
     }
 
@@ -662,12 +655,12 @@ public struct ContentView: View {
     }
 
     private func toggleEditorPreviewArea() {
-        if !isEditorPreviewAreaCollapsed {
+        if flow.detailPaneDisclosure.preview.isExpanded {
             lyricsEditorFocusController.resignFocus()
         }
-        // Loads also change this flag; only an explicit disclosure animates it.
+        // Loads also change disclosure; only an explicit disclosure animates it.
         InterfaceMotion.disclosure.animate(reduceMotion: reduceMotion) {
-            isEditorPreviewAreaCollapsed.toggle()
+            flow.apply(.togglePreview)
         }
     }
 
@@ -695,16 +688,22 @@ public struct ContentView: View {
     }
 
     private func clearCurrentDocument() {
-        let clearedWindowFromCurrent = (0..<session.slideCount).contains {
-            session.slide(at: $0)?.captureWindowID != nil
-        }
         _ = controlPlane?.execute(.clear(workspaceID: session.outputSourceID))
-        flow.isCurrentCollapsed = true
-        if clearedWindowFromCurrent, case .window = sidebarSelection {
-            setSidebarSelectionWithoutLoading(nil)
-        }
-        if clearedWindowFromCurrent {
-            releaseWindowCaptureSelectionIfUnused()
+    }
+
+    private func handleControlPlaneEvent(_ event: WorkspaceControlPlane.Event) {
+        switch event {
+        case .didLoadPreviewToCurrent(_, let wasEditorPreview):
+            if !wasEditorPreview {
+                lyricsEditor.invalidatePreview()
+            }
+        case .didClearCurrent(_, let clearedCaptureWindow):
+            if clearedCaptureWindow, case .window = sidebarSelection {
+                setSidebarSelectionWithoutLoading(nil)
+            }
+        case .didCompleteRemotePreview:
+            lyricsEditor.endEditing()
+            newFileWarning = nil
         }
     }
 
@@ -734,9 +733,7 @@ public struct ContentView: View {
         case .executed:
             if !wasEditorPreview {
                 lyricsEditor.invalidatePreview()
-                isEditorPreviewAreaCollapsed = true
             }
-            flow.isCurrentCollapsed = false
             focusedDetailTarget = .currentThumbnails
         }
     }
@@ -772,12 +769,6 @@ public struct ContentView: View {
                 : "Add lyrics, then choose Preview Draft before loading to Current."
         }
         return "Load Preview into Current."
-    }
-
-    private func toggleSlidesFromUI() {
-        if session.isPresenting && session.areSlidesVisible {
-            flow.isCurrentCollapsed = false
-        }
     }
 
     private func updateLyricsProjectionSize() {
@@ -1006,11 +997,8 @@ public struct ContentView: View {
             workspace: session.outputSourceID,
             preSkippedTitles: preSkippedTitles,
             origin: .localSelection,
-            onCommit: { hasSlides in
+            onCommit: { _ in
                 lyricsEditor.endEditing()
-                if hasSlides {
-                    isEditorPreviewAreaCollapsed = false
-                }
             }
         )
     }
@@ -1021,9 +1009,6 @@ public struct ContentView: View {
         soleLyricsURL: URL? = nil
     ) {
         lyricsEditor.endEditing()
-        if !document.isEmpty {
-            isEditorPreviewAreaCollapsed = false
-        }
         if let soleLyricsURL {
             // Partial multi-select that resolved to one lyrics file stays editable.
             flow.setPreviewSource(.file(soleLyricsURL))
@@ -1041,9 +1026,6 @@ public struct ContentView: View {
         preferredSelection: Slide.ID? = nil,
         preferredSelectionIndex: Int?
     ) {
-        if !slides.isEmpty {
-            isEditorPreviewAreaCollapsed = false
-        }
         flow.setPreviewSlides(
             slides,
             preferredSelection: preferredSelection,
@@ -1652,7 +1634,6 @@ public struct ContentView: View {
             if case .playlist = workspaceSelection {
                 workspaceSelection = .none
             }
-            isEditorPreviewAreaCollapsed = false
             newFileWarning = nil
             return true
         } catch {
@@ -1780,7 +1761,7 @@ public struct ContentView: View {
         }
 
         lyricsEditor.beginEditing(text: contents, sourceURL: url)
-        isEditorPreviewAreaCollapsed = false
+        flow.apply(.editorOpened)
         newFileWarning = lyricsEditor.isDirty
             ? "Characters and line endings were normalized in the draft. Review these pending changes before saving; the saved file has not changed."
             : nil
@@ -1807,7 +1788,7 @@ public struct ContentView: View {
         setPreviewSource(.file(url))
         setSidebarSelectionWithoutLoading(.library(url))
         lyricsEditor.beginEditing(text: contents, sourceURL: url)
-        isEditorPreviewAreaCollapsed = false
+        flow.apply(.editorOpened)
         newFileWarning = lyricsEditor.isDirty
             ? "Characters and line endings were normalized in the draft. Review these pending changes before saving; the saved file has not changed."
             : nil

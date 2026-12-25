@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import SwiftUI
 import XCTest
 @testable import eucaly
 
@@ -534,18 +535,35 @@ final class AppMenuTests: XCTestCase {
         XCTAssertEqual(app.controlPlane.preflight(.stopAllOutputs), .noRunningOutputs)
         XCTAssertTrue(menus.validateMenuItem(stop))
 
-        // Loading Current enables Show/Hide Slides; performing shows slides and enables Stop All Outputs.
+        // Loading Current enables Show/Hide Slides; performing shows slides and expands Current.
+        let flow = hub.outputs.program(hub.session.outputSourceID).flow
+        XCTAssertEqual(flow.detailPaneDisclosure.current, .collapsed)
         hub.load("Verse\nControl plane menu test")
         XCTAssertTrue(menus.validateMenuItem(toggle))
         slides.performActionForItem(at: slides.index(of: toggle))
         XCTAssertTrue(hub.session.isPresenting)
         XCTAssertTrue(hub.session.areSlidesVisible)
+        XCTAssertEqual(flow.detailPaneDisclosure.current, .expanded)
         XCTAssertTrue(menus.validateMenuItem(stopAll))
 
-        // Toggling again hides slides while keeping output open.
+        // Toggling again hides slides while keeping output open and Current expanded.
         slides.performActionForItem(at: slides.index(of: toggle))
         XCTAssertTrue(hub.session.isPresenting)
         XCTAssertFalse(hub.session.areSlidesVisible)
+        XCTAssertEqual(flow.detailPaneDisclosure.current, .expanded)
+
+        // Collapse Current, then press ⌘Return (shortcut path) -> shows slides and expands Current.
+        flow.apply(.clearedCurrent)
+        XCTAssertEqual(flow.detailPaneDisclosure.current, .collapsed)
+        let commandReturn = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: .command,
+            timestamp: 0, windowNumber: window.windowNumber, context: nil,
+            characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36
+        ))
+        XCTAssertTrue(window.performKeyEquivalent(with: commandReturn))
+        XCTAssertTrue(hub.session.isPresenting)
+        XCTAssertTrue(hub.session.areSlidesVisible)
+        XCTAssertEqual(flow.detailPaneDisclosure.current, .expanded)
 
         // Stop All Outputs stops running outputs via control plane.
         slides.performActionForItem(at: slides.index(of: stopAll))
@@ -732,12 +750,10 @@ final class AppMenuTests: XCTestCase {
         XCTAssertNil(quickControls.mountedToolbar)
 
         // Verify PresentationToolbarController.toggleSlides executes directly via WorkspaceControlPlane.
-        var postToggleCount = 0
         let toolbarController = PresentationToolbarController(
             session: hub.session,
             updates: AppUpdateViewModel(driver: WorkspaceUpdateDriver()),
             thumbnailDefaults: defaults,
-            toggleSlides: { postToggleCount += 1 },
             searchLibrary: {},
             manageOutputs: {},
             controlPlane: windows.controlPlane
@@ -757,17 +773,106 @@ final class AppMenuTests: XCTestCase {
         XCTAssertTrue(hub.session.isPresenting)
         XCTAssertTrue(hub.session.areSlidesVisible)
         XCTAssertEqual(windows.controlPlane.workspaceSnapshot(workspace: homeID)?.programPhase, .presenting(.live))
-        XCTAssertEqual(postToggleCount, 1)
+        XCTAssertEqual(hub.outputs.program(homeID).flow.detailPaneDisclosure.current, .expanded)
 
         _ = NSApp.sendAction(action, to: slidesItem.target, from: slidesItem)
         XCTAssertTrue(hub.session.isPresenting)
         XCTAssertFalse(hub.session.areSlidesVisible)
         XCTAssertEqual(windows.controlPlane.workspaceSnapshot(workspace: homeID)?.programPhase, .presenting(.hidden))
-        XCTAssertEqual(postToggleCount, 2)
+        XCTAssertEqual(hub.outputs.program(homeID).flow.detailPaneDisclosure.current, .expanded)
 
         XCTAssertTrue(windows.controlPlane.execute(.clear(workspaceID: homeID)).isExecuted)
+        XCTAssertEqual(hub.outputs.program(homeID).flow.detailPaneDisclosure.current, .collapsed)
         _ = NSApp.sendAction(action, to: slidesItem.target, from: slidesItem)
-        XCTAssertEqual(postToggleCount, 2, "Rejected toggleSlides must not invoke post-execute UI callback")
+        XCTAssertEqual(hub.outputs.program(homeID).flow.detailPaneDisclosure.current, .collapsed,
+                       "Rejected toggleSlides must not expand Current")
+    }
+
+    func testControlPlaneEventsWireThroughOutputWorkspaceWindowsToRealContentView() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ControlPlaneWiring-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let songURL = root.appendingPathComponent("Song.txt")
+        let otherURL = root.appendingPathComponent("Other.txt")
+        try "Verse 1\nGrace flows".write(to: songURL, atomically: true, encoding: .utf8)
+        try "Verse 1\nNon-editor deck".write(to: otherURL, atomically: true, encoding: .utf8)
+
+        let suite = "ControlPlaneWiring." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.set(root.path, forKey: "libraryRootPath")
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let hub = LocalOutputHarness()
+        hub.outputs.configurePlaylistLibraryRoot(root)
+        let homeID = hub.session.outputSourceID
+        let playlist = hub.outputs.playlistStore(workspace: homeID)
+        let entryID = try XCTUnwrap(playlist.add(url: songURL, after: nil, titleForURL: { $0.lastPathComponent }))
+        let updates = AppUpdateViewModel(driver: WorkspaceUpdateDriver())
+        let focus = MenuFocus()
+        let windows = OutputWorkspaceWindows(
+            outputs: hub.outputs,
+            updates: updates,
+            autosavesWindowFrames: false,
+            keyWindow: { focus.window },
+            contentFactory: { session, commands in
+                let menu = OutputWorkspaceMenuController(workspaces: commands.workspaceWindows!, workspaceID: session.outputSourceID)
+                return OutputWorkspaceWindowController.hostingController(
+                    rootView: ContentView(
+                        session: session,
+                        commands: commands,
+                        workspaceMenu: menu,
+                        playlistStore: playlist,
+                        controlPreferences: defaults
+                    )
+                    .environmentObject(updates)
+                    .defaultAppStorage(defaults)
+                )
+            }
+        )
+        defer {
+            for openWindow in windows.windows.values { openWindow.close() }
+            hub.outputs.stopAllOutputs()
+        }
+
+        let host = try XCTUnwrap(windows.open(homeID))
+        let window = try XCTUnwrap(host.window)
+        focus.window = window
+        window.layoutIfNeeded()
+        window.contentView?.layoutSubtreeIfNeeded()
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+
+        let controls = try XCTUnwrap(windows.controllers[homeID])
+        let flow = hub.outputs.program(homeID).flow
+
+        // 1. Open a clean New Lyrics editor in the real ContentView.
+        NotificationCenter.default.post(name: .newLyrics, object: nil)
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        XCTAssertTrue(controls.commands.isEditingLyrics)
+        XCTAssertFalse(controls.commands.hasUnsavedEditorChanges)
+
+        // 2. Non-editor loadPreviewToCurrent via controlPlane succeeds, collapses Preview, expands Current,
+        //    and routes .didLoadPreviewToCurrent synchronously through OutputWorkspaceWindows -> ContentView.
+        flow.setPreviewSource(.file(otherURL))
+        flow.setPreviewSlides(LyricsParser.parseDocument("Verse 1\nNon-editor deck").slides)
+        XCTAssertTrue(windows.controlPlane.execute(.loadPreviewToCurrent(workspaceID: homeID)).isExecuted)
+        XCTAssertFalse(controls.commands.isEditorPreviewSynced)
+        XCTAssertEqual(flow.detailPaneDisclosure, DetailPaneDisclosure(preview: .collapsed, current: .expanded))
+
+        // 3. Remote previewPlaylistEntry ends the clean editor in ContentView via onEvent and expands Preview.
+        XCTAssertTrue(windows.controlPlane.execute(.previewPlaylistEntry(workspaceID: homeID, entryID: entryID)).isExecuted)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while playlist.cuedEntryID != entryID, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(playlist.cuedEntryID, entryID)
+        XCTAssertFalse(controls.commands.isEditingLyrics,
+                       "Remote preview completion must end ContentView's clean editor via onEvent")
+        XCTAssertEqual(flow.detailPaneDisclosure.preview, .expanded)
+
+        // 4. Control-plane clear collapses Current and routes .didClearCurrent cleanly.
+        XCTAssertTrue(windows.controlPlane.execute(.clear(workspaceID: homeID)).isExecuted)
+        XCTAssertEqual(flow.detailPaneDisclosure.current, .collapsed)
     }
 
     private func descendants(_ menu: NSMenu) -> [NSMenuItem] {

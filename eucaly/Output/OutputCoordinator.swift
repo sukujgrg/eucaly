@@ -600,14 +600,14 @@ final class OutputCoordinator: ObservableObject {
     func makeControlPlane(
         badgeProvider: (@MainActor (UUID) -> OutputWorkspaceTabBadge)? = nil,
         controlsPreviewState: (@MainActor (UUID) -> WorkspaceControlsPreviewState)? = nil,
-        endCleanEditorForPreview: (@MainActor (UUID, Bool) -> Void)? = nil,
+        onEvent: (@MainActor (WorkspaceControlPlane.Event) -> Void)? = nil,
         requireSecurityScopeForFilePreview: Bool = false
     ) -> WorkspaceControlPlane {
         WorkspaceControlPlane(
             outputs: self,
             badgeProvider: badgeProvider,
             controlsPreviewState: controlsPreviewState,
-            endCleanEditorForPreview: endCleanEditorForPreview,
+            onEvent: onEvent,
             requireSecurityScopeForFilePreview: requireSecurityScopeForFilePreview
         )
     }

@@ -63,8 +63,8 @@ final class OutputWorkspaceWindows: ObservableObject {
                 lifecycle: .open(editor: editorState, resourceScope: resourceScope)
             )
         },
-        endCleanEditorForPreview: { [weak self] id, hasSlides in
-            self?.controllers[id]?.commands.applyCleanRemotePreviewCompletion(hasSlides: hasSlides)
+        onEvent: { [weak self] event in
+            self?.controllers[event.workspaceID]?.commands.handleControlPlaneEvent(event)
         },
         externalChanges: controlPlaneExternalChanges.eraseToAnyPublisher()
     )

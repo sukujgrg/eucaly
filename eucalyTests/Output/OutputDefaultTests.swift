@@ -963,7 +963,7 @@ private struct OutputToolbarFixture: View {
     var body: some View {
         WorkspaceSplitView(sidebarConfiguration: WorkspaceChromeFixture.sidebar(session: session),
             workspaceMenu: workspaceMenu, defaults: thumbnailDefaults, session: session, updates: updates,
-            toggleSlides: {}, searchLibrary: {}, manageOutputs: {},
+            searchLibrary: {}, manageOutputs: {},
             detail: VStack {
                 OutputToolbarSearch(search: search).frame(width: 220)
                 Spacer()

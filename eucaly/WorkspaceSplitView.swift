@@ -8,7 +8,6 @@ struct WorkspaceSplitView<Detail: View>: View {
     let defaults: UserDefaults
     let session: PresentationSession
     let updates: AppUpdateViewModel
-    let toggleSlides: () -> Void
     let searchLibrary: () -> Void
     let manageOutputs: () -> Void
     var manageProfiles: () -> Void = {}
@@ -18,7 +17,7 @@ struct WorkspaceSplitView<Detail: View>: View {
     var body: some View {
         WorkspaceSplitViewBridge(sidebarConfiguration: sidebarConfiguration,
             workspaceMenu: workspaceMenu, defaults: defaults, session: session,
-            updates: updates, toggleSlides: toggleSlides, searchLibrary: searchLibrary,
+            updates: updates, searchLibrary: searchLibrary,
             manageOutputs: manageOutputs, manageProfiles: manageProfiles,
             controlPlane: controlPlane, detail: detail)
             // The native split and its accessories own titlebar avoidance.
@@ -34,7 +33,6 @@ private struct WorkspaceSplitViewBridge<Detail: View>: NSViewControllerRepresent
     let defaults: UserDefaults
     let session: PresentationSession
     let updates: AppUpdateViewModel
-    let toggleSlides: () -> Void
     let searchLibrary: () -> Void
     let manageOutputs: () -> Void
     var manageProfiles: () -> Void = {}
@@ -43,7 +41,7 @@ private struct WorkspaceSplitViewBridge<Detail: View>: NSViewControllerRepresent
 
     func makeCoordinator() -> PresentationToolbarController {
         PresentationToolbarController(session: session, updates: updates,
-            thumbnailDefaults: defaults, toggleSlides: toggleSlides,
+            thumbnailDefaults: defaults,
             searchLibrary: searchLibrary, manageOutputs: manageOutputs,
             manageProfiles: manageProfiles, controlPlane: controlPlane)
     }
@@ -58,7 +56,7 @@ private struct WorkspaceSplitViewBridge<Detail: View>: NSViewControllerRepresent
     }
 
     func updateNSViewController(_ controller: WorkspaceSplitViewController, context: Context) {
-        context.coordinator.updateActions(toggleSlides: toggleSlides,
+        context.coordinator.updateActions(
             searchLibrary: searchLibrary, manageOutputs: manageOutputs,
             manageProfiles: manageProfiles, controlPlane: controlPlane)
         controller.update(configuration: sidebarConfiguration,

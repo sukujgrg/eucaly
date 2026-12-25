@@ -621,12 +621,10 @@ final class WorkspaceWindowLifecycleTests: XCTestCase {
                       "OutputWorkspaceWindows and OutputWorkspaceCommands must share one WorkspaceControlPlane")
 
         let controlPlane = try XCTUnwrap(controls.commands.controlPlane)
-        var didToggleCallbacks = 0
         let toolbarController = PresentationToolbarController(
             session: hub.session,
             updates: AppUpdateViewModel(driver: WorkspaceUpdateDriver()),
             thumbnailDefaults: defaults,
-            toggleSlides: { didToggleCallbacks += 1 },
             searchLibrary: {},
             manageOutputs: {},
             controlPlane: controlPlane
@@ -646,7 +644,7 @@ final class WorkspaceWindowLifecycleTests: XCTestCase {
         XCTAssertFalse(toolbarController.validateToolbarItem(slidesItem))
         _ = NSApp.sendAction(action, to: slidesItem.target, from: slidesItem)
         XCTAssertFalse(hub.session.isPresenting)
-        XCTAssertEqual(didToggleCallbacks, 0)
+        XCTAssertEqual(hub.outputs.program(homeID).flow.detailPaneDisclosure.current, .collapsed)
 
         // Loaded Current enables Show Slides and toggles live presentation directly via controlPlane.
         hub.load("Verse\nToolbar control plane")
@@ -655,12 +653,12 @@ final class WorkspaceWindowLifecycleTests: XCTestCase {
         _ = NSApp.sendAction(action, to: slidesItem.target, from: slidesItem)
         XCTAssertTrue(hub.session.isPresenting)
         XCTAssertTrue(hub.session.areSlidesVisible)
-        XCTAssertEqual(didToggleCallbacks, 1)
+        XCTAssertEqual(hub.outputs.program(homeID).flow.detailPaneDisclosure.current, .expanded)
 
         _ = NSApp.sendAction(action, to: slidesItem.target, from: slidesItem)
         XCTAssertTrue(hub.session.isPresenting)
         XCTAssertFalse(hub.session.areSlidesVisible)
-        XCTAssertEqual(didToggleCallbacks, 2)
+        XCTAssertEqual(hub.outputs.program(homeID).flow.detailPaneDisclosure.current, .expanded)
     }
 
     func testEscapeCancelOperationRoutesThroughControlPlaneAndHidesSlides() throws {

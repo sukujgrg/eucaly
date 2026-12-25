@@ -376,7 +376,7 @@ final class WorkspaceNavigationTests: XCTestCase {
                     return OutputWorkspaceWindowController.hostingController(rootView:
                         WorkspaceSplitView(sidebarConfiguration: WorkspaceChromeFixture.sidebar(session: session),
                             workspaceMenu: menu, defaults: defaults, session: session, updates: updates,
-                            toggleSlides: {}, searchLibrary: {}, manageOutputs: {},
+                            searchLibrary: {}, manageOutputs: {},
                             detail: content.frame(width: 320, height: 30).padding(20)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading))
                         .defaultAppStorage(defaults))

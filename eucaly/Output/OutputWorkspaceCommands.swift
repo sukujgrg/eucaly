@@ -244,8 +244,8 @@ final class OutputWorkspaceCommands {
     var hasUnsavedEditorChanges: Bool { closeConfirmation?.hasUnsavedEditorChanges ?? false }
     var hasSecurityScopedAccess: Bool { closeConfirmation?.hasSecurityScopedAccess ?? false }
     var securityScopedRootURL: URL? { closeConfirmation?.securityScopedRootURL }
-    func applyCleanRemotePreviewCompletion(hasSlides: Bool) {
-        closeConfirmation?.applyCleanRemotePreviewCompletion(hasSlides: hasSlides)
+    func handleControlPlaneEvent(_ event: WorkspaceControlPlane.Event) {
+        closeConfirmation?.handleControlPlaneEvent(event)
     }
     var controlPlane: WorkspaceControlPlane? { workspaceWindows?.controlPlane }
     func notifyControlPlaneExternalChange() {
@@ -281,7 +281,7 @@ protocol OutputWorkspaceCloseConfirming: AnyObject {
     var hasUnsavedEditorChanges: Bool { get }
     var hasSecurityScopedAccess: Bool { get }
     var securityScopedRootURL: URL? { get }
-    func applyCleanRemotePreviewCompletion(hasSlides: Bool)
+    func handleControlPlaneEvent(_ event: WorkspaceControlPlane.Event)
     func fileWasRemoved(_ candidate: LibraryFileActionService.Candidate, remainingPendingPreviewURLs: [URL])
     func confirmClose() -> Bool
     func controlsWillClose()
@@ -295,7 +295,7 @@ extension OutputWorkspaceCloseConfirming {
     var hasUnsavedEditorChanges: Bool { false }
     var hasSecurityScopedAccess: Bool { false }
     var securityScopedRootURL: URL? { nil }
-    func applyCleanRemotePreviewCompletion(hasSlides: Bool) {}
+    func handleControlPlaneEvent(_ event: WorkspaceControlPlane.Event) {}
     func fileWasRemoved(_ candidate: LibraryFileActionService.Candidate, remainingPendingPreviewURLs: [URL]) {}
     func fileWasRemoved(_ candidate: LibraryFileActionService.Candidate) {
         fileWasRemoved(candidate, remainingPendingPreviewURLs: [])
@@ -315,7 +315,7 @@ struct OutputWorkspaceCloseConfirmation: NSViewRepresentable {
     var hasUnsavedEditorChanges: () -> Bool = { false }
     var hasSecurityScopedAccess: () -> Bool = { false }
     var securityScopedRootURL: () -> URL? = { nil }
-    var didCompleteCleanRemotePreview: (Bool) -> Void = { _ in }
+    var onControlPlaneEvent: (WorkspaceControlPlane.Event) -> Void = { _ in }
     var didRemoveFile: (LibraryFileActionService.Candidate, [URL]) -> Void = { _, _ in }
     func makeNSView(context: Context) -> ConfirmationView {
         let view = ConfirmationView(frame: .zero)
@@ -328,7 +328,7 @@ struct OutputWorkspaceCloseConfirmation: NSViewRepresentable {
         view.unsavedEditorChanges = hasUnsavedEditorChanges
         view.securityScopedAccess = hasSecurityScopedAccess
         view.securityScopedRoot = securityScopedRootURL
-        view.cleanRemotePreviewCompletion = didCompleteCleanRemotePreview
+        view.onControlPlaneEvent = onControlPlaneEvent
         view.didRemoveFile = didRemoveFile
         commands.closeConfirmation = view
         return view
@@ -344,7 +344,7 @@ struct OutputWorkspaceCloseConfirmation: NSViewRepresentable {
         view.unsavedEditorChanges = hasUnsavedEditorChanges
         view.securityScopedAccess = hasSecurityScopedAccess
         view.securityScopedRoot = securityScopedRootURL
-        view.cleanRemotePreviewCompletion = didCompleteCleanRemotePreview
+        view.onControlPlaneEvent = onControlPlaneEvent
         view.didRemoveFile = didRemoveFile
         commands.closeConfirmation = view
     }
@@ -364,7 +364,7 @@ struct OutputWorkspaceCloseConfirmation: NSViewRepresentable {
         var unsavedEditorChanges: () -> Bool = { false }
         var securityScopedAccess: () -> Bool = { false }
         var securityScopedRoot: () -> URL? = { nil }
-        var cleanRemotePreviewCompletion: (Bool) -> Void = { _ in }
+        var onControlPlaneEvent: (WorkspaceControlPlane.Event) -> Void = { _ in }
         var didRemoveFile: (LibraryFileActionService.Candidate, [URL]) -> Void = { _, _ in }
         var editingFileURL: URL? { editorFileURL() }
         var canSaveLyrics: Bool { saveEligibility() }
@@ -373,8 +373,8 @@ struct OutputWorkspaceCloseConfirmation: NSViewRepresentable {
         var hasUnsavedEditorChanges: Bool { unsavedEditorChanges() }
         var hasSecurityScopedAccess: Bool { securityScopedAccess() }
         var securityScopedRootURL: URL? { securityScopedRoot() }
-        func applyCleanRemotePreviewCompletion(hasSlides: Bool) {
-            cleanRemotePreviewCompletion(hasSlides)
+        func handleControlPlaneEvent(_ event: WorkspaceControlPlane.Event) {
+            onControlPlaneEvent(event)
         }
         func fileWasRemoved(_ candidate: LibraryFileActionService.Candidate, remainingPendingPreviewURLs: [URL]) {
             didRemoveFile(candidate, remainingPendingPreviewURLs)
@@ -393,7 +393,7 @@ struct OutputWorkspaceCloseConfirmation: NSViewRepresentable {
             editingLyrics = { false }; editorPreviewSynced = { true }
             unsavedEditorChanges = { false }
             securityScopedAccess = { false }; securityScopedRoot = { nil }
-            cleanRemotePreviewCompletion = { _ in }
+            onControlPlaneEvent = { _ in }
             didRemoveFile = { _, _ in }
         }
     }

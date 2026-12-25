@@ -44,7 +44,7 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
     private var sidebarChrome: SidebarChrome?
 
     init(session: PresentationSession, updates: AppUpdateViewModel,
-         thumbnailDefaults: UserDefaults, toggleSlides: @escaping () -> Void,
+         thumbnailDefaults: UserDefaults,
          searchLibrary: @escaping () -> Void, manageOutputs: @escaping () -> Void,
          manageProfiles: @escaping () -> Void = {},
          controlPlane: WorkspaceControlPlane? = nil) {
@@ -54,7 +54,7 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
         // tracking associations and reminder layout must never cross owners.
         toolbar = NSToolbar(identifier: "eucaly.workspace.\(session.outputSourceID).\(UUID())")
         let lifecycleBox = LifecycleBox(Handlers(
-            toggleSlides: toggleSlides, searchLibrary: searchLibrary,
+            searchLibrary: searchLibrary,
             manageOutputs: manageOutputs, manageProfiles: manageProfiles))
         self.lifecycleBox = lifecycleBox
         quickControls = OutputQuickControlsController(
@@ -106,7 +106,7 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
         renderSidebar()
     }
 
-    func updateActions(toggleSlides: @escaping () -> Void, searchLibrary: @escaping () -> Void,
+    func updateActions(searchLibrary: @escaping () -> Void,
                        manageOutputs: @escaping () -> Void, manageProfiles: @escaping () -> Void = {},
                        controlPlane: WorkspaceControlPlane? = nil) {
         guard lifecycle.isActive else { return }
@@ -114,7 +114,7 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
             self.controlPlane = controlPlane
             quickControls.controlPlane = controlPlane
         }
-        lifecycle = .active(Handlers(toggleSlides: toggleSlides, searchLibrary: searchLibrary,
+        lifecycle = .active(Handlers(searchLibrary: searchLibrary,
                                      manageOutputs: manageOutputs, manageProfiles: manageProfiles))
     }
 
@@ -355,9 +355,8 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
         splitController?.toggleSidebar(sender)
     }
     @objc private func toggleSlides(_ sender: Any?) {
-        guard case .active(let handlers) = lifecycle else { return }
-        guard resolvedControlPlane.execute(.toggleSlides(workspaceID: session.outputSourceID)).isExecuted else { return }
-        handlers.toggleSlides()
+        guard lifecycle.isActive else { return }
+        _ = resolvedControlPlane.execute(.toggleSlides(workspaceID: session.outputSourceID))
     }
     @objc private func searchLibrary(_ sender: Any?) {
         guard case .active(let handlers) = lifecycle else { return }
@@ -368,7 +367,6 @@ final class PresentationToolbarController: NSObject, NSToolbarDelegate, NSToolba
     }
 
     private struct Handlers {
-        let toggleSlides: () -> Void
         let searchLibrary: () -> Void
         let manageOutputs: () -> Void
         let manageProfiles: () -> Void

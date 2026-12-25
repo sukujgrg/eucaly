@@ -6,6 +6,112 @@ enum DetailFocusTarget: Hashable {
     case currentThumbnails
 }
 
+private struct CurrentThumbnailGrid: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject var session: PresentationSession
+    @ObservedObject var flow: PresentationFlowController
+    let document: PresentationDocument?
+    let multiSource: Bool
+    let thumbnailScale: Double
+    @FocusState.Binding var focusedDetailTarget: DetailFocusTarget?
+    let controlPlane: WorkspaceControlPlane?
+
+    private var resolvedControlPlane: WorkspaceControlPlane {
+        controlPlane ?? session.outputCoordinator.makeControlPlane()
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            let horizontalInset: CGFloat = 10
+            let layout = ThumbnailGridLayout.make(
+                for: proxy.size.width - (horizontalInset * 2),
+                thumbnailScale: thumbnailScale
+            )
+            ScrollViewReader { scrollProxy in
+                ScrollView {
+                    LazyVGrid(columns: layout.columns, spacing: layout.spacing) {
+                        if let document, document.slideCount > 0 {
+                            ForEach(0..<document.slideCount, id: \.self) { index in
+                                let slide = document.slide(at: index)
+                                SlideGridCellView(
+                                    slide: slide,
+                                    itemWidth: layout.itemWidth,
+                                    itemHeight: layout.itemHeight,
+                                    isSelected: slide.id == session.currentSlideID,
+                                    allowsPDFThumbnailRendering: document.allowsPDFThumbnailRendering(for: slide),
+                                    accessibilityTitleIncludesSource: multiSource,
+                                    onTap: {
+                                        focusCurrentThumbnails()
+                                        _ = resolvedControlPlane.execute(
+                                            .selectSlide(workspaceID: session.outputSourceID, index: index)
+                                        )
+                                    }
+                                )
+                                .id(slide.id)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 4)
+                    .padding(.horizontal, horizontalInset)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .focusable()
+                .focused($focusedDetailTarget, equals: .currentThumbnails)
+                .focusEffectDisabled()
+                .onKeyPress(.upArrow) {
+                    handleArrowKey(direction: .previousRow, layout: layout)
+                }
+                .onKeyPress(.downArrow) {
+                    handleArrowKey(direction: .nextRow, layout: layout)
+                }
+                .onKeyPress(.leftArrow) {
+                    handleArrowKey(direction: .previousItem, layout: layout)
+                }
+                .onKeyPress(.rightArrow) {
+                    handleArrowKey(direction: .nextItem, layout: layout)
+                }
+                .onTapGesture {
+                    focusCurrentThumbnails()
+                }
+                .onAppear {
+                    session.setCurrentThumbnailColumnCount(layout.columnCount)
+                }
+                .onChange(of: layout.columnCount) { _, columnCount in
+                    session.setCurrentThumbnailColumnCount(columnCount)
+                }
+                .onChange(of: session.currentSlideID) { _, newValue in
+                    scrollToSelectedSlide(newValue, with: scrollProxy)
+                }
+            }
+        }
+    }
+
+    private func focusCurrentThumbnails() {
+        guard flow.detailPaneDisclosure.current.isExpanded, !session.isEmpty else { return }
+        focusedDetailTarget = .currentThumbnails
+    }
+
+    private func handleArrowKey(
+        direction: ThumbnailGridNavigationDirection,
+        layout: ThumbnailGridLayout
+    ) -> KeyPress.Result {
+        // No check for isPresenting - allow control during presentation too
+        // This provides an alternative way to navigate when PresentationWindow loses focus
+        guard !session.isEmpty else { return .ignored }
+        session.setCurrentThumbnailColumnCount(layout.columnCount)
+        session.moveSelection(direction: direction)
+        return .handled
+    }
+
+    private func scrollToSelectedSlide(_ slideID: Slide.ID?, with proxy: ScrollViewProxy) {
+        guard let slideID else { return }
+        InterfaceMotion.selectionScroll.animate(reduceMotion: reduceMotion) {
+            proxy.scrollTo(slideID)
+        }
+    }
+}
+
 struct CurrentPaneContainerView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var session: PresentationSession
@@ -26,7 +132,7 @@ struct CurrentPaneContainerView: View {
 
     var body: some View {
         let document = session.presentationDocument
-        let isCollapsed = flow.isCurrentCollapsed
+        let isCollapsed = flow.detailPaneDisclosure.current.isCollapsed
         let multiSource = document?.containsMultipleSources == true
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
@@ -121,82 +227,15 @@ struct CurrentPaneContainerView: View {
                     .padding()
                     .transition(.opacity)
                 } else {
-                    GeometryReader { proxy in
-                        let horizontalInset: CGFloat = 10
-                        let layout = ThumbnailGridLayout.make(
-                            for: proxy.size.width - (horizontalInset * 2),
-                            thumbnailScale: thumbnailScale
-                        )
-                        ScrollViewReader { scrollProxy in
-                            ScrollView {
-                                LazyVGrid(columns: layout.columns, spacing: layout.spacing) {
-                                    if let document, document.slideCount > 0 {
-                                        ForEach(0..<document.slideCount, id: \.self) { index in
-                                            let slide = document.slide(at: index)
-                                            SlideGridCellView(
-                                                slide: slide,
-                                                itemWidth: layout.itemWidth,
-                                                itemHeight: layout.itemHeight,
-                                                isSelected: slide.id == session.currentSlideID,
-                                                allowsPDFThumbnailRendering: document.allowsPDFThumbnailRendering(for: slide),
-                                                accessibilityTitleIncludesSource: multiSource,
-                                                onTap: {
-                                                    focusCurrentThumbnails()
-                                                    _ = resolvedControlPlane.execute(
-                                                        .selectSlide(workspaceID: session.outputSourceID, index: index)
-                                                    )
-                                                }
-                                            )
-                                            .id(slide.id)
-                                        }
-                                    }
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.vertical, 4)
-                                .padding(.horizontal, horizontalInset)
-                            }
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .focusable()
-                            .focused($focusedDetailTarget, equals: .currentThumbnails)
-                            .focusEffectDisabled()
-                            .onKeyPress(.upArrow) {
-                                return handleArrowKey(
-                                    direction: .previousRow,
-                                    layout: layout
-                                )
-                            }
-                            .onKeyPress(.downArrow) {
-                                return handleArrowKey(
-                                    direction: .nextRow,
-                                    layout: layout
-                                )
-                            }
-                            .onKeyPress(.leftArrow) {
-                                return handleArrowKey(
-                                    direction: .previousItem,
-                                    layout: layout
-                                )
-                            }
-                            .onKeyPress(.rightArrow) {
-                                return handleArrowKey(
-                                    direction: .nextItem,
-                                    layout: layout
-                                )
-                            }
-                            .onTapGesture {
-                                focusCurrentThumbnails()
-                            }
-                            .onAppear {
-                                session.setCurrentThumbnailColumnCount(layout.columnCount)
-                            }
-                            .onChange(of: layout.columnCount) { _, columnCount in
-                                session.setCurrentThumbnailColumnCount(columnCount)
-                            }
-                            .onChange(of: session.currentSlideID) { _, newValue in
-                                scrollToSelectedSlide(newValue, with: scrollProxy)
-                            }
-                        }
-                    }
+                    CurrentThumbnailGrid(
+                        session: session,
+                        flow: flow,
+                        document: document,
+                        multiSource: multiSource,
+                        thumbnailScale: thumbnailScale,
+                        focusedDetailTarget: $focusedDetailTarget,
+                        controlPlane: controlPlane
+                    )
                     .excludingInterfaceAnimation(.disclosure)
                     .transition(.opacity)
                 }
@@ -317,9 +356,9 @@ struct CurrentPaneContainerView: View {
 
     private func toggleCollapsed() {
         InterfaceMotion.disclosure.animate(reduceMotion: reduceMotion) {
-            flow.isCurrentCollapsed.toggle()
+            flow.apply(.toggleCurrent)
         }
-        if flow.isCurrentCollapsed {
+        if flow.detailPaneDisclosure.current.isCollapsed {
             focusedDetailTarget = nil
         }
     }
@@ -331,32 +370,7 @@ struct CurrentPaneContainerView: View {
             return
         }
         _ = resolvedControlPlane.execute(.clear(workspaceID: session.outputSourceID))
-        flow.isCurrentCollapsed = true
         focusedDetailTarget = nil
-    }
-
-    private func focusCurrentThumbnails() {
-        guard !flow.isCurrentCollapsed, !session.isEmpty else { return }
-        focusedDetailTarget = .currentThumbnails
-    }
-
-    private func handleArrowKey(
-        direction: ThumbnailGridNavigationDirection,
-        layout: ThumbnailGridLayout
-    ) -> KeyPress.Result {
-        // No check for isPresenting - allow control during presentation too
-        // This provides an alternative way to navigate when PresentationWindow loses focus
-        guard !session.isEmpty else { return .ignored }
-        session.setCurrentThumbnailColumnCount(layout.columnCount)
-        session.moveSelection(direction: direction)
-        return .handled
-    }
-
-    private func scrollToSelectedSlide(_ slideID: Slide.ID?, with proxy: ScrollViewProxy) {
-        guard let slideID else { return }
-        InterfaceMotion.selectionScroll.animate(reduceMotion: reduceMotion) {
-            proxy.scrollTo(slideID)
-        }
     }
 
     private func formattedVideoTime(_ seconds: Double) -> String {
