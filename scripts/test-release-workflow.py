@@ -156,6 +156,8 @@ class ReleaseFlowTests(unittest.TestCase):
             stage = "archive" if "archive" in args else "export" if "-exportArchive" in args else "resolve"
         elif args[0] in ("gh", "xcrun") and len(args) > 2:
             stage = args[2]
+        elif len(args) > 1 and args[1].endswith("create-dmg.py"):
+            stage = "dmg"
         elif len(args) > 1 and args[1].endswith("update-feed.py"):
             stage = "feed"
         else:
@@ -234,9 +236,15 @@ class ReleaseFlowTests(unittest.TestCase):
         if args[0] == "codesign":
             binary = Path(args[-1])
             if "--verify" in args:
-                self.assertTrue(binary.is_dir())
+                if binary.suffix == ".dmg":
+                    self.assertTrue(binary.is_file())
+                else:
+                    self.assertTrue(binary.is_dir())
                 return
             self.assertTrue(binary.is_file())
+            if binary.suffix == ".dmg":
+                override = self.signature_overrides.get((binary.name, "dmg"), {})
+                return f"Format=disk image\nTeamIdentifier={override.get('team', self.signing_team)}"
             arch = args[args.index("--arch") + 1]
             override = self.signature_overrides.get((binary.name, arch), {})
             if "-dv" in args:
@@ -347,10 +355,25 @@ class ReleaseFlowTests(unittest.TestCase):
                                    "sha256": self.notary_hash_transform(self.submissions[identifier])})
             self.fail(f"Unexpected notarization command: {args}")
         if args[:2] == ("xcrun", "stapler"):
+            target = Path(args[3])
+            if target.suffix == ".dmg":
+                if args[2] == "staple":
+                    target.write_bytes(target.read_bytes() + b"|stapled")
+                else:
+                    self.assertTrue(target.read_bytes().endswith(b"|stapled"))
+                return
             if args[2] == "staple":
-                (Path(args[3]) / "Contents/ticket").write_text("fixture ticket")
+                (target / "Contents/ticket").write_text("fixture ticket")
             else:
-                self.assertTrue((Path(args[3]) / "Contents/ticket").is_file())
+                self.assertTrue((target / "Contents/ticket").is_file())
+            return
+        if len(args) > 1 and args[1].endswith("create-dmg.py"):
+            app_path = Path(args[args.index("--app") + 1])
+            output_path = Path(args[args.index("--output") + 1])
+            identity = args[args.index("--sign") + 1]
+            self.assertIn(f"({self.signing_team})", identity)
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_bytes(f"fixture dmg:{release.digest(app_path)}:{identity}".encode())
             return
         if len(args) > 1 and args[1].endswith("update-feed.py"):
             if self.fail_feed:
@@ -659,7 +682,7 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertEqual(self.state["notary_id"], identifier)
         self.assertEqual(self.state["notary_zip_hash"], archive_hash)
         self.assertEqual(self.archive_count(), 1)
-        self.assertEqual(self.count("xcrun", "notarytool", "submit"), 1)
+        self.assertEqual(self.count("xcrun", "notarytool", "submit"), 2)
 
     def test_lost_submission_acknowledgement_recovers_id_from_saved_stdout(self):
         self.fail_once("submit", "after")
@@ -667,7 +690,7 @@ class ReleaseFlowTests(unittest.TestCase):
             self.invoke()
         self.assertNotIn("notary_id", self.state)
         self.invoke()
-        self.assertEqual(self.count("xcrun", "notarytool", "submit"), 1)
+        self.assertEqual(self.count("xcrun", "notarytool", "submit"), 2)
         self.assertEqual(self.archive_count(), 1)
 
     def test_unknown_submission_outcome_stops_instead_of_uploading_again(self):
@@ -680,7 +703,7 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertEqual(self.count("xcrun", "notarytool", "submit"), 1)
         self.assert_not_published()
         self.invoke(resume_notarization=next(iter(self.submissions)))
-        self.assertEqual(self.count("xcrun", "notarytool", "submit"), 1)
+        self.assertEqual(self.count("xcrun", "notarytool", "submit"), 2)
 
     def test_manual_submission_recovery_checks_apple_archive_hash_before_adopting_id(self):
         self.fail_once("submit", "after")
@@ -708,7 +731,7 @@ class ReleaseFlowTests(unittest.TestCase):
         self.invoke(resume_notarization=identifier)
         self.assertEqual(self.state["notary_id"], identifier)
         self.assertTrue(self.state["notarized"])
-        self.assertEqual(self.count("xcrun", "notarytool", "submit"), 1)
+        self.assertEqual(self.count("xcrun", "notarytool", "submit"), 2)
 
     def test_missing_malformed_and_different_apple_hashes_still_reject_recovery(self):
         for value in (None, [], 42, "", "0" * 64, "A" * 63 + "G"):
@@ -732,7 +755,7 @@ class ReleaseFlowTests(unittest.TestCase):
             self.assertEqual(self.git("config", "--bool", "tag.gpgsign"), "true")
             self.assert_not_published()
         self.assertEqual(self.archive_count(), 1)
-        self.assertEqual(self.count("xcrun", "notarytool", "submit"), 1)
+        self.assertEqual(self.count("xcrun", "notarytool", "submit"), 2)
 
     def test_stapler_failure_preserves_original_app_and_does_not_resubmit(self):
         self.fail_once("staple", "after")
@@ -741,8 +764,8 @@ class ReleaseFlowTests(unittest.TestCase):
         original = self.directory / "work/export/eucaly.app"
         self.assertEqual(release.digest(original), self.state["export_hash"])
         self.invoke()
-        self.assertEqual(self.count("xcrun", "notarytool", "submit"), 1)
-        self.assertEqual(self.count("xcrun", "notarytool", "wait"), 1)
+        self.assertEqual(self.count("xcrun", "notarytool", "submit"), 2)
+        self.assertEqual(self.count("xcrun", "notarytool", "wait"), 2)
         self.assertEqual(self.archive_count(), 1)
 
     def test_feed_failure_reuses_signed_app_and_zip(self):
@@ -753,8 +776,8 @@ class ReleaseFlowTests(unittest.TestCase):
         self.invoke()
         self.assertEqual(self.state["zip_hash"], saved_zip)
         self.assertEqual(self.archive_count(), 1)
-        self.assertEqual(self.count("xcrun", "notarytool", "submit"), 1)
-        self.assertEqual(self.count("xcrun", "stapler", "staple"), 1)
+        self.assertEqual(self.count("xcrun", "notarytool", "submit"), 2)
+        self.assertEqual(self.count("xcrun", "stapler", "staple"), 2)
 
     def test_upload_failure_resumes_only_missing_assets_without_rebuilding(self):
         self.fail_once("upload", occurrence=2)
@@ -766,9 +789,9 @@ class ReleaseFlowTests(unittest.TestCase):
         self.invoke()
         self.assertEqual(self.state["artifacts"], saved)
         self.assertEqual(self.archive_count(), 1)
-        self.assertEqual(self.count("xcrun", "notarytool", "submit"), 1)
+        self.assertEqual(self.count("xcrun", "notarytool", "submit"), 2)
         self.assertEqual(self.count("gh", "release", "create"), 1)
-        self.assertEqual(self.count("gh", "release", "upload"), 5)  # 4 successes + 1 failed attempt
+        self.assertEqual(self.count("gh", "release", "upload"), 7)  # 6 successes + 1 failed attempt
         self.assertFalse(self.remote_release["draft"])
 
     def test_lost_draft_creation_acknowledgement_reuses_our_draft(self):
@@ -794,7 +817,7 @@ class ReleaseFlowTests(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             self.invoke()
         self.invoke(publish_only=True)
-        self.assertEqual(self.count("gh", "release", "upload"), 4)
+        self.assertEqual(self.count("gh", "release", "upload"), 6)
 
     def test_empty_starter_asset_is_recovered_only_on_our_draft(self):
         self.fail_once("upload")
@@ -825,7 +848,7 @@ class ReleaseFlowTests(unittest.TestCase):
             self.invoke()
         self.invoke(publish_only=True)
         self.assertGreater(self.count("gh", "release", "download"), 0)
-        self.assertEqual(self.count("gh", "release", "upload"), 4)
+        self.assertEqual(self.count("gh", "release", "upload"), 6)
 
     def test_lost_publication_acknowledgement_recognizes_completed_release_without_writes(self):
         self.fail_once("edit", "after")
@@ -846,7 +869,7 @@ class ReleaseFlowTests(unittest.TestCase):
         del self.assets["appcast.xml"]
         with self.assertRaisesRegex(release.ReleaseError, "missing prepared artifacts"):
             self.invoke(publish_only=True)
-        self.assertEqual(self.count("gh", "release", "upload"), 4)
+        self.assertEqual(self.count("gh", "release", "upload"), 6)
         self.assertEqual(self.count("gh", "release", "edit"), 1)
 
     def test_publish_only_has_no_build_signing_or_apple_calls(self):
@@ -977,7 +1000,7 @@ class ReleaseFlowTests(unittest.TestCase):
             (directory / ".DS_Store").write_bytes(b"Finder folder view")
         self.invoke()
         self.assertEqual(self.archive_count(), 1)
-        self.assertEqual(self.count("xcrun", "notarytool", "submit"), 1)
+        self.assertEqual(self.count("xcrun", "notarytool", "submit"), 2)
 
     def test_finder_metadata_inside_saved_app_is_still_a_checkpoint_change(self):
         self.fail_once("wait")
@@ -1277,7 +1300,7 @@ class ReleaseFlowTests(unittest.TestCase):
         self.fail_feed = False
         self.invoke(no_publish=True)
         self.assertEqual(self.archive_count(), 1)
-        self.assertEqual(self.count("xcrun", "notarytool", "submit"), 1)
+        self.assertEqual(self.count("xcrun", "notarytool", "submit"), 2)
         self.assertTrue((self.directory / "appcast.xml").exists())
         self.assert_not_published()
 
@@ -1295,6 +1318,71 @@ class ReleaseFlowTests(unittest.TestCase):
         self.invoke(no_publish=True)
         self.assertEqual(self.state["build"], "99991231235961")
         self.assertTrue(any(call[0].endswith("sign_update") and "--verify" in call for call in self.calls))
+
+    def test_dmg_is_created_signed_notarized_stapled_and_checksummed(self):
+        self.invoke()
+        dmg = self.directory / "eucaly-4.0.1.dmg"
+        checksum = self.directory / "eucaly-4.0.1.dmg.sha256"
+        self.assertTrue(dmg.is_file())
+        self.assertTrue(dmg.read_bytes().endswith(b"|stapled"))
+        self.assertEqual(checksum.read_text(), f"{release.digest(dmg)}  eucaly-4.0.1.dmg\n")
+        self.assertIn("eucaly-4.0.1.dmg", self.assets)
+        self.assertIn("eucaly-4.0.1.dmg.sha256", self.assets)
+        self.assertIn("eucaly-4.0.1-notarized.zip", self.assets)
+        self.assertTrue(self.state["dmg_notarized"])
+
+    def test_dmg_notarization_wait_failure_resumes_without_rebuilding_app_or_dmg(self):
+        self.fail_once("wait", occurrence=2)
+        with self.assertRaisesRegex(release.ReleaseError, "still processing"):
+            self.invoke()
+        dmg_id = self.state["dmg_notary_id"]
+        dmg_hash = self.state["dmg_notary_hash"]
+        self.invoke()
+        self.assertEqual(self.state["dmg_notary_id"], dmg_id)
+        self.assertEqual(self.state["dmg_notary_hash"], dmg_hash)
+        self.assertEqual(self.archive_count(), 1)
+        self.assertEqual(sum(len(call) > 1 and call[1].endswith("create-dmg.py") for call in self.calls), 1)
+        self.assertEqual(self.count("xcrun", "notarytool", "submit"), 2)
+
+    def test_dmg_stapler_failure_preserves_submitted_dmg_and_does_not_resubmit(self):
+        self.fail_once("staple", "after", occurrence=2)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.invoke()
+        submitted = self.directory / "work/eucaly-4.0.1.dmg"
+        self.assertEqual(release.digest(submitted), self.state["dmg_notary_hash"])
+        self.invoke()
+        self.assertEqual(sum(len(call) > 1 and call[1].endswith("create-dmg.py") for call in self.calls), 1)
+        self.assertEqual(self.count("xcrun", "notarytool", "submit"), 2)
+
+    def test_dmg_wrong_signing_team_is_rejected_before_notarization(self):
+        self.signature_overrides[("eucaly-4.0.1.dmg", "dmg")] = {"team": "OTHERTEAM"}
+        with self.assertRaisesRegex(release.ReleaseError, "Signing team differs"):
+            self.invoke(no_publish=True)
+        self.assertEqual(self.count("xcrun", "notarytool", "submit"), 1)
+        self.assert_not_published()
+
+    def test_dmg_lost_submission_outcome_recovers_via_resume_notarization_and_checks_hash(self):
+        self.fail_once("submit", "after", occurrence=2)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.invoke()
+        self.assertTrue(self.state["notarized"])
+        self.assertNotIn("dmg_notary_id", self.state)
+        (self.directory / "work/dmg-notary-submission.json").unlink()
+        with self.assertRaisesRegex(release.ReleaseError, "outcome is unknown"):
+            self.invoke()
+        self.assertEqual(self.count("xcrun", "notarytool", "submit"), 2)
+        dmg_id = list(self.submissions)[1]
+        wrong_id = str(uuid.UUID(int=999))
+        self.submissions[wrong_id] = "different dmg"
+        with self.assertRaisesRegex(release.ReleaseError, "does not match the saved archive"):
+            self.invoke(resume_notarization=wrong_id)
+        self.assertNotIn("dmg_notary_id", self.state)
+        self.assert_not_published()
+        self.invoke(resume_notarization=dmg_id)
+        self.assertEqual(self.state["dmg_notary_id"], dmg_id)
+        self.assertTrue(self.state["dmg_notarized"])
+        self.assertEqual(self.count("xcrun", "notarytool", "submit"), 2)
+        self.assertFalse(self.remote_release["draft"])
 
 
 

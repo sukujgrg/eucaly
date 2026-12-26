@@ -186,9 +186,10 @@ def preserved(directory, state, key, path):
 
 
 def artifact_paths(directory, version):
+    dmg = directory / f"{APP_NAME}-{version}.dmg"
     archive = directory / f"{APP_NAME}-{version}-notarized.zip"
-    return [archive, archive.with_suffix(".zip.sha256"), archive.with_suffix(".zip.source.txt"),
-            directory / "appcast.xml"]
+    return [dmg, dmg.with_suffix(".dmg.sha256"), archive, archive.with_suffix(".zip.sha256"),
+            archive.with_suffix(".zip.source.txt"), directory / "appcast.xml"]
 
 
 def verify_artifacts(directory, state):
@@ -431,23 +432,45 @@ def verify_app(app, state, team):
             raise ReleaseError("The network helper must permit its separately signed vendor runtime.")
 
 
-def notarize(directory, state, args, notary_zip):
+def developer_id_identity(team):
+    identities = run("security", "find-identity", "-v", "-p", "codesigning", capture=True)
+    for match in re.finditer(r'"(Developer ID Application:[^"]+)"', identities):
+        if f"({team})" in match[1]:
+            return match[1]
+    raise ReleaseError(f"No valid Developer ID Application identity for team {team} is available in this Mac's Keychain.")
+
+
+def verify_dmg(dmg, team):
+    if not dmg.is_file():
+        raise ReleaseError(f"DMG artifact is missing: {dmg}")
+    run("codesign", "--verify", "--strict", dmg)
+    details = run("codesign", "-dv", "--verbose=4", dmg, capture=True, include_stderr=True)
+    identity = re.search(r"^TeamIdentifier=(.+)$", details, re.MULTILINE)
+    if not identity or identity[1] != team:
+        raise ReleaseError(f"Signing team differs from DEVELOPMENT_TEAM for {dmg.name}.")
+
+
+def notarize(directory, state, args, target, *, hash_key="notary_zip_hash", prefix="", allow_resume=True):
     work = directory / "work"
-    response_file = work / "notary-submission.json"
+    file_prefix = f"{prefix.rstrip('_')}-" if prefix else ""
+    response_file = work / f"{file_prefix}notary-submission.json"
+    started_key = f"{prefix}submission_started"
+    id_key = f"{prefix}notary_id"
+    done_key = f"{prefix}notarized"
     profile = ("--keychain-profile", args.notary_profile)
-    supplied = str(uuid.UUID(args.resume_notarization)) if args.resume_notarization else None
+    supplied = str(uuid.UUID(args.resume_notarization)) if (allow_resume and args.resume_notarization) else None
     if supplied:
         # An operator can recover an ID lost during submission, but cannot
         # replace a known submission. Apple's log must match the archive hash.
-        if not state.get("submission_started") or (state.get("notary_id") not in (None, supplied)):
+        if not state.get(started_key) or (state.get(id_key) not in (None, supplied)):
             raise ReleaseError("--resume-notarization can only recover this archive's interrupted submission.")
-    if state.get("notarized"):
+    if state.get(done_key):
         return
-    if not supplied and not state.get("notary_id"):
-        if not state.get("submission_started"):
-            checkpoint(directory, state, submission_started=True)
-            print("Submitting to Apple for notarization…", flush=True)
-            run("xcrun", "notarytool", "submit", notary_zip, *profile, "--no-wait",
+    if not supplied and not state.get(id_key):
+        if not state.get(started_key):
+            checkpoint(directory, state, **{started_key: True})
+            print(f"Submitting {target.name} to Apple for notarization…", flush=True)
+            run("xcrun", "notarytool", "submit", target, *profile, "--no-wait",
                 "--output-format", "json", output=response_file)
         try:
             submission = str(uuid.UUID(json.loads(response_file.read_text())["id"]))
@@ -455,10 +478,10 @@ def notarize(directory, state, args, notary_zip):
             raise ReleaseError("The Apple submission outcome is unknown; it will not be uploaded again "
                                "automatically. Find its ID with xcrun notarytool history and use "
                                "--resume-notarization ID. See docs/releasing.md.") from error
-        checkpoint(directory, state, notary_id=submission)
-    submission = supplied or state["notary_id"]
+        checkpoint(directory, state, **{id_key: submission})
+    submission = supplied or state[id_key]
     uuid.UUID(submission)
-    print(f"Notarization submission: {submission}", flush=True)
+    print(f"Notarization submission ({target.name}): {submission}", flush=True)
     response = json.loads(run("xcrun", "notarytool", "info", submission, *profile,
                               "--output-format", "json", capture=True))
     if response.get("status") == "In Progress":
@@ -471,15 +494,15 @@ def notarize(directory, state, args, notary_zip):
                                       "--output-format", "json", capture=True))
     if response.get("status") == "In Progress":
         raise ReleaseError(f"Apple is still processing {submission}. Run the same command later to resume.")
-    log_path = work / "notary-log.json"
+    log_path = work / f"{file_prefix}notary-log.json"
     run("xcrun", "notarytool", "log", submission, *profile, output=log_path)
     log = json.loads(log_path.read_text())
     if (not isinstance(log, dict) or log.get("jobId") != submission
-            or not isinstance(log.get("sha256"), str) or log["sha256"].lower() != state["notary_zip_hash"]):
+            or not isinstance(log.get("sha256"), str) or log["sha256"].lower() != state[hash_key]):
         raise ReleaseError(f"Apple's submission does not match the saved archive. Inspect {log_path}.")
     if response.get("status") != "Accepted" or log.get("status") != "Accepted":
         raise ReleaseError(f"Notarization was not accepted ({response.get('status')}). Inspect {log_path}.")
-    checkpoint(directory, state, notary_id=submission, notarized=True)
+    checkpoint(directory, state, **{id_key: submission, done_key: True})
 
 
 def prepare(directory, state, args):
@@ -488,14 +511,14 @@ def prepare(directory, state, args):
             raise ReleaseError("This release is already prepared; omit --resume-notarization.")
         print("Reusing verified prepared artifacts…", flush=True)
         return verify_artifacts(directory, state)
-    for tool in ("xcodebuild", "xcrun", "ditto", "lipo", "codesign", "security"):
+    for tool in ("xcodebuild", "xcrun", "ditto", "lipo", "codesign", "security", "diskutil", "osascript", "swift"):
         if not shutil.which(tool):
             raise ReleaseError(f"Missing {tool}. Install/select Xcode on this Mac.")
-    if not state.get("export_hash"):
+    if not (state.get("export_hash") and state.get("dmg_notary_hash")):
         identities = run("security", "find-identity", "-v", "-p", "codesigning", capture=True)
         if "Developer ID Application:" not in identities:
             raise ReleaseError("No valid Developer ID Application identity is available in this Mac's Keychain.")
-    if not state.get("notarized"):
+    if not (state.get("notarized") and state.get("dmg_notarized")):
         run("xcrun", "notarytool", "history", "--keychain-profile", args.notary_profile,
             "--output-format", "json", capture=True)
     derived = ROOT / "build/ReleaseDerivedData"
@@ -578,7 +601,9 @@ def prepare(directory, state, args):
     if not preserved(directory, state, "notary_zip_hash", notary_zip):
         run("ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", app, notary_zip)
         checkpoint(directory, state, notary_zip_hash=digest(notary_zip))
-    notarize(directory, state, args, notary_zip)
+    resume_app = not state.get("notarized")
+    notarize(directory, state, args, notary_zip, hash_key="notary_zip_hash", prefix="",
+             allow_resume=resume_app)
     final_app = directory / app.name
     if preserved(directory, state, "app_hash", final_app):
         # The ticket can live in extended attributes, outside the file-content
@@ -594,7 +619,29 @@ def prepare(directory, state, args):
         run("xcrun", "stapler", "validate", final_app)
         verify_app(final_app, state, team)
         checkpoint(directory, state, app_hash=digest(final_app))
-    final_zip, checksum, metadata, feed = artifact_paths(directory, state["version"])
+    final_dmg, dmg_checksum, final_zip, checksum, metadata, feed = artifact_paths(directory, state["version"])
+    notary_dmg = work / final_dmg.name
+    if not preserved(directory, state, "dmg_notary_hash", notary_dmg):
+        identity = developer_id_identity(team)
+        run(sys.executable, ROOT / "scripts/create-dmg.py", "--app", final_app,
+            "--output", notary_dmg, "--volname", APP_NAME, "--sign", identity)
+        verify_dmg(notary_dmg, team)
+        checkpoint(directory, state, dmg_notary_hash=digest(notary_dmg))
+    else:
+        verify_dmg(notary_dmg, team)
+    notarize(directory, state, args, notary_dmg, hash_key="dmg_notary_hash", prefix="dmg_",
+             allow_resume=(not resume_app) and (not state.get("dmg_notarized")))
+    if preserved(directory, state, "dmg_hash", final_dmg):
+        run("xcrun", "stapler", "validate", final_dmg)
+    else:
+        # Keep the submitted DMG unchanged. Staple a copy so an interrupted
+        # stapler command can be repeated without invalidating the checkpoint.
+        shutil.copy2(notary_dmg, final_dmg)
+        run("xcrun", "stapler", "staple", final_dmg)
+        run("xcrun", "stapler", "validate", final_dmg)
+        verify_dmg(final_dmg, team)
+        checkpoint(directory, state, dmg_hash=digest(final_dmg))
+    atomic_write(dmg_checksum, f"{state['dmg_hash']}  {final_dmg.name}\n")
     if not preserved(directory, state, "zip_hash", final_zip):
         run("ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", final_app, final_zip)
         checkpoint(directory, state, zip_hash=digest(final_zip))
@@ -789,7 +836,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--notary-profile", default="eucalyNotary", help="local Keychain profile (default: eucalyNotary)")
     parser.add_argument("--notes", type=Path, help="optional release notes file outside the checkout")
-    parser.add_argument("--resume-notarization", help="recover a lost Apple submission ID for the saved archive")
+    parser.add_argument("--resume-notarization", help="recover a lost Apple submission ID for the pending app archive or DMG")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--clean", action="store_true", help="remove build caches while preserving saved releases; refuse during a release")
     modes.add_argument("--check", action="store_true", help="only verify source, destination, and CI; do not build or publish")

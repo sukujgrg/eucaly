@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help build test test-integrations test-network-architecture test-codex-agents test-ndi-stress test-ndi-diagnostics test-release clean release release-check release-notarize release-publish
+.PHONY: help build dmg test test-integrations test-network-architecture test-codex-agents test-ndi-stress test-ndi-diagnostics test-release clean release release-check release-notarize release-publish
 
 NOTARY_PROFILE ?= eucalyNotary
 NOTES_FILE ?=
@@ -10,6 +10,7 @@ NDI_DIAGNOSTIC_SECONDS ?= 600
 help:
 	@printf '%s\n' \
 	  'make build             Build an Apple Silicon app into ~/Applications' \
+	  'make dmg               Package ~/Applications/eucaly.app into build/eucaly.dmg' \
 	  'make release           Validate, sign, notarize, tag, and publish from this Mac' \
 	  'make release-check     Check source, destination, and CI only' \
 	  'make release-notarize  Produce signed local artifacts without publishing' \
@@ -27,6 +28,9 @@ clean:
 
 build:
 	./scripts/build.sh
+
+dmg:
+	python3 scripts/create-dmg.py --app "$(HOME)/Applications/eucaly.app" --output build/eucaly.dmg --volname eucaly
 
 ifneq ($(filter release release-check release-notarize release-publish,$(MAKECMDGOALS)),)
 ifneq ($(strip $(VERSION)$(TAG)$(BUILD_NUMBER)$(SKIP_VERSION_FILE_CHECK)$(GH_REPO)$(TEAM_ID)$(SIGNING_IDENTITY)),)

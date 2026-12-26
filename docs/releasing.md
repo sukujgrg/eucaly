@@ -14,9 +14,10 @@ source; it does not hold signing credentials or publish releases.
 That command checks the clean source commit and GitHub destination, waits for
 the latest successful **Validate** push run on `main` for that exact commit,
 builds an Apple Silicon app, exports with Developer ID, notarizes and staples it,
-and signs the Sparkle feed. It then creates and pushes `v<VERSION>`, uploads
-the prepared files to a draft release, verifies their checksums, and publishes
-the draft as latest. There is no manual tagging step.
+packages a signed, notarized, and stapled APFS/LZMA `.dmg` installer alongside
+the Sparkle `.zip`, and signs the Sparkle feed. It then creates and pushes
+`v<VERSION>`, uploads the prepared files to a draft release, verifies their
+checksums, and publishes the draft as latest. There is no manual tagging step.
 
 `VERSION` is the only marketing-version source, including ordinary Xcode builds.
 Build numbers are automatic UTC timestamps, raised above every previous signed
@@ -68,6 +69,8 @@ Makefile                       # public commands
 VERSION                        # app version
 scripts/
   build.sh                     # local Xcode archive and export
+  create-dmg.py                # minimalist APFS/ULMO DMG packager (no third-party tools)
+  generate-dmg-background.swift # CoreGraphics Retina DMG background generator
   release.py                   # distribution archive through publication
   update-feed.py               # Sparkle appcast generation and verification
   generate-info-plist.sh        # VERSION into the built Info.plist
@@ -128,6 +131,7 @@ that existing key when changing Macs. See [self-update signing](self-updates.md)
 
 | Command | Purpose |
 | --- | --- |
+| `make dmg` | Package `~/Applications/eucaly.app` into `build/eucaly.dmg` for local preview. |
 | `make release-check` | Check source, destination, and CI without building or publishing. |
 | `make release-notarize` | Prepare signed, notarized artifacts without tagging or publishing. |
 | `make release-publish` | Publish saved artifacts without building or notarizing again. |
@@ -142,9 +146,10 @@ retries use the same notes. `make build` installs local builds in
 
 ## Saved work and retries
 
-`build/release/v<VERSION>/` contains the app, notarized zip, SHA-256 checksum,
-source metadata, and signed `appcast.xml`. Keep `state.json` and `work/`: they
-bind the source commit, repository, archive, notarization submission, and file
+`build/release/v<VERSION>/` contains the app, signed/notarized `.dmg` and its
+SHA-256 checksum, notarized `.zip` (for Sparkle), SHA-256 checksum, source
+metadata, and signed `appcast.xml`. Keep `state.json` and `work/`: they bind
+the source commit, repository, archive, notarization submissions, and file
 checksums to this release. Release builds use separate `build/ReleaseDerivedData`.
 
 Usually recovery is simply rerunning the same command. It reuses verified
@@ -155,7 +160,9 @@ Conflicting tags, unrelated drafts, modified files, or a changed latest release
 stop the command; it never force-pushes tags or overwrites uploaded assets.
 Only an empty failed-upload placeholder on the matching draft may be removed.
 
-If Apple accepted an upload but no submission ID was saved, recover it explicitly:
+A release submits both the app archive and the `.dmg` to Apple for notarization.
+If Apple accepted either upload but no submission ID was saved, recover the
+pending submission explicitly:
 
 ```sh
 xcrun notarytool history --keychain-profile eucalyNotary
@@ -163,7 +170,10 @@ python3 scripts/release.py --no-publish --resume-notarization SUBMISSION_ID
 make release-publish
 ```
 
-The script verifies Apple's archive SHA-256 before accepting the recovered ID.
+`--resume-notarization` applies to whichever notarization step is currently
+unfinished (the app archive first, or the `.dmg` once the app is notarized).
+The script verifies Apple's recorded SHA-256 against the saved file before
+accepting the recovered ID.
 Do not edit recovery state to skip steps. Keep package contents unchanged,
 including Finder metadata inside `.app` and `.xcarchive` packages. Git's tag
 signing preferences are respected; a canceled signing prompt preserves artifacts.
