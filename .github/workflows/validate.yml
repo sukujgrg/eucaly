@@ -60,3 +60,16 @@ jobs:
               assert not (app / "Contents/MacOS/eucalyUpdater").exists()
               print(f"{configuration}: eucaly {version} with signed Sparkle updates")
           PY
+  integrations:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build and test @eucaly/control-client
+        working-directory: Integrations/eucaly-control-client
+        run: npm ci && npm test && npm run build
+      - name: Build and test companion-module-eucaly
+        working-directory: Integrations/companion-module-eucaly
+        run: npm ci && npm test && npm run build

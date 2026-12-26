@@ -38,6 +38,9 @@ final class LyricsEditorSession: ObservableObject {
     @Published private(set) var documentID = UUID()
     @Published private(set) var sourceURL: URL?
     @Published private(set) var isEditing = false
+    /// Clean ↔ dirty edge signal only (flips when `isDirty` transitions `false ↔ true`,
+    /// avoiding SwiftUI invalidation on normal keystrokes).
+    @Published private(set) var hasUnsavedChanges = false
     /// Observability for Load-to-Current / Preview Draft enablement only.
     /// Increments when sync or loadable emptiness changes — not on every keystroke.
     @Published private(set) var previewAdmissionGeneration: UInt64 = 0
@@ -193,6 +196,11 @@ final class LyricsEditorSession: ObservableObject {
             if !isEditing { isEditing = true; didPublish = true }
         }
 
+        let dirty = isDirty
+        if hasUnsavedChanges != dirty {
+            hasUnsavedChanges = dirty
+            didPublish = true
+        }
         if beforeAdmission != afterAdmission {
             previewAdmissionGeneration &+= 1
             didPublish = true

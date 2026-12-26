@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 
 /// One program playback owner. Destinations render the same AVPlayer; closing
 /// an individual view never resets playback or adds an audio owner.
@@ -88,6 +89,10 @@ final class OutputMediaRuntime {
             || backgrounds.values.contains { $0.wantsPlayback }
     }
     var programFill: Bool { activeProgram?.fill ?? false }
+    var isSeekingProgram: Bool {
+        if case .seeking = activeProgram?.phase { return true }
+        return false
+    }
     private var backgrounds: [String: BackgroundResource] = [:]
     // A source belongs to all active profiles that use its bookmark. Appearance
     // customization changes profile identity, not the source or its lifetime.
@@ -239,7 +244,12 @@ final class OutputMediaRuntime {
     private func seekProgram(to seconds: Double) {
         guard let active = activeProgram else { return }
         let generation = active.generation, ticket = UUID()
+        let wasSeeking: Bool
+        if case .seeking = active.phase { wasSeeking = true } else { wasSeeking = false }
         active.phase = .seeking(ticket)
+        if !wasSeeking {
+            active.session?.objectWillChange.send()
+        }
         active.player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] completed in
             Task { @MainActor [weak self] in
                 guard let self, let active = self.activeProgram,
@@ -251,6 +261,7 @@ final class OutputMediaRuntime {
                 } else {
                     active.phase = .live
                 }
+                active.session?.objectWillChange.send()
                 self.applyProgramPlaybackIntent()
                 self.refreshProgramPlaybackState()
             }
@@ -295,9 +306,14 @@ final class OutputMediaRuntime {
 
     private func stopProgram() {
         guard case .active(let active) = programState else { return }
+        let wasSeeking: Bool
+        if case .seeking = active.phase { wasSeeking = true } else { wasSeeking = false }
         programState = .idle
         networkVideoFrames.stop(player: active.player)
         active.invalidateMediaHandles()
+        if wasSeeking {
+            active.session?.objectWillChange.send()
+        }
         active.session?.playbackProgress.updateVideoPlaybackState(.stopped)
         active.session = nil
     }

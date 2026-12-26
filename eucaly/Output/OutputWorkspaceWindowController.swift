@@ -16,6 +16,8 @@ final class OutputWorkspaceWindows: ObservableObject {
     private let contentFactory: ((PresentationSession, OutputWorkspaceCommands) -> NSViewController)?
     private let showWorkspaceSettings: () -> Void
     private var workspaceObservation: AnyCancellable?
+    private var badgeObservation: AnyCancellable?
+    private let controlPlaneExternalChanges = PassthroughSubject<Void, Never>()
     private var hosts: [OutputWorkspaceWindowController] = []
     @Published private(set) var controllers: [UUID: OutputWorkspaceControls] = [:]
     var profiles: OutputProfileStore { outputs.profiles }
@@ -61,10 +63,15 @@ final class OutputWorkspaceWindows: ObservableObject {
                 lifecycle: .open(editor: editorState, resourceScope: resourceScope)
             )
         },
-        endCleanEditorForPreview: { [weak self] id, hasSlides in
-            self?.controllers[id]?.commands.applyCleanRemotePreviewCompletion(hasSlides: hasSlides)
-        }
+        onEvent: { [weak self] event in
+            self?.controllers[event.workspaceID]?.commands.handleControlPlaneEvent(event)
+        },
+        externalChanges: controlPlaneExternalChanges.eraseToAnyPublisher()
     )
+
+    func notifyControlPlaneExternalChange() {
+        controlPlaneExternalChanges.send()
+    }
     var windows: [UUID: NSWindow] { controllers.compactMapValues(\.window) }
     var activeWorkspaceID: UUID? {
         guard let window = keyWindow() else { return nil }
@@ -93,6 +100,9 @@ final class OutputWorkspaceWindows: ObservableObject {
         self.keyWindow = keyWindow; self.contentFactory = contentFactory
         self.showWorkspaceSettings = manageWorkspaces
         tabBadges = OutputWorkspaceTabBadges(workspaces: outputs.profiles.document.workspaces, defaults: defaults)
+        badgeObservation = tabBadges.$assignments.dropFirst().sink { [weak self] _ in
+            self?.notifyControlPlaneExternalChange()
+        }
         workspaceObservation = outputs.profiles.$document.map(\.workspaces).removeDuplicates()
             .receive(on: RunLoop.main).sink { [weak self] _ in
                 guard let self else { return }
@@ -244,6 +254,7 @@ final class OutputWorkspaceWindows: ObservableObject {
         tabBadges.synchronize(profiles.document.workspaces)
         let controls = OutputWorkspaceControls(session: session, commands: commands, content: content, badge: tabBadges.badge(for: id))
         controllers[id] = controls
+        notifyControlPlaneExternalChange()
         return controls
     }
     private func makeHost(_ controls: OutputWorkspaceControls) -> OutputWorkspaceWindowController {
@@ -274,6 +285,7 @@ final class OutputWorkspaceWindows: ObservableObject {
         controls.toolbar = nil
         controls.fieldUndoManager.removeAllActions()
         controllers[id] = nil
+        notifyControlPlaneExternalChange()
     }
     private func confirmTermination() -> Bool {
         let selected = hosts.map { ($0, $0.controls, $0.window?.isMiniaturized == true, $0.window?.isVisible == true) }

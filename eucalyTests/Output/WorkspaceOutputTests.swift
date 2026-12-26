@@ -770,7 +770,7 @@ final class WorkspaceOutputTests: XCTestCase {
                 let otherAction = other.outputActionClock.current
                 let flow = f.outputs.program(session.outputSourceID).flow
                 flow.setPreviewSlides(LyricsParser.parseDocument("Verse\nPrivate Preview").slides)
-                flow.isCurrentCollapsed = true
+                flow.apply(.clearedCurrent)
                 _ = f.plane.execute(.toggleSlides(workspaceID: session.outputSourceID))
                 // Even with the other controls workspace focused, projection
                 // shortcuts resolve this destination's owner.
@@ -779,7 +779,7 @@ final class WorkspaceOutputTests: XCTestCase {
                 _ = f.plane.execute(.toggleSlides(workspaceID: try XCTUnwrap(f.outputs.commandWorkspaceID)))
                 XCTAssertTrue(window.performKeyEquivalent(with: commandReturn))
                 XCTAssertTrue(session.isEmpty)
-                XCTAssertTrue(flow.isCurrentCollapsed)
+                XCTAssertEqual(flow.detailPaneDisclosure.current, .collapsed)
                 XCTAssertEqual(flow.previewSlides.first?.lines.first?.text, "Private Preview")
                 XCTAssertEqual(session.outputActionClock.current, action)
                 XCTAssertEqual(other.outputActionClock.current, otherAction)

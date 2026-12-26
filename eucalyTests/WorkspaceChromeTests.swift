@@ -101,7 +101,7 @@ final class WorkspaceChromeTests: XCTestCase {
         XCTAssertFalse(toolbar.validateToolbarItem(search))
         XCTAssertFalse(thumbnails.chrome.isEnabled)
         XCTAssertTrue(NSApp.sendAction(action, to: toolbar, from: search))
-        toolbar.updateActions(toggleSlides: {}, searchLibrary: { state.searches += 100 }, manageOutputs: {})
+        toolbar.updateActions(searchLibrary: { state.searches += 100 }, manageOutputs: {})
         XCTAssertTrue(NSApp.sendAction(action, to: toolbar, from: search))
         XCTAssertTrue(NSApp.sendAction(percentageAction, to: thumbnails, from: choice))
         XCTAssertEqual(state.searches, 1)
@@ -659,7 +659,7 @@ final class WorkspaceChromeTests: XCTestCase {
             }
             sidebar.isLibraryLoading = state.revision.isMultiple(of: 2)
             return WorkspaceSplitView(sidebarConfiguration: sidebar, workspaceMenu: menu, defaults: defaults,
-                session: session, updates: updates, toggleSlides: {}, searchLibrary: { state.searches += 1 }, manageOutputs: {},
+                session: session, updates: updates, searchLibrary: { state.searches += 1 }, manageOutputs: {},
                 detail: StatefulDetail(probe: state, revision: state.revision))
                 .environment(\.audienceOutputProfile, state.profile)
                 .environment(\.lyricsProjectionSize, state.geometry)

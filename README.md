@@ -37,6 +37,7 @@ Browsing never silently replaces **Current**.
 - Named workspace tabs with independent Currents, detachable windows and exclusive output assignments.
 - Per-output [NDI](docs/ndi-runtime.md) or [OMT](docs/omt-runtime.md) sources carry keyed lyrics, PDFs, images and video at 1080p30 with audio, shared workspace playback and one explicit background-music route. NDI uses a separately installed runtime; OMT includes its runtime and works with compatible receivers such as OMTReceiver on Apple TV. Screen sharing remains native-only. Physical receiver qualification is still required before production use.
 - **Home** is the initial workspace. macOS restores your previous windows and tabs, including their sizes. If nothing is restored, eucaly reopens the last-used workspace.
+- Local HTTP/WebSocket Remote Control plane with Bonjour discovery, TypeScript SDK (`Integrations/eucaly-control-client`), and [Bitfocus Companion module](Integrations/companion-module-eucaly/companion/HELP.md)
 - Sparkle self-updates with quiet toolbar reminders during presentations
 
 ## Screenshots
@@ -60,6 +61,10 @@ Browsing never silently replaces **Current**.
   - window capture and picker integration
 - `eucaly/LibraryTextSearchIndex.swift`
   - recursive text indexing and FTS search
+- `eucaly/Control/`
+  - v1 Remote Control HTTP/WebSocket server
+- `Integrations/`
+  - `@eucaly/control-client` SDK and Bitfocus Companion module (MIT-licensed)
 
 ## Requirements
 

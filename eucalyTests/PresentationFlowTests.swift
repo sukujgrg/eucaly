@@ -497,6 +497,72 @@ final class PresentationFlowTests: XCTestCase {
         return nextRowStartIndex < itemCount ? itemCount - 1 : index
     }
 
+    @MainActor
+    func testDetailPaneDisclosureTransitionsAndPreviewCommitInvariants() {
+        let flow = PresentationFlowController()
+        XCTAssertEqual(flow.detailPaneDisclosure, DetailPaneDisclosure(preview: .expanded, current: .collapsed))
+
+        // Explicit toggle events.
+        flow.apply(.togglePreview)
+        XCTAssertEqual(flow.detailPaneDisclosure.preview, .collapsed)
+        flow.apply(.toggleCurrent)
+        XCTAssertEqual(flow.detailPaneDisclosure.current, .expanded)
+
+        // Editor opened expands Preview.
+        flow.apply(.editorOpened)
+        XCTAssertEqual(flow.detailPaneDisclosure.preview, .expanded)
+
+        // Non-editor load collapses Preview and expands Current.
+        flow.apply(.clearedCurrent)
+        XCTAssertEqual(flow.detailPaneDisclosure.current, .collapsed)
+        flow.apply(.loadedPreviewToCurrent(wasEditorPreview: false))
+        XCTAssertEqual(flow.detailPaneDisclosure, DetailPaneDisclosure(preview: .collapsed, current: .expanded))
+
+        // Editor preview load expands Current while preserving Preview.
+        flow.apply(.editorOpened)
+        flow.apply(.clearedCurrent)
+        flow.apply(.loadedPreviewToCurrent(wasEditorPreview: true))
+        XCTAssertEqual(flow.detailPaneDisclosure, DetailPaneDisclosure(preview: .expanded, current: .expanded))
+
+        // Becoming visible expands Current.
+        flow.apply(.clearedCurrent)
+        flow.apply(.currentBecameVisible)
+        XCTAssertEqual(flow.detailPaneDisclosure.current, .expanded)
+
+        // Empty preview commit does not expand a collapsed Preview.
+        flow.apply(.togglePreview)
+        XCTAssertEqual(flow.detailPaneDisclosure.preview, .collapsed)
+        flow.apply(.previewCommitted(hasSlides: false))
+        XCTAssertEqual(flow.detailPaneDisclosure.preview, .collapsed)
+
+        // Empty setPreviewDocument clears Preview and does not expand.
+        flow.setPreviewDocument(.slides([]))
+        XCTAssertEqual(flow.detailPaneDisclosure.preview, .collapsed)
+
+        // Token-only completePreviewLoad does not expand Preview.
+        let source = PresentationFlowController.PreviewSource.file(URL(fileURLWithPath: "/tmp/token-only.txt"))
+        let tokenOnly = flow.beginPreviewLoad(to: source)
+        XCTAssertTrue(flow.completePreviewLoad(token: tokenOnly, source: source))
+        XCTAssertEqual(flow.detailPaneDisclosure.preview, .collapsed)
+
+        // Empty document completePreviewLoad transitions to .unavailable and does not expand.
+        let emptyToken = flow.beginPreviewLoad(to: source)
+        XCTAssertTrue(flow.completePreviewLoad(token: emptyToken, source: source, document: .slides([])))
+        XCTAssertNotNil(flow.previewLoadError)
+        XCTAssertEqual(flow.detailPaneDisclosure.preview, .collapsed)
+
+        // Non-empty completePreviewLoad expands Preview.
+        let nonEmptyToken = flow.beginPreviewLoad(to: source)
+        XCTAssertTrue(flow.completePreviewLoad(token: nonEmptyToken, source: source, document: .slides(makeTestSlides(count: 1))))
+        XCTAssertEqual(flow.detailPaneDisclosure.preview, .expanded)
+
+        // Non-empty setPreviewDocument expands Preview.
+        flow.apply(.togglePreview)
+        XCTAssertEqual(flow.detailPaneDisclosure.preview, .collapsed)
+        flow.setPreviewDocument(.slides(makeTestSlides(count: 2)))
+        XCTAssertEqual(flow.detailPaneDisclosure.preview, .expanded)
+    }
+
     private func makeTestSlides(count: Int) -> [Slide] {
         (0..<count).map { index in
             Slide(

@@ -10,6 +10,10 @@ No license is granted to copy, modify, merge, publish, distribute, sublicense,
 sell, host, bundle, resell, or create derivative works from the source code or
 application without prior written permission from the copyright holder.
 
+Exception: The integration packages under Integrations/eucaly-control-client
+and Integrations/companion-module-eucaly are separately licensed under the MIT
+License (see the LICENSE file in each package directory).
+
 Commercial use requires a separate written license from the copyright holder.
 
 Commercial licenses and other permissions may be available by separate written

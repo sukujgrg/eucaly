@@ -215,13 +215,17 @@ final class NetworkHelperService: @unchecked Sendable {
             }
         } else {
             endLiveActivity()
+            #if DEBUG
             worker.async { [self] in
-                #if DEBUG
                 probe?.close()
                 probe = nil
-                #endif
                 _exit(0)
             }
+            #else
+            worker.async {
+                _exit(0)
+            }
+            #endif
         }
     }
 

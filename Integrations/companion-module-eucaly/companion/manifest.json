@@ -1,0 +1,40 @@
+{
+  "id": "eucaly",
+  "name": "eucaly",
+  "shortname": "eucaly",
+  "description": "Remote control for eucaly macOS presentation app",
+  "version": "1.0.0",
+  "license": "MIT",
+  "repository": "https://github.com/sukujgrg/eucaly.git",
+  "bugs": "https://github.com/sukujgrg/eucaly/issues",
+  "maintainers": [
+    {
+      "name": "Suku"
+    }
+  ],
+  "type": "connection",
+  "legacyIds": [],
+  "runtime": {
+    "type": "node22",
+    "api": "nodejs-ipc",
+    "apiVersion": "0.0.0",
+    "entrypoint": "../dist/index.js"
+  },
+  "manufacturer": "eucaly",
+  "products": [
+    "eucaly"
+  ],
+  "keywords": [
+    "presentation",
+    "lyrics",
+    "projection",
+    "ndi",
+    "omt"
+  ],
+  "bonjourQueries": {
+    "bonjour_host": {
+      "type": "eucaly-control",
+      "protocol": "tcp"
+    }
+  }
+}

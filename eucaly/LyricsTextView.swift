@@ -8,6 +8,25 @@ final class LyricsTextView: NSTextView {
     // text edits belong to this document, never to whichever window hosts it.
     private let documentUndoManager = UndoManager()
     override var undoManager: UndoManager? { documentUndoManager }
+    private var lastMarkedTextActive = false
+    var onMarkedTextStateChanged: ((Bool) -> Void)?
+
+    private func notifyMarkedTextStateIfChanged() {
+        let active = hasMarkedText()
+        guard active != lastMarkedTextActive else { return }
+        lastMarkedTextActive = active
+        onMarkedTextStateChanged?(active)
+    }
+
+    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+        notifyMarkedTextStateIfChanged()
+    }
+
+    override func unmarkText() {
+        super.unmarkText()
+        notifyMarkedTextStateIfChanged()
+    }
 
     var isActiveForLyricsFind: Bool {
         guard let window, window.isKeyWindow, let responder = window.firstResponder as? NSView else { return false }
@@ -36,6 +55,7 @@ final class LyricsTextView: NSTextView {
     }
 
     override func insertText(_ insertString: Any, replacementRange: NSRange) {
+        defer { notifyMarkedTextStateIfChanged() }
         let input: String
         if let string = insertString as? String { input = string }
         else if let attributed = insertString as? NSAttributedString { input = attributed.string }

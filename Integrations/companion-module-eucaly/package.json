@@ -1,0 +1,25 @@
+{
+  "name": "companion-module-eucaly",
+  "version": "1.0.0",
+  "description": "Bitfocus Companion 5.0 module for eucaly",
+  "license": "MIT",
+  "type": "module",
+  "main": "dist/index.js",
+  "engines": {
+    "node": "^22.20 || ^26.5"
+  },
+  "scripts": {
+    "compile": "npm --prefix ../eucaly-control-client run build && tsc -p tsconfig.json",
+    "build": "npm run compile && companion-module-build",
+    "test": "npm run compile && node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@companion-module/base": "^2.2.2",
+    "@eucaly/control-client": "file:../eucaly-control-client"
+  },
+  "devDependencies": {
+    "@companion-module/tools": "^3.2.2",
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2"
+  }
+}

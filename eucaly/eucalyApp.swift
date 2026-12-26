@@ -36,6 +36,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         defaults: AppLaunchContext.isRunningTests ? nil : .standard,
         manageWorkspaces: { [weak self] in self?.showSettings(pane: .workspaces) })
     var controlPlane: WorkspaceControlPlane { workspaceWindows.controlPlane }
+    lazy var remoteControl = RemoteControlCoordinator(
+        controlPlane: workspaceWindows.controlPlane,
+        defaults: AppLaunchContext.isRunningTests ? nil : .standard
+    )
     private struct LaunchProgress {
         var launched: Bool
         var restored: Bool
@@ -75,7 +79,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func showSettings(pane: NativeSettingsController.Pane? = nil, profileID: UUID? = nil) {
         if settings == nil {
-            settings = SettingsWindowController(outputs: outputs, workspaces: workspaceWindows, updates: updates, defaults: settingsDefaults)
+            settings = SettingsWindowController(
+                outputs: outputs,
+                workspaces: workspaceWindows,
+                updates: updates,
+                defaults: settingsDefaults,
+                remoteControl: remoteControl
+            )
         }
         settings?.show(pane: pane, profileID: profileID)
     }
@@ -101,6 +111,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Hosted unit tests use an injected driver and never contact the feed.
         if !AppLaunchContext.isRunningTests {
             updates.start()
+            remoteControl.startIfEnabledOnLaunch()
             markFinishedLaunching()
             NSApp.activate(ignoringOtherApps: true)
         }
@@ -215,6 +226,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func defaultTerminationCleanup(in sender: NSApplication) async {
+        await remoteControl.shutdownForTermination()
         outputs.stopAllOutputs()
         await networkOutputs.shutdown()
         await ScreenCaptureManager.shared.stopAllCaptures()

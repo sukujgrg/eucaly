@@ -45,7 +45,7 @@ final class SettingsWindowTests: XCTestCase {
         controller.show(pane: .outputs)
         XCTAssertTrue(window.contentViewController === controller.settings)
         XCTAssertEqual(controller.settings.tabStyle, .toolbar)
-        XCTAssertEqual(controller.settings.tabViewItems.map(\.label), ["General", "Outputs", "Profiles", "Workspaces"])
+        XCTAssertEqual(controller.settings.tabViewItems.map(\.label), ["General", "Outputs", "Profiles", "Workspaces", "Remote"])
         XCTAssertTrue(window.styleMask.contains(.resizable))
         XCTAssertEqual(window.contentMinSize, NSSize(width: 780, height: 580))
         XCTAssertTrue(controller.settings.outputs.isPresented)
@@ -139,11 +139,18 @@ final class SettingsWindowTests: XCTestCase {
         settings.select(.workspaces)
         XCTAssertEqual(settings.profiles.presentationMode, .hidden)
         XCTAssertEqual(settings.workspaces.presentationMode, .presented)
+        XCTAssertFalse(settings.remote.isPresented)
+
+        settings.select(.remote)
+        XCTAssertEqual(settings.workspaces.presentationMode, .hidden)
+        XCTAssertTrue(settings.remote.isPresented)
+        XCTAssertEqual(fixture.defaults.string(forKey: "settingsTab"), "remote")
 
         fixture.controller.close()
         XCTAssertEqual(settings.outputs.presentationMode, .hidden)
         XCTAssertEqual(settings.profiles.presentationMode, .hidden)
         XCTAssertEqual(settings.workspaces.presentationMode, .hidden)
+        XCTAssertFalse(settings.remote.isPresented)
     }
 
     func testGeneralControlsApplyPreferencesAndUseTheSharedUpdater() async throws {

@@ -7,14 +7,16 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     init(outputs: OutputCoordinator, workspaces: OutputWorkspaceWindows, updates: AppUpdateViewModel,
          defaults: UserDefaults = .standard, general: GeneralSettingsController? = nil,
-         themes: ChromeThemeProvider? = nil) {
+         themes: ChromeThemeProvider? = nil,
+         remoteControl: RemoteControlCoordinator? = nil) {
         settings = NativeSettingsController(
             outputs: outputs,
             workspaces: workspaces,
             updates: updates,
             defaults: defaults,
             general: general,
-            themes: themes
+            themes: themes,
+            remoteControl: remoteControl
         )
         let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 820, height: 650),
                               styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
@@ -62,12 +64,14 @@ final class NativeSettingsController: NSTabViewController {
         case outputs = "projection"
         case profiles
         case workspaces
+        case remote
     }
 
     let general: GeneralSettingsController
     let outputs: ManageOutputsController
     let profiles: ManageProfilesController
     let workspaces: ManageWorkspacesController
+    let remote: RemoteSettingsController
     private let defaults: UserDefaults
     private var isPresented = false
     private var isConfigured = false
@@ -76,7 +80,8 @@ final class NativeSettingsController: NSTabViewController {
     }
 
     init(outputs: OutputCoordinator, workspaces: OutputWorkspaceWindows, updates: AppUpdateViewModel,
-         defaults: UserDefaults, general: GeneralSettingsController?, themes: ChromeThemeProvider?) {
+         defaults: UserDefaults, general: GeneralSettingsController?, themes: ChromeThemeProvider?,
+         remoteControl: RemoteControlCoordinator? = nil) {
         self.defaults = defaults
         self.general = general ?? GeneralSettingsController(
             updates: updates,
@@ -86,6 +91,15 @@ final class NativeSettingsController: NSTabViewController {
         self.outputs = ManageOutputsController(coordinator: outputs, controlPlane: workspaces.controlPlane)
         self.profiles = ManageProfilesController(coordinator: outputs)
         self.workspaces = ManageWorkspacesController(outputs: outputs, workspaces: workspaces)
+        assert(
+            remoteControl != nil || AppLaunchContext.isRunningTests,
+            "SettingsWindowController must receive the shared RemoteControlCoordinator in app builds."
+        )
+        let resolvedRemote = remoteControl ?? RemoteControlCoordinator(
+            controlPlane: workspaces.controlPlane,
+            defaults: nil
+        )
+        self.remote = RemoteSettingsController(coordinator: resolvedRemote)
         let saved = defaults.string(forKey: "settingsTab") ?? Pane.general.rawValue
         super.init(nibName: nil, bundle: nil)
         title = "Settings"; tabStyle = .toolbar; transitionOptions = []
@@ -94,7 +108,8 @@ final class NativeSettingsController: NSTabViewController {
             (self.general as NSViewController, "General", "gearshape"),
             (self.outputs, "Outputs", "display"),
             (self.profiles, "Profiles", "paintpalette"),
-            (self.workspaces, "Workspaces", "rectangle.stack")
+            (self.workspaces, "Workspaces", "rectangle.stack"),
+            (self.remote, "Remote", "antenna.radiowaves.left.and.right")
         ] {
             let item = NSTabViewItem(viewController: controller)
             item.label = label
@@ -132,6 +147,7 @@ final class NativeSettingsController: NSTabViewController {
         outputs.setPresented(value && pane == .outputs)
         profiles.setPresented(value && pane == .profiles)
         workspaces.setPresented(value && pane == .workspaces)
+        remote.setPresented(value && pane == .remote)
     }
     override func tabView(_ tabView: NSTabView, shouldSelect tabViewItem: NSTabViewItem?) -> Bool {
         super.tabView(tabView, shouldSelect: tabViewItem) && (!isViewLoaded || view.window?.attachedSheet == nil)
@@ -140,6 +156,7 @@ final class NativeSettingsController: NSTabViewController {
         general.finishEditing()
         outputs.finishEditing()
         profiles.finishEditing()
+        remote.finishEditing()
         super.tabView(tabView, willSelect: tabViewItem)
     }
     override func tabView(_ tabView: NSTabView, didSelect tabViewItem: NSTabViewItem?) {
@@ -155,6 +172,7 @@ final class NativeSettingsController: NSTabViewController {
         case .outputs: return 1
         case .profiles: return 2
         case .workspaces: return 3
+        case .remote: return 4
         }
     }
 
@@ -164,6 +182,7 @@ final class NativeSettingsController: NSTabViewController {
         case 1: return .outputs
         case 2: return .profiles
         case 3: return .workspaces
+        case 4: return .remote
         default: return .general
         }
     }

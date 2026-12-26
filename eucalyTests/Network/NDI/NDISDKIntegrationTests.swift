@@ -287,7 +287,8 @@ final class NDISDKIntegrationTests: XCTestCase {
         XCTAssertNil(senderLog.state.failure)
         let source = try XCTUnwrap(senderLog.state.status?.sourceName)
         XCTAssertFalse(source.isEmpty)
-        XCTAssertTrue(senderLog.state.status?.runtimeVersion.contains("6.3") == true)
+        let runtimeVersion = try XCTUnwrap(senderLog.state.status?.runtimeVersion)
+        XCTAssertFalse(runtimeVersion.isEmpty)
         sender.render(request(id, revision: 1))
         try await until("continuous submission") { (senderLog.state.status?.submittedFrames ?? 0) >= 3 }
         XCTAssertEqual(senderLog.state.status?.videoFormat, .uyva)

@@ -105,7 +105,7 @@ private struct PreviewThumbnailGrid: View {
 
 struct PreviewPaneContainerView: View {
     @ObservedObject var flow: PresentationFlowController
-    let isEditorPreviewAreaCollapsed: Bool
+    let previewDisclosure: PaneDisclosure
     let hasEditorPane: Bool
     let canEditSelection: Bool
     let canLoadToCurrent: Bool
@@ -121,7 +121,7 @@ struct PreviewPaneContainerView: View {
 
     init(
         flow: PresentationFlowController,
-        isEditorPreviewAreaCollapsed: Bool,
+        previewDisclosure: PaneDisclosure,
         hasEditorPane: Bool,
         canEditSelection: Bool,
         canLoadToCurrent: Bool,
@@ -134,7 +134,7 @@ struct PreviewPaneContainerView: View {
         onToggleEditorPreviewArea: @escaping () -> Void
     ) {
         self.flow = flow
-        self.isEditorPreviewAreaCollapsed = isEditorPreviewAreaCollapsed
+        self.previewDisclosure = previewDisclosure
         self.hasEditorPane = hasEditorPane
         self.canEditSelection = canEditSelection
         self.canLoadToCurrent = canLoadToCurrent
@@ -154,7 +154,7 @@ struct PreviewPaneContainerView: View {
                     HStack(spacing: 4) {
                         Image(systemName: "chevron.right")
                             .font(.system(size: 11, weight: .semibold))
-                            .rotationEffect(.degrees(isEditorPreviewAreaCollapsed ? 0 : 90))
+                            .rotationEffect(.degrees(previewDisclosure.isCollapsed ? 0 : 90))
                         Text(editorPreviewAreaTitle)
                             .font(.headline)
                             .fontWeight(.semibold)
@@ -215,7 +215,7 @@ struct PreviewPaneContainerView: View {
                     .padding(.horizontal, 8)
             }
 
-            if !isEditorPreviewAreaCollapsed {
+            if previewDisclosure.isExpanded {
                 Group {
                     if flow.previewIsEmpty {
                         VStack(spacing: 12) {
@@ -249,7 +249,7 @@ struct PreviewPaneContainerView: View {
         .padding(10)
         .frame(
             maxWidth: .infinity,
-            maxHeight: isEditorPreviewAreaCollapsed ? nil : .infinity,
+            maxHeight: previewDisclosure.isCollapsed ? nil : .infinity,
             alignment: .top
         )
         .background(
@@ -257,7 +257,7 @@ struct PreviewPaneContainerView: View {
         )
         .paneAccentRing(
             .preview,
-            isEmphasized: !flow.previewIsEmpty && !isEditorPreviewAreaCollapsed
+            isEmphasized: !flow.previewIsEmpty && previewDisclosure.isExpanded
         )
     }
 
@@ -266,7 +266,7 @@ struct PreviewPaneContainerView: View {
     }
 
     private func toggleEditorPreviewArea() {
-        let isCollapsing = !isEditorPreviewAreaCollapsed
+        let isCollapsing = previewDisclosure.isExpanded
         onToggleEditorPreviewArea()
         if isCollapsing {
             isEditorPreviewAreaToggleFocused = true
@@ -274,7 +274,7 @@ struct PreviewPaneContainerView: View {
     }
 
     private var editorPreviewAreaToggleLabel: String {
-        let action = isEditorPreviewAreaCollapsed ? "Expand" : "Collapse"
+        let action = previewDisclosure.isCollapsed ? "Expand" : "Collapse"
         return "\(action) \(editorPreviewAreaTitle)"
     }
 

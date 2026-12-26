@@ -200,7 +200,7 @@ final class LibrarySearchWorkspaceTests: XCTestCase {
                 return OutputWorkspaceWindowController.hostingController(rootView:
                     WorkspaceSplitView(sidebarConfiguration: WorkspaceChromeFixture.sidebar(session: session),
                         workspaceMenu: menu, defaults: defaults,
-                        session: session, updates: updates, toggleSlides: {}, searchLibrary: {}, manageOutputs: {},
+                        session: session, updates: updates, searchLibrary: {}, manageOutputs: {},
                         detail: Text("Private workspace content")))
             })
         defer { for window in windows.windows.values { window.close() } }
