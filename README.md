@@ -1,8 +1,11 @@
 # eucaly
 
+> [!IMPORTANT]
+> **This repository is archived.** Development here has ended as eucaly has taken a new direction under [churchutils](https://churchutils.com/eucaly/). Existing `1.x` installs will not receive further updates from this repository — download `2.0` and later from [churchutils.com/eucaly](https://churchutils.com/eucaly/).
+
 `eucaly` is a macOS presentation app for churches and teams that need reliable projection of lyrics and media.
 
-Support page: https://sukujgrg.github.io/eucaly
+New home & support page: https://churchutils.com/eucaly/
 
 ## License
 

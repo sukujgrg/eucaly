@@ -264,6 +264,20 @@
       font-size: 0.95rem;
     }
 
+    .archive-banner {
+      margin-bottom: 32px;
+      padding: 18px 20px;
+      border: 1px solid var(--accent);
+      border-left-width: 4px;
+      border-radius: 8px;
+      background: var(--accent-soft);
+      color: var(--text);
+    }
+
+    .archive-banner p {
+      margin: 0;
+    }
+
     @media (max-width: 820px) {
       .page {
         width: min(100% - 28px, 680px);
@@ -287,15 +301,18 @@
 </head>
 <body>
   <main class="page">
+    <aside class="archive-banner" role="note" aria-label="Archive notice">
+      <p><strong>This repository is archived.</strong> Development here has ended as eucaly has taken a new direction under <a href="https://churchutils.com/eucaly/">churchutils</a>. Existing <code>1.x</code> installs will not receive further updates from this repository &mdash; download <code>2.0</code> and later from <a href="https://churchutils.com/eucaly/">churchutils.com/eucaly</a>.</p>
+    </aside>
+
     <header>
       <div>
-        <p class="eyebrow">macOS presentation app</p>
+        <p class="eyebrow">Archived 1.x support page</p>
         <h1>eucaly Support</h1>
         <p class="lead">Help for presenting lyrics, PDFs, images, videos, app windows, background audio, and a Confidence clock on Apple Silicon Macs running macOS 26 or later.</p>
         <div class="hero-actions">
-          <a class="button primary" href="https://github.com/sukujgrg/eucaly/releases/latest">Download eucaly</a>
-          <a class="button" href="https://github.com/sukujgrg/eucaly/issues/new">Report an Issue</a>
-          <a class="button" href="https://github.com/sukujgrg/eucaly">View on GitHub</a>
+          <a class="button primary" href="https://churchutils.com/eucaly/">Visit churchutils.com/eucaly</a>
+          <a class="button" href="https://github.com/sukujgrg/eucaly">Archived Repository</a>
         </div>
       </div>
       <img class="screenshot" src="screenshots/main-window.png" alt="eucaly main window with library, preview, current, and projection controls">
@@ -424,7 +441,7 @@ Hallelujah, hallelujah</code></pre>
     <section class="section" aria-labelledby="help">
       <h2 id="help">Getting Help</h2>
       <ul class="support-list">
-        <li>Use <a href="https://github.com/sukujgrg/eucaly/issues/new">GitHub Issues</a> for bugs, crashes, and feature requests.</li>
+        <li>For current releases, support, and feedback, visit <a href="https://churchutils.com/eucaly/">churchutils.com/eucaly</a>.</li>
         <li>Include your macOS version, eucaly version, and the file type involved.</li>
         <li>For projection issues, mention whether a second display or projector was connected.</li>
         <li>For lyrics formatting issues, include a small sample of the text file.</li>
